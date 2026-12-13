@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -84,8 +83,22 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	defer func() {
 		if cleanupOnErr {
 			cancel()
+			// 平台层交进来的 fd 若还没被 TUN Start 取走，必须在这里关掉，
+			// 否则每次启动失败都会漏一条 VPN 隧道。
+			if opts.TunFD >= 0 {
+				tun.DiscardPendingFD()
+			}
 		}
 	}()
+
+	// fd 一进来就接管：后面任何一步失败都由上面的 defer 统一关掉，
+	// 不会出现"配置加载失败但 VPN 隧道还开着"的泄漏。
+	if opts.TunFD >= 0 {
+		if err := tun.AttachFD(opts.TunFD); err != nil {
+			return nil, fmt.Errorf("接管外部 TUN fd 失败: %w", err)
+		}
+		log.Printf("[TUN] 已接收外部 fd=%d（建网卡/路由/DNS 由平台层负责）", opts.TunFD)
+	}
 
 	t0 := time.Now()
 	cfg, err := sub.Load(ctx, opts.ConfigPath)
@@ -296,13 +309,6 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 		tunCfg.Logf = log.Printf
 	} else {
 		tunCfg.Logf = func(string, ...any) {}
-	}
-
-	if opts.TunFD >= 0 {
-		if err := tun.AttachFD(opts.TunFD); err != nil {
-			return nil, fmt.Errorf("接管外部 TUN fd 失败: %w", err)
-		}
-		log.Printf("[TUN] 已接收外部 fd=%d（建网卡/路由/DNS 由平台层负责）", opts.TunFD)
 	}
 
 	bindHost := resolveBindHost(cfg)

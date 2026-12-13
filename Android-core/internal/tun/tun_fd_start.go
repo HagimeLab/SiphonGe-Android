@@ -12,6 +12,7 @@ package tun
 
 import (
 	"errors"
+	"os"
 	"sync"
 )
 
@@ -25,7 +26,8 @@ var (
 )
 
 // AttachFD 由平台层在拿到 TUN fd 之后调用。
-// fd 的所有权在 Start 成功后转移给 Tun（Close 会关掉它）。
+// fd 的所有权在 Start 成功后转移给 Tun（Close 会关掉它）；
+// Start 失败时由内核负责关闭，平台层不要再关第二次（否则可能误关被复用的 fd 号）。
 func AttachFD(fd int) error {
 	if fd < 0 {
 		return errors.New("TUN fd 非法")
@@ -43,6 +45,15 @@ func takeFD() int {
 	fd := tunFD
 	tunFD = -1
 	return fd
+}
+
+// DiscardPendingFD 关闭一条"平台层已交、但内核没走到 TUN Start"的 fd。
+// 例如配置加载失败时 fd 还停在槽位里，不关就会一直占着一条 VPN 隧道。
+// 已被 Start 取走时是空操作。
+func DiscardPendingFD() {
+	if fd := takeFD(); fd >= 0 {
+		_ = os.NewFile(uintptr(fd), "tun-fd-discard").Close()
+	}
 }
 
 // Check 做启动前自检：唯一的前提是"已经有人把 fd 交进来了"。

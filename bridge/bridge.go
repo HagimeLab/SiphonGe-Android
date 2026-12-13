@@ -9,6 +9,8 @@ package bridge
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,6 +30,15 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/sub"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
+
+// randomSecret 给控制面生成一次性口令。UI 走桥接方法，不需要 REST。
+func randomSecret() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
 
 // Protector 由 Kotlin 侧实现，内部转 VpnService.protect(fd)。
 type Protector interface {
@@ -97,6 +108,9 @@ func Start(cfgPath string, fd int32) error {
 	opts.TunEnable = true
 	opts.TunFD = int(fd)
 	opts.APIAddr = "127.0.0.1:9090"
+	// Android 上 loopback 不按应用隔离：控制面必须带随机 secret，
+	// 否则同机任意应用都能改配置、切节点、读日志。
+	opts.Secret = randomSecret()
 
 	started, err := core.Start(context.Background(), opts)
 	if err != nil {
@@ -195,10 +209,11 @@ func ImportConfig(raw string, outPath string) error {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		// 使用 netx.Dialer：即使 VPN 已开启，拉取订阅也会自动 protect 绕过 TUN。
+		dialer := netx.Dialer(15 * time.Second)
 		client := &http.Client{
 			Timeout: 30 * time.Second,
 			Transport: &http.Transport{
-				DialContext: netx.Dialer(15 * time.Second).DialContext,
+				DialContext: dialer.DialContext,
 			},
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, text, nil)

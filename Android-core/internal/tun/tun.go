@@ -149,8 +149,11 @@ type Tun struct {
 	closing atomic.Bool
 	wg      sync.WaitGroup
 
-	// TUN 网段，用来识别自环目的地址
+	// TUN 网段与自身地址：用来识别自环目的地址。
+	// 只拒绝"目的地址恰好是 TUN 自己"的包——整段 /16 都拒绝会误伤平台层
+	// 放在同网段的 DNS 地址（例如 VpnService 下发的 198.18.0.2）。
 	subnet netip.Prefix
+	addr   netip.Addr
 
 	// DNS 统计（缓存/single-flight/解析本身都在 dnsx.Engine 里）
 	dnsHit       int64

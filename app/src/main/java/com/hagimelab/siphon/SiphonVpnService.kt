@@ -14,6 +14,7 @@ import android.os.ParcelFileDescriptor
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import bridge.Bridge
+import bridge.Protector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -49,8 +50,9 @@ object VpnStateHolder {
  * 转发、DNS、分流全在内核里，壳不碰数据面。
  *
  * fd 生命周期约定（与内核 tun_fd_start.go / tun_swap.go 对齐）：
- *   - establish() 后立即 detachFd()；若 Bridge.start/replaceFD 成功，fd 所有权归内核；
- *   - 若 Bridge.start/replaceFD 失败，必须通过 ParcelFileDescriptor.adoptFd(fd).close() 兜底关闭，防止泄漏；
+ *   - establish() 后立即 detachFd()，交给 Bridge.start / replaceFD；
+ *   - 内核保证"接管失败时由它关闭 fd"：成功归内核，失败由 Go 侧关闭，
+ *     壳不要再用 adoptFd 关第二次（否则可能误关被复用的 fd 号）；
  *   - 换网若 interfaceName 未变，走 resetNetwork()；变了才重新 establish + replaceFD()。
  */
 class SiphonVpnService : VpnService() {
@@ -80,7 +82,7 @@ class SiphonVpnService : VpnService() {
     private var lastNetwork: Network? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
 
-    private val protector = object : Bridge.Protector {
+    private val protector = object : Protector {
         override fun protect(fd: Int): Boolean = this@SiphonVpnService.protect(fd)
     }
 
@@ -91,12 +93,20 @@ class SiphonVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        // FGS 契约：startForegroundService 拉起后要尽快进前台。
+        // 不能等内核启动成功——加载订阅 provider / geoip 可能超过 5 秒，
+        // 超时会被系统判为 ForegroundServiceDidNotStartInTime。
+        startForeground(NOTI_ID, notification("正在启动…"))
         when (intent?.action) {
             ACTION_START -> worker.execute { startVpn() }
             ACTION_STOP -> worker.execute { shutdown(stopService = true) }
             ACTION_RESET -> worker.execute { resetNetwork() }
+            else -> {
+                // 系统重启后 intent 可能为空；没有可恢复的运行态，直接收摊
+                worker.execute { shutdown(stopService = true) }
+            }
         }
-        return START_STICKY
+        return START_NOT_STICKY
     }
 
     // ---------------- 启停 ----------------
@@ -116,8 +126,8 @@ class SiphonVpnService : VpnService() {
 
         val err = runCatching { Bridge.start(cfg.absolutePath, fd) }.exceptionOrNull()
         if (err != null) {
-            // 内核未接管 fd：必须立即回收原生 fd，防止泄漏与黑洞路由
-            closeDetachedFd(fd)
+            // fd 已由内核侧回收（core.Start 失败统一 DiscardPendingFD / tun.Start Close），
+            // 这里不能再 adoptFd(fd).close()，否则会二次关闭可能已被复用的 fd 号。
             fail(err.message ?: "bridge.start 失败")
             return
         }
@@ -132,7 +142,7 @@ class SiphonVpnService : VpnService() {
                 lastError = "",
             )
         }
-        startForeground(NOTI_ID, notification())
+        startForeground(NOTI_ID, notification("内核运行中"))
         watchNetwork()
         startStatsPolling()
     }
@@ -176,12 +186,6 @@ class SiphonVpnService : VpnService() {
         stopSelf()
     }
 
-    private fun closeDetachedFd(fd: Int) {
-        if (fd >= 0) {
-            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
-        }
-    }
-
     override fun onRevoke() {
         worker.execute { shutdown(stopService = true) }
         super.onRevoke()
@@ -204,7 +208,9 @@ class SiphonVpnService : VpnService() {
             .setMtu(1500)
             .addAddress("198.18.0.1", 16)
             .addRoute("0.0.0.0", 0)
-            .addDnsServer("198.18.0.2")
+            // DNS 必须落在 TUN 网段之外：内核只劫持 :53，但"目的地址等于 TUN 自己"
+            // 的包会被当自环丢弃。198.18.0.2 在 198.18.0.1/16 里，用它会直接把 DNS 丢掉。
+            .addDnsServer("1.1.1.1")
             .setBlocking(false)
         // 放行自身，否则内核的上游连接会被自己抓回来
         runCatching { builder.addDisallowedApplication(packageName) }
@@ -246,8 +252,7 @@ class SiphonVpnService : VpnService() {
                     if (name == null || name == lastIfName) {
                         resetNetwork()
                     } else {
-                        lastIfName = name
-                        replaceFd()
+                        replaceFd(name)
                     }
                 }
             }
@@ -282,16 +287,18 @@ class SiphonVpnService : VpnService() {
         }
     }
 
-    private fun replaceFd() {
+    private fun replaceFd(ifName: String?) {
         if (!running) return
         val newFd = establish()?.detachFd() ?: return
         val err = runCatching { Bridge.replaceFD(newFd) }.exceptionOrNull()
         if (err != null) {
-            closeDetachedFd(newFd)
+            // 同上：replaceFD 失败时内核已负责回收 fd，壳不再二次关闭
             val msg = err.message ?: "replaceFD 失败"
             lastError = msg
             VpnStateHolder.update { it.copy(lastError = msg) }
         } else {
+            // 只有替换成功才认新网卡名，否则下一次回调会误走 reset 分支
+            lastIfName = ifName
             VpnStateHolder.update { it.copy(message = "运行中（已切换网络）", lastError = "") }
         }
     }
@@ -366,7 +373,7 @@ class SiphonVpnService : VpnService() {
         }
     }
 
-    private fun notification(): Notification {
+    private fun notification(text: String = "内核运行中"): Notification {
         val pi = PendingIntent.getActivity(
             this,
             0,
@@ -375,7 +382,7 @@ class SiphonVpnService : VpnService() {
         )
         return NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle("SiphonGe")
-            .setContentText("内核运行中")
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.stat_sys_vpn_ic)
             .setContentIntent(pi)
             .setOngoing(true)

@@ -1,4 +1,4 @@
-package main
+package core
 
 import (
 	"strings"
@@ -16,7 +16,7 @@ func TestResolveTunOverridesFromYAML(t *testing.T) {
 		Nameserver:   []string{"udp://223.5.5.5"},
 		FakeIPRange:  "198.20.0.0/16",
 	}
-	o := resolveTunOverrides(cfg, false, true, "198.19.0.0/16", map[string]bool{})
+	o := ResolveTunOverrides(cfg, false, true, "198.19.0.0/16", map[string]bool{})
 	if !o.IPv6 {
 		t.Fatal("YAML ipv6: true 应生效（命令行没显式给 -tun-ipv6）")
 	}
@@ -37,7 +37,7 @@ func TestResolveTunOverridesFlagWins(t *testing.T) {
 		FakeIPRange:  "198.20.0.0/16",
 	}
 	set := map[string]bool{"tun-ipv6": true, "tun-fakeip": true, "tun-fakeip-range": true}
-	o := resolveTunOverrides(cfg, false, true, "10.0.0.0/16", set)
+	o := ResolveTunOverrides(cfg, false, true, "10.0.0.0/16", set)
 	if o.IPv6 {
 		t.Fatal("-tun-ipv6=false 应覆盖 YAML ipv6: true")
 	}
@@ -53,18 +53,18 @@ func TestResolveTunOverridesFlagWins(t *testing.T) {
 func TestFakeIPFollowsEnhancedMode(t *testing.T) {
 	redir := &config.Config{}
 	redir.DNSOpts = config.DNSConfig{Enable: true, EnhancedMode: "redir-host", Nameserver: []string{"udp://1.1.1.1"}}
-	if o := resolveTunOverrides(redir, false, true, "198.19.0.0/16", map[string]bool{}); o.FakeIP {
+	if o := ResolveTunOverrides(redir, false, true, "198.19.0.0/16", map[string]bool{}); o.FakeIP {
 		t.Fatal("enhanced-mode: redir-host 时 TUN 不应再分配假 IP")
 	}
 
 	none := &config.Config{}
-	if o := resolveTunOverrides(none, false, true, "198.19.0.0/16", map[string]bool{}); !o.FakeIP {
+	if o := ResolveTunOverrides(none, false, true, "198.19.0.0/16", map[string]bool{}); !o.FakeIP {
 		t.Fatal("没写 dns: 段时应沿用 -tun-fakeip")
 	}
 
 	fake := &config.Config{}
 	fake.DNSOpts = config.DNSConfig{Enable: true, EnhancedMode: "fake-ip", Nameserver: []string{"udp://1.1.1.1"}}
-	if o := resolveTunOverrides(fake, false, false, "198.19.0.0/16", map[string]bool{}); !o.FakeIP {
+	if o := ResolveTunOverrides(fake, false, false, "198.19.0.0/16", map[string]bool{}); !o.FakeIP {
 		t.Fatal("enhanced-mode: fake-ip 时即使 -tun-fakeip=false 也应按配置分假 IP")
 	}
 }
@@ -73,7 +73,7 @@ func TestFakeIPFollowsEnhancedMode(t *testing.T) {
 func TestConfigAuditListsUnimplementedFields(t *testing.T) {
 	cfg := &config.Config{RedirPort: 9050, LogLevel: "warning"}
 	cfg.DNSOpts = config.DNSConfig{Enable: true, EnhancedMode: "redir-host", Nameserver: []string{"udp://1.1.1.1"}}
-	lines := configAudit(cfg, tunOverrides{FakeIP: false, FakeIPRange: "198.19.0.0/16"})
+	lines := ConfigAudit(cfg, tunOverrides{FakeIP: false, FakeIPRange: "198.19.0.0/16"})
 
 	var joined string
 	for _, l := range lines {
@@ -85,7 +85,7 @@ func TestConfigAuditListsUnimplementedFields(t *testing.T) {
 		}
 	}
 
-	clean := configAudit(&config.Config{LogLevel: "info"}, tunOverrides{FakeIP: true})
+	clean := ConfigAudit(&config.Config{LogLevel: "info"}, tunOverrides{FakeIP: true})
 	if len(clean) != 0 {
 		t.Fatalf("干净的配置不应产生审计项，实际 %v", clean)
 	}
@@ -94,7 +94,7 @@ func TestConfigAuditListsUnimplementedFields(t *testing.T) {
 // 安全项：配成公开可用却没设任何凭据，必须报出来。
 func TestConfigAuditSecurity(t *testing.T) {
 	cfg := &config.Config{AllowLan: true, ExternalController: "0.0.0.0:9090"}
-	lines := strings.Join(configAudit(cfg, tunOverrides{FakeIP: true}), "\n")
+	lines := strings.Join(ConfigAudit(cfg, tunOverrides{FakeIP: true}), "\n")
 	if !strings.Contains(lines, "开放代理") {
 		t.Fatalf("allow-lan + 无鉴权应告警，实际：\n%s", lines)
 	}
@@ -103,13 +103,13 @@ func TestConfigAuditSecurity(t *testing.T) {
 	}
 
 	safe := &config.Config{AllowLan: true, Secret: "s3", ExternalController: "127.0.0.1:9090"}
-	if got := configAudit(safe, tunOverrides{FakeIP: true}); len(got) != 0 {
+	if got := ConfigAudit(safe, tunOverrides{FakeIP: true}); len(got) != 0 {
 		t.Fatalf("有 secret 且 API 只在回环不应告警，实际 %v", got)
 	}
 
 	// 只监听回环的 API 没有 secret 是 mihomo 的默认状态，不算问题。
 	loopOnly := &config.Config{ExternalController: "127.0.0.1:9090"}
-	if got := configAudit(loopOnly, tunOverrides{FakeIP: true}); len(got) != 0 {
+	if got := ConfigAudit(loopOnly, tunOverrides{FakeIP: true}); len(got) != 0 {
 		t.Fatalf("回环 API 无 secret 不应告警，实际 %v", got)
 	}
 }

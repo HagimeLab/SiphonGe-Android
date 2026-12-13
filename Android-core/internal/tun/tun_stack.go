@@ -50,6 +50,10 @@ func newTun(cfg Config, h Handler, dev device) *Tun {
 		done:     make(chan struct{}),
 		dstCount: make(map[string]int64, 256),
 	}
+	if a, err := netip.ParseAddr(cfg.Addr); err == nil {
+		t.addr = a
+		t.subnet = netip.PrefixFrom(a, cfg.PrefixLen)
+	}
 	if cfg.FakeIP {
 		pfx, err := netip.ParsePrefix(cfg.FakeIPRange)
 		if err != nil {
@@ -386,8 +390,8 @@ func (t *Tun) dstOf(id stack.TransportEndpointID) netip.AddrPort {
 		atomic.AddInt64(&t.localDrop, 1)
 		return netip.AddrPort{}
 	}
-	if t.inSubnet(a.Addr()) {
-		// 目的地址落在 TUN 自己的网段里：拒绝，避免自环
+	if a.Addr() == t.addr {
+		// 目的地址就是 TUN 自己：拒绝，避免包被原路写回形成自环
 		return netip.AddrPort{}
 	}
 	return a
