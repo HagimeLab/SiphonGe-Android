@@ -132,12 +132,14 @@ func (t *Tun) handleDNS(r *udp.ForwarderRequest, dst netip.AddrPort) {
 		return
 	}
 	q := append([]byte(nil), buf[:n]...)
+	atomic.AddInt64(&t.up, int64(n))
 	resp := t.answerDNS(q, dst)
 	if resp == nil {
 		resp = dnsx.ServFail(q)
 	}
 	if resp != nil {
 		_, _ = local.Write(resp)
+		atomic.AddInt64(&t.down, int64(len(resp)))
 	}
 }
 

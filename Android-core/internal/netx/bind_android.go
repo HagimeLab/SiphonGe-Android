@@ -4,6 +4,7 @@ package netx
 
 import (
 	"context"
+	"log"
 	"net"
 	"net/netip"
 	"sync"
@@ -54,8 +55,12 @@ func protect(fd int) {
 	protectMu.RLock()
 	f := protectFn
 	protectMu.RUnlock()
-	if f != nil {
-		f(fd)
+	if f == nil {
+		log.Printf("[protect] 未注入回调，fd=%d 仍会被 VPN 抓回", fd)
+		return
+	}
+	if !f(fd) {
+		log.Printf("[protect] 系统拒绝接管 fd=%d", fd)
 	}
 }
 

@@ -35,6 +35,10 @@ type Options struct {
 	Health bool
 	Debug  bool
 
+	// DefaultDNS 是"配置里没写 dns: 段"时用的直连上游（物理链路的系统 DNS）。
+	// 移动端由平台层注入；空着就只走 tunnel:// 一条路径。
+	DefaultDNS string
+
 	// SetFlags 记录 CLI 显式传入的 flag 名称，用于区分“默认值”和“显式覆盖”。
 	SetFlags map[string]bool
 

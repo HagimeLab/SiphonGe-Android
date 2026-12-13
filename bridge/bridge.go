@@ -109,6 +109,9 @@ func Start(cfgPath string, fd int32) error {
 	opts.TunIPv6 = true // 接管 IPv6，避免双栈网络下 v6 绕过隧道
 	opts.TunFD = int(fd)
 	opts.APIAddr = "127.0.0.1:9090"
+	// 配置里没写 dns: 段时，内核至少要有一条能用的直连上游；
+	// 这里把平台给的系统 DNS（Wi-Fi/蜂窝的实际解析服务器）注入进去。
+	opts.DefaultDNS = dnsAddr
 	// Android 上 loopback 不按应用隔离：控制面必须带随机 secret，
 	// 否则同机任意应用都能改配置、切节点、读日志。
 	opts.Secret = randomSecret()
@@ -365,6 +368,33 @@ func SelectProxy(group string, member string) error {
 		return fmt.Errorf("切换失败：分组 %q 或节点 %q 不存在", group, member)
 	}
 	return nil
+}
+
+// Mode 返回当前路由模式：rule | global | direct。
+func Mode() string {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil {
+		return "rule"
+	}
+	return cur.Mode()
+}
+
+// SetMode 运行期切换路由模式，不重启隧道。
+func SetMode(mode string) error {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil {
+		return errors.New("内核未运行")
+	}
+	switch mode {
+	case "rule", "global", "direct":
+	default:
+		return fmt.Errorf("未知路由模式 %q", mode)
+	}
+	return cur.SetMode(mode)
 }
 
 // TestGroupDelay 并发测速指定分组内的节点，返回 JSON map {节点名: 延迟ms(-1表示失败)}。

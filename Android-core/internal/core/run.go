@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -254,7 +255,22 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 		log.Printf("[DNS] nameserver-policy 的 rule-set: 已接上 rule-providers")
 	}
 
-	dnsEng := &dnsReloader{deps: dnsDeps, legacy: dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}}
+	// 没写 dns: 段时的默认上游：隧道解析（落地侧看域名）+ 物理链路的系统 DNS +
+	// 两个公共 DNS。只有 tunnel:// 一条会出事：节点不可用时隧道解析必挂，而"直连
+	// 兜底"要求调用方给出可用的目的地址，TUN 劫持场景里这个地址经常就是应用自己
+	// 指定的 :53，于是整批 App 拿不到任何解析结果（表现为连上了但流量永远是 0）。
+	// 系统 DNS 也可能是 VPN 作用域内的地址（实测 10.10.1.245 在保护 socket 上超时），
+	// 所以再压两条公共 DNS 兜着；引擎是并发竞速，多一条不增加耗时。
+	legacy := dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}
+	seen := map[string]bool{"tunnel://": true}
+	for _, v := range []string{strings.TrimSpace(opts.DefaultDNS), "223.5.5.5", "119.29.29.29"} {
+		if v == "" || seen[v] {
+			continue
+		}
+		seen[v] = true
+		legacy.Nameservers = append(legacy.Nameservers, "udp://"+v)
+	}
+	dnsEng := &dnsReloader{deps: dnsDeps, legacy: legacy}
 	if cfg.DNSOpts.Enabled() {
 		dc, warns := dnsx.FromConfig(cfg.DNSOpts, dnsDeps)
 		cfg.Stats.Warnings = append(cfg.Stats.Warnings, warns...)
@@ -262,8 +278,8 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 		log.Printf("[DNS] 已启用 dns: 段（nameserver %d / fallback %d / policy %d / hosts %d）",
 			len(cfg.DNSOpts.Nameserver), len(cfg.DNSOpts.Fallback), len(cfg.DNSOpts.NameserverPolicy), len(cfg.DNSOpts.Hosts))
 	} else {
-		dnsEng.set(dnsx.New(dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}, dnsDeps), nil)
-		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → 直连兜底）")
+		dnsEng.set(dnsx.New(legacy, dnsDeps), nil)
+		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → %s → 直连兜底）", strings.Join(legacy.Nameservers, " / "))
 	}
 
 	netx.SetLookup(dnsEng.LookupIP)
@@ -576,6 +592,23 @@ func (i *Instance) Reload(path string, force bool) error {
 	}
 	_, err := i.r.ReloadFromFile(path, force)
 	return err
+}
+
+// Mode 返回当前路由模式（rule | global | direct）。
+func (i *Instance) Mode() string {
+	if i == nil || i.r == nil {
+		return "rule"
+	}
+	return i.r.Mode()
+}
+
+// SetMode 运行期切换路由模式，不需要重启 TUN。
+func (i *Instance) SetMode(mode string) error {
+	if i == nil || i.r == nil {
+		return errors.New("路由未初始化")
+	}
+	i.r.SetMode(mode)
+	return nil
 }
 
 // Traffic 返回累计上行、下行字节数与当前活跃连接数。

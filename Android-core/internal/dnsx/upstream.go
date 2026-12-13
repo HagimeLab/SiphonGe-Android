@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -194,11 +195,13 @@ func (u *upstream) exchangeUDP(ctx context.Context, q []byte) []byte {
 	defer stop()
 	ua := &net.UDPAddr{IP: net.IP(u.addrs[0].AsSlice()), Port: u.spec.Port}
 	if _, err := c.WriteToUDP(q, ua); err != nil {
+		log.Printf("[DNS] udp 发往 %s 失败: %v", ua.String(), err)
 		return nil
 	}
 	buf := make([]byte, 4096)
 	n, _, err := c.ReadFromUDP(buf)
 	if err != nil || n < 12 {
+		log.Printf("[DNS] udp 等待 %s 应答失败(n=%d): %v", ua.String(), n, err)
 		return nil
 	}
 	return append([]byte(nil), buf[:n]...)
