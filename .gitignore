@@ -1,7 +1,12 @@
 # Gradle files
 .gradle/
-build/
+build/*
+app/build/
 .kotlin/
+
+# build/ 目录同时放着桥接构建脚本，它们要入库（Negation 必须紧跟在忽略规则后）
+!build/build-bridge.ps1
+!build/build-bridge.sh
 
 # Local configuration file (sdk path, etc)
 local.properties

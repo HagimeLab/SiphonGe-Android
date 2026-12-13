@@ -1,6 +1,7 @@
-package main
+package core
 
 import (
+	"context"
 	"fmt"
 	"hash/crc32"
 	"log"
@@ -13,26 +14,11 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/router"
 )
 
-// watcher 盯着配置文件，内容变了就热重载。
-//
-// 为什么不是"只看 mtime + size"：
-//   - 用 Copy-Item / robocopy 覆盖时时间戳会被一起复制，mtime 完全不变；
-//     订阅工具也可能把 mtime 写回旧值。
-//   - 所以这里读内容算 CRC32 比对。500KB 的订阅 PageCache 命中时一次约 0.1ms，
-//     两秒一次可以忽略，换来的是"改了必定重载"。
-//
-// 为什么不是 ReadDirectoryChangesW / fsnotify：订阅更新普遍是"写临时文件再
-// 改名覆盖"，改名会让被监听的句柄失效，还得自己 re-arm；轮询没这问题，也不用
-// 为 Windows 引一个带 CGO 的依赖。
-//
-// 监听目标固定为 -f 指定的文件：API 用 path 参数重载别的文件属于一次性操作，
-// 不改变监听对象，否则一次试验就会让后续订阅更新全部失联。
 type watcher struct {
 	path     string
 	r        *router.Router
 	interval time.Duration
 
-	// onReload 在每次成功重载后回调（用于重建 dns: 引擎——它不在路由快照里）。
 	onReload func(*config.Config)
 
 	mu     sync.Mutex
@@ -62,8 +48,7 @@ func finger(path string) (fingerprint, error) {
 
 func (w *watcher) current() string { return w.path }
 
-// run 阻塞运行直到进程退出。
-func (w *watcher) run() {
+func (w *watcher) run(ctx context.Context) {
 	fp, err := finger(w.path)
 	if err != nil {
 		log.Printf("[热重载] 首次读取 %s 失败: %v（仍会继续尝试）", w.path, err)
@@ -72,16 +57,24 @@ func (w *watcher) run() {
 
 	t := time.NewTicker(w.interval)
 	defer t.Stop()
-	for range t.C {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
 		cur, err := finger(w.path)
 		if err != nil {
-			continue // 文件正被替换/删除，下一拍再看
+			continue
 		}
 		if w.same(cur) {
 			continue
 		}
-		// 内容在变，等半拍确认写完，避免解析到半截内容。
-		time.Sleep(w.interval / 2)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(w.interval / 2):
+		}
 		again, err := finger(w.path)
 		if err != nil || again != cur {
 			if err == nil {
@@ -108,7 +101,6 @@ func (w *watcher) remember(f fingerprint) {
 	w.mu.Unlock()
 }
 
-// reload 读盘 → 编译 → 原子切换。任何一步失败都不影响正在跑的配置。
 func (w *watcher) reload(path string, force bool) error {
 	t0 := time.Now()
 	cfg, err := w.r.ReloadFromFile(path, force)
@@ -129,14 +121,10 @@ func (w *watcher) reload(path string, force bool) error {
 		log.Printf("  [告警] %s", warn)
 	}
 
-	// DNS 引擎不在路由快照里，必须显式通知重建（dns: 段改了要立刻生效）。
 	if w.onReload != nil {
 		w.onReload(cfg)
 	}
 
-	// 重载刚结束时旧快照可能还被在途连接占着，此时回收不到；等几秒让它们收尾，
-	// 再主动还一次内存给系统。否则每次换配置堆水位都会踩着上一次的峰值往上爬
-	// （22MB → 36MB → …），而 Go 的归还是异步的，用户看到的就是"越用越占"。
 	go func() {
 		time.Sleep(3 * time.Second)
 		if w.r.Retained() == 0 {
