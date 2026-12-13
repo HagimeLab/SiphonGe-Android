@@ -1,8 +1,12 @@
 package com.hagimelab.siphon
 
 import android.content.ClipboardManager
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -11,12 +15,18 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,7 +74,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -86,6 +100,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
 
 data class ProxyMemberUi(
     val name: String,
@@ -109,6 +125,27 @@ private const val TAB_OVERVIEW = 0
 private const val TAB_NODES = 1
 private const val TAB_LOGS = 2
 private const val TAB_SETTINGS = 3
+
+// 回弹缓出：入场用它（0.16,1,0.3,1 ≈ iOS 的 easeOutExpo），退出用更快的 tween。
+private val EaseOut = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+
+/** 按下即缩的手感，松手用弹簧回到原尺寸；不给 clickable 加涟漪，暗色界面里涟漪很廉价。 */
+@Composable
+private fun Modifier.pressScale(
+    source: MutableInteractionSource,
+    pressedScale: Float = 0.96f,
+): Modifier {
+    val pressed by source.collectIsPressedAsState()
+    val s by animateFloatAsState(
+        targetValue = if (pressed) pressedScale else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 520f),
+        label = "pressScale",
+    )
+    return this.graphicsLayer {
+        scaleX = s
+        scaleY = s
+    }
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -202,8 +239,23 @@ fun SiphonApp(
     }
 
     Box(Modifier.fillMaxSize().background(Bg)) {
-        when (tab) {
-            TAB_OVERVIEW -> OverviewScreen(
+        // 页面切换按方向轻微横移 + 交叉淡入：左页往左走、右页往右走，不整屏硬切。
+        AnimatedContent(
+            targetState = tab,
+            transitionSpec = {
+                val dir = if (targetState > initialState) 1 else -1
+                (
+                    fadeIn(tween(180, easing = EaseOut)) +
+                        slideInHorizontally(tween(280, easing = EaseOut)) { it / 14 * dir }
+                    ).togetherWith(
+                    fadeOut(tween(140)) +
+                        slideOutHorizontally(tween(220, easing = EaseOut)) { -it / 14 * dir }
+                )
+            },
+            label = "pages",
+        ) { current ->
+            when (current) {
+                TAB_OVERVIEW -> OverviewScreen(
                 state = state,
                 groups = groups,
                 delays = delays,
@@ -271,6 +323,7 @@ fun SiphonApp(
                 },
                 onRequestDisconnect = { if (state.running) confirmDisconnect = true },
             )
+            }
         }
 
         FloatingTabBar(
@@ -284,8 +337,12 @@ fun SiphonApp(
 
         AnimatedVisibility(
             visible = toast != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(160, easing = EaseOut)) +
+                slideInVertically(
+                    animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
+                    initialOffsetY = { it / 2 },
+                ),
+            exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 3 },
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
@@ -487,16 +544,31 @@ private fun InlineNav(onAdd: () -> Unit) {
 
 @Composable
 private fun IconButtonBordered(onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    // 按下时 ＋ 转 45°，像"准备展开"，松手弹回；比单纯的涟漪更有指向性。
+    val spin by animateFloatAsState(
+        targetValue = if (pressed) 45f else 0f,
+        animationSpec = spring(dampingRatio = 0.6f, stiffness = 480f),
+        label = "plusSpin",
+    )
     Box(
         Modifier
             .size(36.dp)
+            .pressScale(src, pressedScale = 0.92f)
             .clip(CircleShape)
             .background(Surface)
             .border(1.dp, Hairline, CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = src, indication = null, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
-        Text("＋", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.Medium)
+        Text(
+            "＋",
+            color = TextMain,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Medium,
+            modifier = Modifier.graphicsLayer { rotationZ = spin },
+        )
     }
 }
 
@@ -543,20 +615,53 @@ private fun HeroCard(
         label = "dotAlpha",
     )
 
+    // 首屏 hero 轻微上浮 + 淡入，落地时有一点"落定"的重量感。
+    val enter = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        enter.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 360f))
+    }
+
     Column(
         Modifier
             .fillMaxWidth()
+            .graphicsLayer {
+                val a = enter.value
+                alpha = a
+                translationY = (1f - a) * 18f
+                val s = 0.985f + 0.015f * a
+                scaleX = s
+                scaleY = s
+            }
             .clip(RoundedCornerShape(26.dp))
             .background(Surface)
             .border(1.dp, HairlineStrong, RoundedCornerShape(26.dp))
             .padding(20.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
+            // 胶囊底色跟着状态迁移：连上染一层很淡的绿，断开回中性白。
+            val pillBg by animateColorAsState(
+                targetValue = when {
+                    connected -> Color(0x1A30D158)
+                    state.connecting -> Color(0x1AFF9F0A)
+                    else -> Color(0x12FFFFFF)
+                },
+                animationSpec = tween(300, easing = EaseOut),
+                label = "pillBg",
+            )
+            val pillBorder by animateColorAsState(
+                targetValue = when {
+                    connected -> Color(0x3330D158)
+                    state.connecting -> Color(0x33FF9F0A)
+                    else -> Color(0x1AFFFFFF)
+                },
+                animationSpec = tween(300, easing = EaseOut),
+                label = "pillBorder",
+            )
             Row(
                 Modifier
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color(0x12FFFFFF))
-                    .border(1.dp, Color(0x1AFFFFFF), RoundedCornerShape(999.dp))
+                    .background(pillBg)
+                    .border(1.dp, pillBorder, RoundedCornerShape(999.dp))
                     .padding(horizontal = 11.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -568,7 +673,13 @@ private fun HeroCard(
                         .background(dotColor)
                 )
                 Spacer(Modifier.width(7.dp))
-                Text(statusText, color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                AnimatedContent(
+                    targetState = statusText,
+                    transitionSpec = { fadeIn(tween(160, easing = EaseOut)).togetherWith(fadeOut(tween(120))) },
+                    label = "statusText",
+                ) { s ->
+                    Text(s, color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
             Spacer(Modifier.weight(1f))
             IosSwitch(checked = connected || state.connecting, onToggle = onToggle)
@@ -577,16 +688,27 @@ private fun HeroCard(
         Text("当前出口节点 · $groupName", style = kicker(Text2))
         Spacer(Modifier.height(4.dp))
         Row(verticalAlignment = Alignment.Bottom) {
-            Text(
-                nodeName,
-                color = TextMain,
-                fontSize = 24.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.6).sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+            // 切换节点时名字做一次纵向交叉淡入，像"翻牌"而不是原地换字。
+            AnimatedContent(
+                targetState = nodeName,
+                transitionSpec = {
+                    (fadeIn(tween(180, easing = EaseOut)) +
+                        slideInVertically(tween(220, easing = EaseOut)) { it / 3 })
+                        .togetherWith(fadeOut(tween(120)))
+                },
+                label = "nodeName",
                 modifier = Modifier.weight(1f, fill = false),
-            )
+            ) { name ->
+                Text(
+                    name,
+                    color = TextMain,
+                    fontSize = 24.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.6).sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
             Spacer(Modifier.width(10.dp))
             // 没测过延迟就不占位：一个 "--" 会让首屏读起来像没加载完。
             if (latencyMs > 0) {
@@ -607,31 +729,60 @@ private fun HeroCard(
         Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth()) {
-            HeroMetric("上行 ↑", byteText(state.upBytes), Modifier.weight(1f))
-            HeroMetric("下行 ↓", byteText(state.downBytes), Modifier.weight(1f))
-            HeroMetric("活跃连接", state.activeConns.toString(), Modifier.weight(1f))
+            HeroMetric("上行 ↑", state.upBytes, Modifier.weight(1f))
+            HeroMetric("下行 ↓", state.downBytes, Modifier.weight(1f))
+            HeroMetric("活跃连接", state.activeConns.toLong(), Modifier.weight(1f), isBytes = false)
         }
     }
 }
 
 @Composable
-private fun HeroMetric(label: String, value: String, modifier: Modifier = Modifier) {
+private fun HeroMetric(
+    label: String,
+    value: Long,
+    modifier: Modifier = Modifier,
+    isBytes: Boolean = true,
+) {
+    // 数字滚动到新值：轮询一秒一跳，直接替换会像故障重启，插值之后读起来是"在涨"。
+    val shown by animateFloatAsState(
+        targetValue = value.toFloat(),
+        animationSpec = tween(520, easing = EaseOut),
+        label = "metric",
+    )
     Column(modifier) {
         Text(label, style = kicker(Text3))
         Spacer(Modifier.height(3.dp))
-        Text(value, style = monoNum(14), maxLines = 1)
+        Text(
+            if (isBytes) byteText(shown.roundToLong()) else shown.roundToLong().toString(),
+            style = monoNum(14),
+            maxLines = 1,
+        )
     }
 }
 
 @Composable
 private fun SparkBars(samples: List<Float>, modifier: Modifier = Modifier) {
-    val peak = (samples.maxOrNull() ?: 0f).coerceAtLeast(1f)
+    // 新旧两帧采样之间插值：柱子是新的一根"长出来"，不是整排硬跳。
+    val from = remember { mutableStateOf(samples) }
+    val to = remember { mutableStateOf(samples) }
+    val reveal = remember { Animatable(1f) }
+    LaunchedEffect(samples) {
+        from.value = to.value
+        to.value = samples
+        reveal.snapTo(0f)
+        reveal.animateTo(1f, tween(460, easing = EaseOut))
+    }
     Canvas(modifier) {
         val n = samples.size
         val gap = 2.dp.toPx()
         val bw = ((size.width - gap * (n - 1)) / n).coerceAtLeast(1f)
-        samples.forEachIndexed { i, v ->
-            val active = v > 0f
+        val t = reveal.value
+        for (i in 0 until n) {
+            val a = (from.value.getOrNull(i) ?: 0f) * (1f - t)
+            val b = (to.value.getOrNull(i) ?: 0f) * t
+            val v = a + b
+            val peak = (to.value.maxOrNull() ?: 0f).coerceAtLeast(1f)
+            val active = v > 0.5f
             val h = if (active) ((v / peak) * size.height * 0.92f).coerceAtLeast(2f) else 2f
             drawRoundRect(
                 color = TextMain.copy(alpha = if (active) 0.16f + 0.5f * (i.toFloat() / n) else 0.05f),
@@ -645,18 +796,28 @@ private fun SparkBars(samples: List<Float>, modifier: Modifier = Modifier) {
 
 @Composable
 private fun IosSwitch(checked: Boolean, onToggle: () -> Unit) {
-    val offset by animateDpAsState(if (checked) 20.dp else 0.dp, spring(0.7f, 300f), label = "thumb")
-    val track by androidx.compose.animation.animateColorAsState(
-        if (checked) Green else Color(0x61787880),
-        tween(240),
+    val haptic = LocalHapticFeedback.current
+    val offset by animateDpAsState(
+        targetValue = if (checked) 20.dp else 0.dp,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 320f),
+        label = "thumb",
+    )
+    val track by animateColorAsState(
+        targetValue = if (checked) Green else Color(0x61787880),
+        animationSpec = tween(260, easing = EaseOut),
         label = "track",
     )
+    val src = remember { MutableInteractionSource() }
     Box(
         Modifier
             .size(width = 52.dp, height = 32.dp)
+            .pressScale(src, pressedScale = 0.94f)
             .clip(RoundedCornerShape(999.dp))
             .background(track)
-            .clickable(onClick = onToggle)
+            .clickable(interactionSource = src, indication = null) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onToggle()
+            }
             .padding(2.dp),
     ) {
         Box(
@@ -694,18 +855,24 @@ private fun Segmented(index: Int, labels: List<String>, onSelect: (Int) -> Unit)
             )
             Row(Modifier.fillMaxWidth().height(36.dp)) {
                 labels.forEachIndexed { i, label ->
+                    val amt by animateFloatAsState(
+                        targetValue = if (i == index) 1f else 0f,
+                        animationSpec = tween(200, easing = EaseOut),
+                        label = "segLabel",
+                    )
+                    val src = remember { MutableInteractionSource() }
                     Box(
                         Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(11.dp))
-                            .clickable { onSelect(i) },
+                            .clickable(interactionSource = src, indication = null) { onSelect(i) },
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             label,
-                            color = if (i == index) TextMain else Text2,
+                            color = TextMain.copy(alpha = 0.68f + 0.32f * amt),
                             fontSize = 13.sp,
-                            fontWeight = FontWeight.SemiBold,
+                            fontWeight = if (i == index) FontWeight.SemiBold else FontWeight.Normal,
                         )
                     }
                 }
@@ -748,12 +915,16 @@ private fun BentoCard(
         Spacer(Modifier.height(10.dp))
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(foot, style = monoMeta(11, Text2), maxLines = 1, modifier = Modifier.weight(1f))
+            val src = remember { MutableInteractionSource() }
             Text(
                 action,
                 color = TextMain,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.clickable(onClick = onAction).padding(4.dp),
+                modifier = Modifier
+                    .pressScale(src, pressedScale = 0.9f)
+                    .clickable(interactionSource = src, indication = null, onClick = onAction)
+                    .padding(6.dp),
             )
         }
     }
@@ -803,10 +974,19 @@ private fun NodeRow(
     trailingChevron: Boolean,
     onClick: () -> Unit,
 ) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    // 按下在行内铺一层极淡的白：手指落点有反馈，但不弹涟漪。
+    val rowBg by animateColorAsState(
+        targetValue = if (pressed) Color(0x12FFFFFF) else Color.Transparent,
+        animationSpec = tween(140),
+        label = "rowBg",
+    )
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(rowBg)
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -843,16 +1023,35 @@ private fun NodeRow(
 
 @Composable
 private fun RadioDot(selected: Boolean) {
+    // 选中不是换一个图标，而是内点从 0 长出来、描边同步提亮（Radio Migrate 的简化版）。
+    val fill by animateFloatAsState(
+        targetValue = if (selected) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.5f, stiffness = 420f),
+        label = "dotFill",
+    )
+    val ring by animateColorAsState(
+        targetValue = if (selected) TextMain else Text3,
+        animationSpec = tween(200, easing = EaseOut),
+        label = "dotRing",
+    )
     Box(
         Modifier
             .size(18.dp)
             .clip(CircleShape)
-            .border(1.5.dp, if (selected) TextMain else Text3, CircleShape),
+            .border(1.5.dp, ring, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (selected) {
-            Box(Modifier.size(8.dp).clip(CircleShape).background(TextMain))
-        }
+        Box(
+            Modifier
+                .size(8.dp)
+                .graphicsLayer {
+                    scaleX = fill
+                    scaleY = fill
+                    alpha = fill
+                }
+                .clip(CircleShape)
+                .background(TextMain)
+        )
     }
 }
 
@@ -961,17 +1160,25 @@ private fun NodesScreen(
 
 @Composable
 private fun GroupPill(label: String, active: Boolean, onClick: () -> Unit) {
+    val bg by animateColorAsState(
+        targetValue = if (active) Surface2 else Surface,
+        animationSpec = tween(200, easing = EaseOut),
+        label = "pillBg",
+    )
+    val border by animateColorAsState(
+        targetValue = if (active) HairlineStrong else Hairline,
+        animationSpec = tween(200, easing = EaseOut),
+        label = "pillBorder",
+    )
+    val src = remember { MutableInteractionSource() }
     Box(
         Modifier
             .height(36.dp)
+            .pressScale(src, pressedScale = 0.94f)
             .clip(RoundedCornerShape(999.dp))
-            .background(if (active) Surface2 else Surface)
-            .border(
-                1.dp,
-                if (active) HairlineStrong else Hairline,
-                RoundedCornerShape(999.dp),
-            )
-            .clickable(onClick = onClick)
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(999.dp))
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1156,10 +1363,18 @@ private fun SettingsScreen(
 
 @Composable
 private fun SettingRow(title: String, meta: String, value: String, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val rowBg by animateColorAsState(
+        targetValue = if (pressed) Color(0x12FFFFFF) else Color.Transparent,
+        animationSpec = tween(140),
+        label = "settingBg",
+    )
     Row(
         Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(rowBg)
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -1170,7 +1385,18 @@ private fun SettingRow(title: String, meta: String, value: String, onClick: () -
         }
         Text(value, style = monoMeta(12, Text2), maxLines = 1)
         Spacer(Modifier.width(4.dp))
-        Text("›", color = Text3, fontSize = 13.sp)
+        // 箭头在按下时朝里收一点，暗示"这一行会翻过去"。
+        val arrowX by animateFloatAsState(
+            targetValue = if (pressed) 3f else 0f,
+            animationSpec = spring(dampingRatio = 0.6f, stiffness = 480f),
+            label = "rowArrow",
+        )
+        Text(
+            "›",
+            color = Text3,
+            fontSize = 13.sp,
+            modifier = Modifier.graphicsLayer { translationX = arrowX },
+        )
     }
 }
 
@@ -1225,19 +1451,33 @@ private fun FloatingTabBar(tab: Int, onSelect: (Int) -> Unit, modifier: Modifier
         val labels = listOf("概览", "节点", "日志", "设置")
         labels.forEachIndexed { i, label ->
             val active = tab == i
+            // 选中态靠插值迁移：图标放大一点点、文字从 .38 白提到纯白，而不是瞬间跳色。
+            val amt by animateFloatAsState(
+                targetValue = if (active) 1f else 0f,
+                animationSpec = tween(220, easing = EaseOut),
+                label = "tabActive",
+            )
+            val src = remember { MutableInteractionSource() }
             Column(
                 Modifier
                     .weight(1f)
                     .fillMaxSize()
-                    .clickable { onSelect(i) },
+                    .pressScale(src, pressedScale = 0.9f)
+                    .clickable(interactionSource = src, indication = null) { onSelect(i) },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center,
             ) {
-                TabIcon(i, active)
+                Box(
+                    Modifier.graphicsLayer {
+                        val s = 0.94f + 0.08f * amt
+                        scaleX = s
+                        scaleY = s
+                    },
+                ) { TabIcon(i, active) }
                 Spacer(Modifier.height(3.dp))
                 Text(
                     label,
-                    color = if (active) TextMain else Text3,
+                    color = TextMain.copy(alpha = 0.38f + 0.62f * amt),
                     fontSize = 10.sp,
                     fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                 )
@@ -1344,6 +1584,27 @@ private fun ImportSheet(
         Unit
     }
 
+    // 抓手下拉关闭：面板跟手位移，松手超过 110dp 或快速甩动才真正关闭，否则弹回去。
+    val drag = remember { Animatable(0f) }
+    val dismissPx = with(androidx.compose.ui.platform.LocalDensity.current) { 110.dp.toPx() }
+    val pull = remember {
+        Modifier.pointerInput(Unit) {
+            detectVerticalDragGestures(
+                onDragEnd = {
+                    scope.launch {
+                        if (drag.value > dismissPx) close()
+                        else drag.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 320f))
+                    }
+                },
+            ) { change, dy ->
+                change.consume()
+                scope.launch {
+                    drag.snapTo((drag.value + dy).coerceAtLeast(0f))
+                }
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
@@ -1366,6 +1627,7 @@ private fun ImportSheet(
             Column(
                 Modifier
                     .fillMaxWidth()
+                    .graphicsLayer { translationY = drag.value }
                     .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
                     .background(Surface)
                     .navigationBarsPadding()
@@ -1375,12 +1637,18 @@ private fun ImportSheet(
             ) {
                 Box(
                     Modifier
-                        .align(Alignment.CenterHorizontally)
-                        .padding(bottom = 10.dp)
-                        .size(width = 36.dp, height = 5.dp)
-                        .clip(RoundedCornerShape(3.dp))
-                        .background(Surface3)
-                )
+                        .fillMaxWidth()
+                        .height(24.dp)
+                        .then(pull),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Box(
+                        Modifier
+                            .size(width = 36.dp, height = 5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Surface3)
+                    )
+                }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("导入配置 / 订阅", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold)
@@ -1423,13 +1691,19 @@ private fun ImportSheet(
                 Text(status, style = monoMeta(11, Text2), maxLines = 2)
             }
             Spacer(Modifier.height(16.dp))
+            val ctaSrc = remember { MutableInteractionSource() }
             Box(
                 Modifier
                     .fillMaxWidth()
                     .height(50.dp)
+                    .pressScale(ctaSrc, pressedScale = 0.97f)
                     .clip(RoundedCornerShape(14.dp))
                     .background(if (busy) Surface2 else TextMain)
-                    .clickable(enabled = !busy) {
+                    .clickable(
+                        interactionSource = ctaSrc,
+                        indication = null,
+                        enabled = !busy,
+                    ) {
                         val text = input.trim()
                         if (text.isEmpty()) {
                             status = "内容为空"
@@ -1462,13 +1736,15 @@ private fun ImportSheet(
 
 @Composable
 private fun SheetChip(text: String, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
     Box(
         Modifier
             .height(34.dp)
+            .pressScale(src, pressedScale = 0.93f)
             .clip(RoundedCornerShape(999.dp))
             .background(Surface2)
             .border(1.dp, Hairline, RoundedCornerShape(999.dp))
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 13.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -1479,6 +1755,11 @@ private fun SheetChip(text: String, onClick: () -> Unit) {
 @Composable
 private fun DisconnectDialog(summary: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        // Dialog 默认硬弹；这里自己补一段 scale 0.92→1 + 淡入，和底部浮层的手感统一。
+        val appear = remember { Animatable(0f) }
+        LaunchedEffect(Unit) {
+            appear.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 300f))
+        }
         Box(
             Modifier
                 .fillMaxSize()
@@ -1490,6 +1771,12 @@ private fun DisconnectDialog(summary: String, onDismiss: () -> Unit, onConfirm: 
                 Modifier
                     .widthIn(max = 320.dp)
                     .padding(horizontal = 24.dp)
+                    .graphicsLayer {
+                        val a = appear.value
+                        scaleX = 0.92f + 0.08f * a
+                        scaleY = 0.92f + 0.08f * a
+                        alpha = a
+                    }
                     .clip(RoundedCornerShape(20.dp))
                     .background(Surface)
                     .border(1.dp, HairlineStrong, RoundedCornerShape(20.dp))
