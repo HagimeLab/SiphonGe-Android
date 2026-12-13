@@ -207,7 +207,10 @@ class SiphonVpnService : VpnService() {
             .setSession("SiphonGe")
             .setMtu(1500)
             .addAddress("198.18.0.1", 16)
+            // IPv6 也整段接进来：内核已支持 v6 转发，不加 v6 路由会让双栈流量绕过隧道
+            .addAddress("fd00:1::1", 64)
             .addRoute("0.0.0.0", 0)
+            .addRoute("::", 0)
             // DNS 必须落在 TUN 网段之外：内核只劫持 :53，但"目的地址等于 TUN 自己"
             // 的包会被当自环丢弃。198.18.0.2 在 198.18.0.1/16 里，用它会直接把 DNS 丢掉。
             .addDnsServer("1.1.1.1")
@@ -383,7 +386,7 @@ class SiphonVpnService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle("SiphonGe")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.stat_sys_vpn_ic)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()

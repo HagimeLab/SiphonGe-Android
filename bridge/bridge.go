@@ -106,6 +106,7 @@ func Start(cfgPath string, fd int32) error {
 
 	opts := core.DefaultOptions(cfgPath)
 	opts.TunEnable = true
+	opts.TunIPv6 = true // 接管 IPv6，避免双栈网络下 v6 绕过隧道
 	opts.TunFD = int(fd)
 	opts.APIAddr = "127.0.0.1:9090"
 	// Android 上 loopback 不按应用隔离：控制面必须带随机 secret，

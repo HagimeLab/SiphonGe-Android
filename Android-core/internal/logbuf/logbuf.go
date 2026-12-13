@@ -128,9 +128,14 @@ func (b *Buffer) Unsubscribe(id int) {
 // Classify 按关键字给一行日志定级。
 func Classify(line string) string {
 	l := strings.ToLower(line)
+	// 统计类日志里的「失败 0」只是计数，不是错误，先摘掉再判定。
+	l = strings.ReplaceAll(l, "（失败 0）", "")
+	l = strings.ReplaceAll(l, "失败 0", "")
+	if strings.Contains(l, "fatal") || strings.Contains(l, "panic") {
+		return LevelError
+	}
 	switch {
-	case strings.Contains(l, "fatal"), strings.Contains(l, "panic"),
-		strings.Contains(l, "失败"), strings.Contains(l, "错误"),
+	case strings.Contains(l, "失败"), strings.Contains(l, "错误"),
 		strings.Contains(l, "error"):
 		return LevelError
 	case strings.Contains(l, "warn"), strings.Contains(l, "警告"):
