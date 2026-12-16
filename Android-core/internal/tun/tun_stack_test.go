@@ -452,8 +452,8 @@ func TestSniffHostTimesOutQuietly(t *testing.T) {
 	if host != "" || prefix != nil {
 		t.Fatalf("没数据时不该有结果：host=%q prefix=%d", host, len(prefix))
 	}
-	if d := time.Since(start); d < 100*time.Millisecond || d > time.Second {
-		t.Fatalf("超时耗时 %v，期望 ~200ms", d)
+	if d := time.Since(start); d < 40*time.Millisecond || d > time.Second {
+		t.Fatalf("超时耗时 %v，期望 ~80ms", d)
 	}
 }
 

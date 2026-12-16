@@ -69,15 +69,47 @@ func BindToInterface(int) {}
 
 func BoundInterface() int { return 0 }
 
+// Android 内核给 socket 的默认缓冲非常小：实测本机
+//
+//	net.ipv4.tcp_rmem = 524288 1048576 2097152   （最大只有 2MB）
+//	net.ipv4.tcp_wmem = 262144 524288  1048576   （最大只有 1MB）
+//	net.core.rmem_max = 8388608
+//
+// 跨境节点 RTT 普遍 80–120ms，按 BDP 算 1MB 窗口只够 80Mbps 理论值，实测单流会被
+// 压在 40Mbps 左右（同一节点并发 4 条流能跑到 88Mbps，说明瓶颈是窗口不是带宽）。
+// 显式 setsockopt 会关掉内核 auto-tune，直接按下面的值来；上限受 rmem_max 约束，
+// 2MB 足以支撑 160Mbps 的单流，内存按实际排队量分配、不是预扣。
+const (
+	tcpRcvBuf = 2 << 20
+	tcpSndBuf = 1 << 20
+	udpRcvBuf = 2 << 20
+	udpSndBuf = 1 << 20
+)
+
+// tuneSocket 给新 socket 放大收发缓冲。network 形如 tcp4/udp6。
+func tuneSocket(fd int, network string) {
+	switch network {
+	case "tcp", "tcp4", "tcp6":
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, tcpRcvBuf)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, tcpSndBuf)
+	case "udp", "udp4", "udp6":
+		// QUIC/HTTP3 下行突发同样吃缓冲，64KB 的默认值撑不住 4K 视频。
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, udpRcvBuf)
+		_ = syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, udpSndBuf)
+	}
+}
+
 func control(network, address string, c syscall.RawConn) error {
 	protectMu.RLock()
 	has := protectFn != nil
 	protectMu.RUnlock()
-	if !has {
-		return nil
-	}
 	var serr error
-	if err := c.Control(func(fd uintptr) { protect(int(fd)) }); err != nil {
+	if err := c.Control(func(fd uintptr) {
+		if has {
+			protect(int(fd))
+		}
+		tuneSocket(int(fd), network)
+	}); err != nil {
 		serr = err
 	}
 	return serr

@@ -43,13 +43,18 @@ google-services.json
 # 本仓库补充
 # ---------------------------------------------------------------------------
 
-# gomobile bind 产物：由 build/build-bridge.ps1 生成，不入库
+# gomobile bind 产物与备份：由 build/build-bridge.ps1 生成，不入库
 app/libs/*.aar
+app/libs/*.aar.*
 app/libs/*.jar
 
 # 内核的 Windows 构建产物与调试输出（不属于 Android 分支，勿入库）
 *.exe
 *.dll
 *.bak
+*.bak_*
 Android-core/bin/
 Android-core/old.out
+
+# 真机调试截图与临时抓包输出（.shots/v*/）
+.shots/

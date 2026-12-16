@@ -8,18 +8,23 @@
 package bridge
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +32,7 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/core"
 	"github.com/HagimeLab/SiphonGe/internal/logbuf"
 	"github.com/HagimeLab/SiphonGe/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/outbound"
 	"github.com/HagimeLab/SiphonGe/internal/sub"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
@@ -51,10 +57,48 @@ var (
 	protect Protector
 	dnsAddr string
 	lastErr string
+
+	rtTuned  sync.Once
+	rtMemMB  int64 // tuneRuntime 定下的 GOMEMLIMIT（MB），仅用于日志
 )
 
+// tuneRuntime 一次性设置 Go 运行时的内存策略（移动端内存优先）。
+//
+//   - GOGC=50：默认 100 时堆可以涨到存活集的 2 倍；代理进程里还有
+//     gVisor 每连接接收缓冲、UDP NAT 会话缓冲这类"按需吃内存"的对象，
+//     压到 1.5 倍能把峰值压下来，代价只是 GC 稍微勤一点（并发 GC，停顿亚毫秒级）。
+//   - GOMEMLIMIT：按设备物理内存给一个软上限（/proc/meminfo 的 MemTotal/64，
+//     夹在 64–192MB）。堆逼近这个数时运行时会提前回收，而不是等系统低内存杀进程。
+//
+// 只在首次 Start 时做：SetGCPercent 是全局设置，重复调用没意义。
+func tuneRuntime() {
+	rtTuned.Do(func() {
+		debug.SetGCPercent(50)
+		limit := int64(128 << 20)
+		if data, err := os.ReadFile("/proc/meminfo"); err == nil {
+			// 第一行形如 "MemTotal:       16169604 kB"
+			line := string(data)
+			if i := strings.IndexByte(line, '\n'); i > 0 {
+				line = line[:i]
+			}
+			var kb int64
+			if _, err := fmt.Sscanf(line, "MemTotal: %d kB", &kb); err == nil && kb > 0 {
+				limit = kb * 1024 / 64
+			}
+		}
+		if limit < 64<<20 {
+			limit = 64 << 20
+		}
+		if limit > 192<<20 {
+			limit = 192 << 20
+		}
+		debug.SetMemoryLimit(limit)
+		rtMemMB = limit >> 20
+	})
+}
+
 // Version 供 UI 显示桥接层版本。
-func Version() string { return "0.2.0-core" }
+func Version() string { return "0.4.0-core" }
 
 // Init 注册 fd 保护回调与上游 DNS。可重复调用（换网后 DNS 会变）。
 func Init(p Protector, dnsUpstream string) {
@@ -104,6 +148,9 @@ func Start(cfgPath string, fd int32) error {
 		inst = nil
 	}
 
+	// 首次启动时设定 Go 运行时的内存策略（GOGC / 软内存上限）。
+	tuneRuntime()
+
 	opts := core.DefaultOptions(cfgPath)
 	opts.TunEnable = true
 	opts.TunIPv6 = true // 接管 IPv6，避免双栈网络下 v6 绕过隧道
@@ -123,6 +170,8 @@ func Start(cfgPath string, fd int32) error {
 	}
 	inst = started
 	lastErr = ""
+	// core.Start 已经把 log 接到 logbuf 了，这行会出现在 App 的「日志」页里，便于确认策略生效。
+	log.Printf("[内存] Go 运行时策略：GOGC=50，软上限=%dMB", rtMemMB)
 	return nil
 }
 
@@ -168,6 +217,22 @@ func Stop() {
 	if cur != nil {
 		_ = cur.Close()
 	}
+	// 内核对象虽然都释放了，但 Go 运行时只会让后台 scavenger 慢慢把空闲页还回去，
+	// 实测断开后 Native Heap 还挂着 50MB 上下。这里隔半秒主动 GC + 归还（等残余
+	// 协程收尾）；期间如果用户又点了连接，就不插手新实例的堆。
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		mu.Lock()
+		running := inst != nil
+		mu.Unlock()
+		if !running {
+			debug.FreeOSMemory()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			log.Printf("[内存] 内核已停止并归还空闲页：堆存活 %dMB，运行时保留 %dMB（其中已归还 OS %dMB）",
+				ms.HeapAlloc>>20, ms.Sys>>20, ms.HeapReleased>>20)
+		}
+	}()
 }
 
 // IsRunning 返回内核是否处于运行态。
@@ -195,6 +260,22 @@ func setLastErr(s string) {
 	mu.Lock()
 	lastErr = s
 	mu.Unlock()
+}
+
+// ReloadConfig 从磁盘重新读取当前配置文件并热切换路由、DNS 与 TUN 嗅探设置。
+func ReloadConfig() error {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil {
+		return errors.New("内核未运行")
+	}
+	if err := cur.Reload("", true); err != nil {
+		setLastErr(err.Error())
+		return err
+	}
+	setLastErr("")
+	return nil
 }
 
 // ImportConfig 导入配置或订阅（支持 http/https 订阅链接、Clash YAML、分享链接或 Base64 订阅文本），
@@ -278,11 +359,16 @@ func ConfigSummary(cfgPath string) string {
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		return string(b)
 	}
+	fakeIP := cfg.DNSOpts.FakeIPRange
+	if fakeIP == "" {
+		fakeIP = "198.19.0.0/16"
+	}
 	b, _ := json.Marshal(map[string]any{
 		"proxies":  cfg.Stats.Proxies,
 		"groups":   cfg.Stats.Groups,
 		"rules":    cfg.Stats.Rules,
 		"warnings": cfg.Stats.Warnings,
+		"fakeIp":   fakeIP,
 	})
 	return string(b)
 }
@@ -433,6 +519,11 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 		path = "/generate_204"
 	}
 	hostPort := net.JoinHostPort(u.Hostname(), port)
+	hostHeader := u.Hostname()
+	if (u.Scheme == "https" && port != "443") || (u.Scheme != "https" && port != "80") {
+		hostHeader = hostPort
+	}
+	useTLS := strings.EqualFold(u.Scheme, "https")
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
 	results := make(map[string]int64, len(g.Members))
@@ -444,13 +535,14 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 		if member == "DIRECT" || member == "REJECT" {
 			continue
 		}
-		ob, exists := r.Resolve(member)
-		if !exists || ob == nil {
+		lease := r.ResolveLease(member)
+		if lease == nil || lease.OB == nil {
 			continue
 		}
 		wg.Add(1)
-		go func(name string) {
+		go func(name string, ls *outbound.Lease) {
 			defer wg.Done()
+			defer ls.Release()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
@@ -458,24 +550,38 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 			defer cancel()
 
 			start := time.Now()
-			conn, err := ob.Dial(ctx, "tcp", hostPort)
+			rawConn, err := ls.OB.Dial(ctx, "tcp", hostPort)
 			if err != nil {
 				rmu.Lock()
 				results[name] = -1
 				rmu.Unlock()
 				return
 			}
+			var conn net.Conn = rawConn
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(timeout))
-			req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", path, u.Hostname())
+			if useTLS {
+				tlsConn := tls.Client(rawConn, &tls.Config{
+					ServerName: u.Hostname(),
+					MinVersion: tls.VersionTLS12,
+				})
+				if err := tlsConn.HandshakeContext(ctx); err != nil {
+					rmu.Lock()
+					results[name] = -1
+					rmu.Unlock()
+					return
+				}
+				conn = tlsConn
+			}
+			req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Delay\r\nConnection: close\r\n\r\n", path, hostHeader)
 			if _, err := conn.Write([]byte(req)); err != nil {
 				rmu.Lock()
 				results[name] = -1
 				rmu.Unlock()
 				return
 			}
-			buf := make([]byte, 64)
-			if _, err := conn.Read(buf); err != nil {
+			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+			if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 400 {
 				rmu.Lock()
 				results[name] = -1
 				rmu.Unlock()
@@ -488,7 +594,7 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 			rmu.Lock()
 			results[name] = ms
 			rmu.Unlock()
-		}(member)
+		}(member, lease)
 	}
 	wg.Wait()
 
@@ -499,7 +605,238 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 	return string(b)
 }
 
+// TestNodeDelay 只测一个成员的 TCP 握手加首字节延迟，单位毫秒。
+// 供 UI 逐个节点刷新结果：每测完一个就能立刻显示。
+// 返回值：>0 延迟；-1 连接或响应失败；-2 参数/成员非法；-3 内核未运行；-4 DIRECT/REJECT 跳过。
+func TestNodeDelay(group string, member string, targetURL string, timeoutMs int32) int64 {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil || cur.Router() == nil {
+		return -3
+	}
+	r := cur.Router()
+	g, ok := r.Group(group)
+	if !ok || g == nil {
+		return -2
+	}
+	found := false
+	for _, m := range g.Members {
+		if m == member {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return -2
+	}
+	if member == "DIRECT" || member == "REJECT" {
+		return -4
+	}
+	if targetURL == "" {
+		targetURL = "http://cp.cloudflare.com/generate_204"
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 5000
+	}
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Hostname() == "" {
+		return -2
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	path := u.RequestURI()
+	if path == "" {
+		path = "/generate_204"
+	}
+	hostPort := net.JoinHostPort(u.Hostname(), port)
+	hostHeader := u.Hostname()
+	if (u.Scheme == "https" && port != "443") || (u.Scheme != "https" && port != "80") {
+		hostHeader = hostPort
+	}
+	useTLS := strings.EqualFold(u.Scheme, "https")
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+
+	lease := r.ResolveLease(member)
+	if lease == nil || lease.OB == nil {
+		return -1
+	}
+	defer lease.Release()
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	start := time.Now()
+	rawConn, err := lease.OB.Dial(ctx, "tcp", hostPort)
+	if err != nil {
+		return -1
+	}
+	var conn net.Conn = rawConn
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(timeout))
+	if useTLS {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName: u.Hostname(),
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return -1
+		}
+		conn = tlsConn
+	}
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Delay\r\nConnection: close\r\n\r\n", path, hostHeader)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		return -1
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return -1
+	}
+	ms := time.Since(start).Milliseconds()
+	if ms <= 0 {
+		ms = 1
+	}
+	return ms
+}
+
 // TrafficJSON 返回实时流量与活跃连接数 JSON：{"up":0,"down":0,"active":0}。
+// EgressJSON 用指定分组的出口查一次真实出口 IP，并带上这个 IP 的属性。
+//
+// 为什么必须在内核里做：VpnService 用 addDisallowedApplication 把 App 自己
+// 排除在隧道之外，Kotlin 侧直接发请求永远走物理网卡，查到的是本机公网 IP，
+// 而不是节点出口。
+//
+// 分两步：
+//  1. 1.1.1.1/cdn-cgi/trace —— 固定 IP 的纯文本端点，不吃 DNS 污染，拿真实出口 IP；
+//  2. ip-api.com 查这个 IP 的归属、ISP、是否机房、是否代理。
+//
+// 任一步失败都在返回值里带 error 字段，UI 按「未知」处理。
+func EgressJSON(group string, timeoutMs int32) string {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil || cur.Router() == nil {
+		return `{"error":"vpn-down"}`
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 8000
+	}
+	budget := time.Duration(timeoutMs) * time.Millisecond
+	deadline := time.Now().Add(budget)
+
+	// 冷启动竞态：刚连上那几秒「♻️自动选择」还没跑完健康检查，当前出站停在
+	// Members[0]（机场默认推的 0.1 倍节点，多半是死的）。以前只试两轮、首轮还
+	// 占掉 60% 预算，一次拨号被死节点拖满 4~7 秒，第二轮还没等到健康检查把活
+	// 节点提上来就又撞上同一个死节点 —— 于是首连必报「出口未响应」，用户手动
+	// 点重试（此时选路早切好了）却立刻成功。
+	// 现在把预算切成短回合（每回合最多 2.2s）反复重取租约：重取时会重新
+	// ResolveLease，健康检查一换节点，下一回合立刻走新节点成功。
+	const attemptCap = 2200 * time.Millisecond
+	for attempt := 0; attempt < 6; attempt++ {
+		if attempt > 0 {
+			time.Sleep(250 * time.Millisecond)
+		}
+		remain := time.Until(deadline)
+		if remain <= 0 {
+			break
+		}
+		timeout := remain
+		if timeout > attemptCap {
+			timeout = attemptCap
+		}
+		lease := cur.Router().ResolveLease(group)
+		if lease == nil || lease.OB == nil {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		out := lookupEgress(ctx, lease, timeout)
+		cancel()
+		lease.Release()
+		if out == nil {
+			continue
+		}
+		b, err := json.Marshal(out)
+		if err != nil {
+			return `{"error":"encode"}`
+		}
+		return string(b)
+	}
+	return `{"error":"lookup-failed"}`
+}
+
+// egressGet 走 lease 的出口发一个极简 HTTP GET，返回响应体。
+func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader, path string, timeout time.Duration) (string, error) {
+	raw, err := lease.OB.Dial(ctx, "tcp", hostPort)
+	if err != nil {
+		return "", err
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(timeout))
+	req := fmt.Sprintf(
+		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Egress\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+		path, hostHeader,
+	)
+	if _, err := raw.Write([]byte(req)); err != nil {
+		return "", err
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		return "", fmt.Errorf("status %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+// lookupEgress 让节点自己去问 ip-api「我是谁」：返回体里的 query 字段就是
+// 节点看到的本请求源地址，也就是真正的出口 IP，顺带带回 ISP、机房与代理标记。
+//
+// 不再先打 1.1.1.1/cdn-cgi/trace 拿 IP：不少节点会拒掉裸 IP 的 80 端口，
+// 那一步先失败就把整个查询拖死了。
+func lookupEgress(ctx context.Context, lease *outbound.Lease, timeout time.Duration) map[string]any {
+	body, err := egressGet(ctx, lease, "ip-api.com:80", "ip-api.com",
+		"/json/?fields=status,country,city,isp,org,as,proxy,hosting,query", timeout)
+	if err != nil {
+		return nil
+	}
+	var m struct {
+		Status  string `json:"status"`
+		Query   string `json:"query"`
+		Country string `json:"country"`
+		City    string `json:"city"`
+		ISP     string `json:"isp"`
+		Org     string `json:"org"`
+		AS      string `json:"as"`
+		Proxy   bool   `json:"proxy"`
+		Hosting bool   `json:"hosting"`
+	}
+	if json.Unmarshal([]byte(body), &m) != nil || m.Status != "success" || m.Query == "" {
+		return nil
+	}
+	return map[string]any{
+		"ip":      m.Query,
+		"country": m.Country,
+		"city":    m.City,
+		"isp":     m.ISP,
+		"org":     m.Org,
+		"as":      m.AS,
+		"proxy":   m.Proxy,
+		"hosting": m.Hosting,
+	}
+}
+
 func TrafficJSON() string {
 	mu.Lock()
 	cur := inst

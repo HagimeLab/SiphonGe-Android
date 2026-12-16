@@ -1,4 +1,4 @@
-package com.hagimelab.siphon
+﻿package com.hagimelab.siphon
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -11,6 +11,7 @@ import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import bridge.Bridge
@@ -34,6 +35,12 @@ data class VpnState(
     val upBytes: Long = 0L,
     val downBytes: Long = 0L,
     val activeConns: Long = 0L,
+    /** 最近一个统计周期的下行速率（字节/秒），由壳统一算好，UI 不要再自己二次采样 */
+    val downRate: Long = 0L,
+    /** 最近一个统计周期的上行速率（字节/秒） */
+    val upRate: Long = 0L,
+    /** 统计周期序号，每推送一轮 +1；UI 以它作为采样节拍，避免与服务端时钟打架 */
+    val tick: Long = 0L,
 )
 
 object VpnStateHolder {
@@ -64,6 +71,8 @@ class SiphonVpnService : VpnService() {
         const val ACTION_START = "com.hagimelab.siphon.START"
         const val ACTION_STOP = "com.hagimelab.siphon.STOP"
         const val ACTION_RESET = "com.hagimelab.siphon.RESET"
+        const val PREFS = "siphon_prefs"
+        const val KEY_MODE = "route_mode"
 
         @Volatile
         var running: Boolean = false
@@ -81,6 +90,20 @@ class SiphonVpnService : VpnService() {
     private var lastIfName: String? = null
     private var lastNetwork: Network? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private var notiTick = 0
+    private var statTick = 0L
+
+    /** 上一次推到通知栏的文案，用来跳过重复提交 */
+    private var lastNotiText = ""
+
+    /** 一个统计快周期的原始计数，用于算窗口平均速率 */
+    private data class StatPoint(val at: Long, val up: Long, val down: Long)
+
+    /** 最近 6 个快周期（约 500ms）：够快能反映突变，够长能压住 100ms 粒度噪声 */
+    private val statWindow = ArrayDeque<StatPoint>()
+
+    /** 100ms 快周期计数；每 10 次推进一个 statTick（1 秒） */
+    private var fastTick = 0L
 
     private val protector = object : Protector {
         override fun protect(fd: Int): Boolean = this@SiphonVpnService.protect(fd)
@@ -96,7 +119,10 @@ class SiphonVpnService : VpnService() {
         // FGS 契约：startForegroundService 拉起后要尽快进前台。
         // 不能等内核启动成功——加载订阅 provider / geoip 可能超过 5 秒，
         // 超时会被系统判为 ForegroundServiceDidNotStartInTime。
-        startForeground(NOTI_ID, notification("正在启动…"))
+        startForeground(
+            NOTI_ID,
+            notification(if (intent?.action == ACTION_START && running) "内核运行中" else "正在启动…"),
+        )
         when (intent?.action) {
             ACTION_START -> worker.execute { startVpn() }
             ACTION_STOP -> worker.execute { shutdown(stopService = true) }
@@ -112,7 +138,10 @@ class SiphonVpnService : VpnService() {
     // ---------------- 启停 ----------------
 
     private fun startVpn() {
-        if (running) return
+        if (running) {
+            startForeground(NOTI_ID, notification("内核运行中"))
+            return
+        }
         VpnStateHolder.update { it.copy(connecting = true, message = "正在启动内核…", lastError = "") }
 
         Bridge.init(protector, upstreamDns())
@@ -132,19 +161,42 @@ class SiphonVpnService : VpnService() {
             return
         }
 
+        applySavedMode()
+
         running = true
         lastError = ""
+        statWindow.clear()
+        fastTick = 0L
+        notiTick = 0
+        lastNotiText = ""
+        statTick = 0L
         VpnStateHolder.update {
             it.copy(
                 running = true,
                 connecting = false,
                 message = "运行中",
                 lastError = "",
+                downRate = 0L,
+                upRate = 0L,
+                tick = 0L,
             )
         }
         startForeground(NOTI_ID, notification("内核运行中"))
-        watchNetwork()
+        // 统计先起来：它决定 UI 上所有数字和曲线，先于网络监听启动，
+        // 避免 watchNetwork() 异常时出现「界面已连接、统计全 0」的假活状态
         startStatsPolling()
+        runCatching { watchNetwork() }
+    }
+
+    private fun applySavedMode() {
+        val mode = getSharedPreferences(PREFS, MODE_PRIVATE).getString(KEY_MODE, null) ?: return
+        if (mode != "rule" && mode != "global" && mode != "direct") return
+        runCatching { Bridge.setMode(mode) }.onFailure { Log.w(TAG, "应用已保存路由模式失败: ${it.message}") }
+    }
+
+    private fun updateNotification(text: String) {
+        if (!running) return
+        runCatching { getSystemService(NotificationManager::class.java).notify(NOTI_ID, notification(text)) }
     }
 
     private fun shutdown(stopService: Boolean) {
@@ -154,6 +206,11 @@ class SiphonVpnService : VpnService() {
         running = false
         lastIfName = null
         lastNetwork = null
+        statWindow.clear()
+        fastTick = 0L
+        notiTick = 0
+        lastNotiText = ""
+        statTick = 0L
         VpnStateHolder.update {
             it.copy(
                 running = false,
@@ -162,6 +219,9 @@ class SiphonVpnService : VpnService() {
                 upBytes = 0L,
                 downBytes = 0L,
                 activeConns = 0L,
+                downRate = 0L,
+                upRate = 0L,
+                tick = 0L,
             )
         }
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -264,6 +324,7 @@ class SiphonVpnService : VpnService() {
                 if (!running) return
                 if (network == lastNetwork) {
                     VpnStateHolder.update { it.copy(message = "网络断开，等待重连…") }
+                    updateNotification("网络断开，等待重连…")
                 }
             }
         }
@@ -310,6 +371,9 @@ class SiphonVpnService : VpnService() {
 
     private fun startStatsPolling() {
         stopStatsPolling()
+        // 100ms 一个快周期：UI 上的实时速率要在 0.1 秒内刷出来。
+        // 但曲线采样和累计数字仍然是 1 秒一次——每 10 个快周期才推进一个 statTick，
+        // 否则 28 个采样点只能覆盖 2.8 秒，曲线会挤成一团。
         statsTask = worker.scheduleAtFixedRate({
             if (!running) return@scheduleAtFixedRate
             runCatching {
@@ -317,11 +381,51 @@ class SiphonVpnService : VpnService() {
                 val up = obj.optLong("up", 0L)
                 val down = obj.optLong("down", 0L)
                 val active = obj.optLong("active", 0L)
+
+                // 100ms 的单周期增量噪声太大，用最近 6 个快周期（约 500ms）
+                // 的累计差值算平均速率：响应仍然够快，数字不会乱跳。
+                val now = SystemClock.elapsedRealtime()
+                statWindow.addLast(StatPoint(now, up, down))
+                while (statWindow.size > 6) statWindow.removeFirst()
+                val first = statWindow.first()
+                val span = (now - first.at).coerceAtLeast(100L)
+                // 计数器重置（换 fd / 内核重启）时不当成负值
+                val dd = if (down >= first.down) (down - first.down) * 1000L / span else 0L
+                val du = if (up >= first.up) (up - first.up) * 1000L / span else 0L
+
+                fastTick++
+                val secondBoundary = fastTick % 10L == 0L
+                if (secondBoundary) statTick++
+
                 VpnStateHolder.update {
-                    it.copy(upBytes = up, downBytes = down, activeConns = active)
+                    it.copy(
+                        // 累计值与连接数只在秒边界更新，避免数字滚动动画每 100ms 被打断一次
+                        upBytes = if (secondBoundary) up else it.upBytes,
+                        downBytes = if (secondBoundary) down else it.downBytes,
+                        activeConns = if (secondBoundary) active else it.activeConns,
+                        downRate = dd,
+                        upRate = du,
+                        tick = statTick,
+                    )
+                }
+                notiTick++
+                // 通知栏速率跟随快周期走：每 2 个 100ms 周期推一次，约 0.2 秒。
+                // 但只在文本真的变了才 notify——流量平稳时反复提交同一条通知纯属浪费。
+                if (notiTick % 2 == 0) {
+                    val text = "↓ ${rateText(dd)} · ↑ ${rateText(du)} · $active 连接"
+                    if (text != lastNotiText) {
+                        lastNotiText = text
+                        updateNotification(text)
+                    }
                 }
             }
-        }, 1, 1, TimeUnit.SECONDS)
+        }, 100, 100, TimeUnit.MILLISECONDS)
+    }
+
+    private fun rateText(bytesPerSec: Long): String = when {
+        bytesPerSec < 1024 -> "$bytesPerSec B/s"
+        bytesPerSec < 1024 * 1024 -> String.format(java.util.Locale.US, "%.1f KB/s", bytesPerSec / 1024.0)
+        else -> String.format(java.util.Locale.US, "%.2f MB/s", bytesPerSec / 1024.0 / 1024.0)
     }
 
     private fun stopStatsPolling() {
@@ -386,9 +490,10 @@ class SiphonVpnService : VpnService() {
         return NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle("SiphonGe")
             .setContentText(text)
-            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setSmallIcon(R.drawable.ic_stat_siphon)
             .setContentIntent(pi)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .build()
     }
 }

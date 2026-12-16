@@ -12,12 +12,14 @@ import (
 const (
 	Size4K  = 4 << 10
 	Size16K = 16 << 10
+	Size32K = 32 << 10
 	Size64K = 64 << 10
 )
 
 var (
 	pool4k  = sync.Pool{New: func() any { b := make([]byte, Size4K); return &b }}
 	pool16k = sync.Pool{New: func() any { b := make([]byte, Size16K); return &b }}
+	pool32k = sync.Pool{New: func() any { b := make([]byte, Size32K); return &b }}
 	pool64k = sync.Pool{New: func() any { b := make([]byte, Size64K); return &b }}
 
 	bufsInUse atomic.Int64
@@ -31,6 +33,8 @@ func Get(n int) *[]byte {
 		return pool4k.Get().(*[]byte)
 	case n <= Size16K:
 		return pool16k.Get().(*[]byte)
+	case n <= Size32K:
+		return pool32k.Get().(*[]byte)
 	default:
 		return pool64k.Get().(*[]byte)
 	}
@@ -47,6 +51,8 @@ func Put(b *[]byte) {
 		pool4k.Put(b)
 	case Size16K:
 		pool16k.Put(b)
+	case Size32K:
+		pool32k.Put(b)
 	default:
 		pool64k.Put(b)
 	}
@@ -58,8 +64,9 @@ func BuffersInUse() int64 { return bufsInUse.Load() }
 type closeWriter interface{ CloseWrite() error }
 
 // Copy 单向拷贝并返回字节数。使用池化缓冲区，避免每次连接分配。
+// 用 32KB 而不是 16KB：跨境下行常见 20-50Mbps，缓冲翻倍后 syscall 次数减半。
 func Copy(dst io.Writer, src io.Reader) (int64, error) {
-	bp := Get(Size16K)
+	bp := Get(Size32K)
 	defer Put(bp)
 	buf := *bp
 	var written int64

@@ -263,13 +263,22 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	// 所以再压两条公共 DNS 兜着；引擎是并发竞速，多一条不增加耗时。
 	legacy := dnsx.Config{Nameservers: []string{"tunnel://"}, DirectFallback: true}
 	seen := map[string]bool{"tunnel://": true}
-	for _, v := range []string{strings.TrimSpace(opts.DefaultDNS), "223.5.5.5", "119.29.29.29"} {
+	add := func(v string) {
 		if v == "" || seen[v] {
-			continue
+			return
 		}
 		seen[v] = true
-		legacy.Nameservers = append(legacy.Nameservers, "udp://"+v)
+		legacy.Nameservers = append(legacy.Nameservers, v)
 	}
+	if sys := strings.TrimSpace(opts.DefaultDNS); sys != "" {
+		add("udp://" + sys)
+	}
+	// 公共 DNS 优先走 DoH（两个地址的证书都含 IP SAN，不需要 bootstrap）：
+	// 明文 UDP 53 在校园网/运营商侧经常被丢包或劫持，既慢又不安全。
+	add("https://223.5.5.5/dns-query")
+	add("https://1.12.12.12/dns-query")
+	// 加密上游全部不可用时再退回明文 UDP，保证"永远能解析"。
+	legacy.Fallback = []string{"udp://223.5.5.5", "udp://119.29.29.29"}
 	dnsEng := &dnsReloader{deps: dnsDeps, legacy: legacy}
 	if cfg.DNSOpts.Enabled() {
 		dc, warns := dnsx.FromConfig(cfg.DNSOpts, dnsDeps)
@@ -279,7 +288,8 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 			len(cfg.DNSOpts.Nameserver), len(cfg.DNSOpts.Fallback), len(cfg.DNSOpts.NameserverPolicy), len(cfg.DNSOpts.Hosts))
 	} else {
 		dnsEng.set(dnsx.New(legacy, dnsDeps), nil)
-		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → %s → 直连兜底）", strings.Join(legacy.Nameservers, " / "))
+		log.Printf("[DNS] 未配置 dns: 段，使用内置路径（隧道 → %s → 明文兜底 %s）",
+			strings.Join(legacy.Nameservers, " / "), strings.Join(legacy.Fallback, " / "))
 	}
 
 	netx.SetLookup(dnsEng.LookupIP)

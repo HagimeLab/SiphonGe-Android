@@ -12,8 +12,8 @@ android {
         applicationId = "com.hagimelab.siphon"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "0.2.0"
+        versionCode = 6
+        versionName = "0.5.0"
     }
 
     buildFeatures { compose = true }
@@ -36,6 +36,12 @@ dependencies {
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.ui:ui-tooling-preview")
+    // 扫码导入：CameraX 预览 + ZXing 解码
+    implementation("androidx.camera:camera-core:1.3.4")
+    implementation("androidx.camera:camera-camera2:1.3.4")
+    implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("androidx.camera:camera-view:1.3.4")
+    implementation("com.google.zxing:core:3.5.3")
     // bridge 的 gomobile 产物
     implementation(files("libs/bridge.aar"))
 }

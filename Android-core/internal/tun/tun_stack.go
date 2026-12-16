@@ -134,11 +134,34 @@ func (t *Tun) startStack() error {
 			ipv6.NewProtocol,
 		},
 		TransportProtocols: []stack.TransportProtocolFactory{
-			tcp.NewProtocol,
+			// 必须用 NewProtocolCUBIC：tcp.NewProtocol 是 reno，丢一个包 cwnd 直接减半、
+			// 恢复走 slow start 的加性增长；跨境链路丢包常见，reno 单流吞吐能差一半。
+			// CUBIC 是 Linux 默认算法，也是 mihomo/Clash 客户端侧的标准行为。
+			tcp.NewProtocolCUBIC,
 			udp.NewProtocol,
 		},
 	})
 	t.st = st
+
+	// TCP 调优：gvisor 默认接收缓冲 1MB 且不做缓冲调制，跨境高延迟链路上
+	// 单连接吞吐会被窗口卡在 30Mbps 上下（1MB / RTT），4K 视频刚好卡在边缘。
+	// 这里开 SACK + 收缓冲调制，并把收发缓冲上限抬到 8MB，让窗口跟着 BDP 长。
+	sack := tcpip.TCPSACKEnabled(true)
+	moderate := tcpip.TCPModerateReceiveBufferOption(true)
+	rcvRange := tcpip.TCPReceiveBufferSizeRangeOption{
+		Min:     4 << 10,
+		Default: 256 << 10,
+		Max:     8 << 20,
+	}
+	sndRange := tcpip.TCPSendBufferSizeRangeOption{
+		Min:     4 << 10,
+		Default: 256 << 10,
+		Max:     8 << 20,
+	}
+	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &sack)
+	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &moderate)
+	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &rcvRange)
+	_ = st.SetTransportProtocolOption(tcp.ProtocolNumber, &sndRange)
 
 	const nicID = tcpip.NICID(1)
 	if err := st.CreateNIC(nicID, ep); err != nil {
@@ -172,7 +195,13 @@ func (t *Tun) startStack() error {
 
 	// TCP：每个进来的 SYN 生成一个 ForwarderRequest，我们把它变成一个 net.Conn。
 	// 目的地址先解析一次（非法目标直接 RST，别占名额也别起协程），随请求带下去。
-	tcpFwd := tcp.NewForwarder(st, 0, 1024, func(r *tcp.ForwarderRequest) {
+	// rcvWnd 给满 8MB（默认只有 1MB）：NewForwarder 会用 SetReceiveBufferSize
+	// 把这值直接写进每个 accept 出来的连接并关掉自动调参（RcvAutoParams.Disabled），
+	// 所以这个数就是单连接接收窗口的硬上限 —— 4MB 在 300ms 跨境 RTT 下只能撑到
+	// ~105Mbps（4MB/0.3s），实测单流正好卡在 100Mbps 上下。抬到和
+	// TCPReceiveBufferSizeRangeOption.Max 一样的 8MB 才不浪费这条链路。
+	// maxInFlight 与 MaxTCP 对齐，否则第 1025 条并发连接会被直接 RST。
+	tcpFwd := tcp.NewForwarder(st, 8<<20, t.cfg.MaxTCP, func(r *tcp.ForwarderRequest) {
 		dst := t.dstOf(r.ID())
 		if !dst.IsValid() {
 			r.Complete(true)
@@ -243,10 +272,23 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 		return nil
 	}
 	exited := make(chan struct{})
-	pktPool := sync.Pool{New: func() any {
-		b := make([]byte, t.cfg.MTU)
-		return &b
-	}}
+	// 池里每个对象自带 OnRelease 闭包（建池时绑定一次）。以前是每个包现写一个
+	// 闭包 `func(){ *bp = data[:0]; pktPool.Put(bp) }`，它捕获了 bp/data/pktPool，
+	// 每个包都要在堆上分配一个闭包对象；每秒几千个包时就是持续的短命小对象。
+	// 把闭包固化在池对象上，Get/Put 路径就完全零分配。
+	type pktBuf struct {
+		b   []byte
+		rel func()
+	}
+	pktPool := &sync.Pool{}
+	pktPool.New = func() any {
+		p := &pktBuf{b: make([]byte, t.cfg.MTU)}
+		p.rel = func() {
+			p.b = p.b[:0]
+			pktPool.Put(p)
+		}
+		return p
+	}
 	go func() {
 		defer close(exited)
 		bufs := make([][]byte, 32)
@@ -289,16 +331,14 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 						continue
 					}
 				}
-				bp := pktPool.Get().(*[]byte)
-				data := (*bp)[:sz]
+				pb := pktPool.Get().(*pktBuf)
+				data := pb.b[:sz]
 				copy(data, bufs[i][:sz])
+				pb.b = data
 				pkt := buffer.MakeWithData(data)
 				pkb := stack.NewPacketBuffer(stack.PacketBufferOptions{
-					Payload: pkt,
-					OnRelease: func() {
-						*bp = data[:0]
-						pktPool.Put(bp)
-					},
+					Payload:   pkt,
+					OnRelease: pb.rel,
 				})
 				t.ep.InjectInbound(proto, pkb)
 				pkb.DecRef()
@@ -608,7 +648,9 @@ func (t *Tun) sniffHost(c net.Conn) (string, []byte, string) {
 	buf := sniffBufPool.Get().(*[]byte)
 	defer sniffBufPool.Put(buf)
 
-	_ = c.SetReadDeadline(time.Now().Add(200 * time.Millisecond))
+	// 超时从 200ms 收到 80ms：这一步卡在拨号之前串行执行，多等一毫秒都是
+	// 首屏延迟。回环上首包通常个位数毫秒就到，80ms 只兜极端情况。
+	_ = c.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
 	n, err := c.Read(*buf)
 	_ = c.SetReadDeadline(time.Time{})
 	if err != nil || n <= 0 {

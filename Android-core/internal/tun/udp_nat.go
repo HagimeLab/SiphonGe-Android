@@ -43,9 +43,11 @@ type udpFrame struct {
 
 const (
 	protoUDP = 17
-	// udpNatQueue 是单会话上行队列长度：QUIC 突发（握手 + 重传）几十个包，
-	// 队列太短会在拨号还没完成时丢包，太长则单个卡住的会话吃掉内存。
-	udpNatQueue = 64
+	// udpNatQueue 是单会话上行队列长度：QUIC 视频下行（4K 常见 20-40Mbps，
+	// 1500B 包约 3000 包/秒）在写回 TUN 的一瞬间会有几十上百包的突发，
+	// 64 太浅，队列一满就丢，QUIC 只能靠重传补，表现就是卡顿。
+	// 512 包 ≈ 768KB/会话，够吸收一次典型突发，又不至于让卡死的会话吃太多内存。
+	udpNatQueue = 512
 )
 
 // udpNoReplyCap 是"一个回包都没收到过的会话"的回收上限，按**距最近活动**算，
@@ -122,6 +124,15 @@ func parseUDPFrame(b []byte) (udpFrame, bool) {
 // buildUDPReply 按"源 = 真实对端、目的 = 应用侧源地址"造一个回包。
 // 两者地址族不一致（远端 v4、应用 v6）时返回 nil——这种组合只能丢。
 func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte) []byte {
+	buf := make([]byte, 48+8+len(payload))
+	return buildUDPReplyInto(buf, srcIP, dstIP, sport, dport, payload)
+}
+
+// buildUDPReplyInto 同 buildUDPReply，但把回包写进调用方给的 dst（容量至少 48+8+len(payload)），
+// 返回有效切片。下行方向（QUIC 视频流）一秒几百上千个包，每个都 make 一块
+// 1.5KB 的短命数组是热路径上最大的一笔分配；readLoop 拿一块常驻 scratch 复用它。
+// 地址族不一致或 dst 容量不够时返回 nil。
+func buildUDPReplyInto(dst []byte, srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte) []byte {
 	ul := 8 + len(payload)
 	if ul > 0xffff {
 		return nil
@@ -129,7 +140,10 @@ func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte)
 	srcIP = srcIP.Unmap()
 	dstIP = dstIP.Unmap()
 	if srcIP.Is4() && dstIP.Is4() {
-		pkt := make([]byte, 20+ul)
+		if cap(dst) < 20+ul {
+			return nil
+		}
+		pkt := dst[:20+ul]
 		pkt[0] = 0x45
 		binary.BigEndian.PutUint16(pkt[2:4], uint16(len(pkt)))
 		pkt[8] = 64 // TTL
@@ -146,7 +160,10 @@ func buildUDPReply(srcIP, dstIP netip.Addr, sport, dport uint16, payload []byte)
 		return pkt
 	}
 	if srcIP.Is6() && dstIP.Is6() {
-		pkt := make([]byte, 40+ul)
+		if cap(dst) < 40+ul {
+			return nil
+		}
+		pkt := dst[:40+ul]
 		pkt[0] = 0x60
 		binary.BigEndian.PutUint16(pkt[4:6], uint16(ul))
 		pkt[6] = protoUDP
@@ -611,6 +628,9 @@ func (s *natSess) readLoop(sess UDPSession) {
 	t := s.n.t
 	buf := t.getBuf()
 	defer t.putBuf(buf)
+	// 回包构造的复用区：一个会话只分一次，避免每个下行 UDP 包都 make 一块新数组。
+	// 大小按 MTU+IPv6 头(40)+UDP 头(8) 给足，超过 MTU 的包下面照旧计数丢弃。
+	scratch := make([]byte, t.cfg.MTU+48)
 
 	idle := t.cfg.Timeout
 	if idle <= 0 {
@@ -663,8 +683,13 @@ func (s *natSess) readLoop(sess UDPSession) {
 		if fake := s.fakeFor(srcIP, sport); fake.IsValid() {
 			out = fake
 		}
-		pkt := buildUDPReply(out, s.src.Addr(), sport, s.src.Port(), buf[:n])
+		pkt := buildUDPReplyInto(scratch, out, s.src.Addr(), sport, s.src.Port(), buf[:n])
 		if pkt == nil {
+			// 装不下要么是地址族对不上（正常丢），要么是 48+len 已经超出 scratch，
+			// 后者对应的就是原先"超出 MTU 的大包"那条计数。
+			if 48+8+n > len(scratch) {
+				atomic.AddInt64(&t.udpTooBig, 1)
+			}
 			continue
 		}
 		if len(pkt) > t.cfg.MTU {

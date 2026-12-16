@@ -1,12 +1,37 @@
 package com.hagimelab.siphon
 
+import android.Manifest
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.graphics.Matrix
+import android.graphics.SurfaceTexture
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.provider.OpenableColumns
+import android.provider.Settings
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import android.util.Log
+import android.view.Surface
+import android.view.TextureView
+import androidx.camera.core.CameraSelector
+import androidx.camera.core.ImageAnalysis
+import androidx.camera.core.ImageProxy
+import androidx.camera.core.Preview
+import androidx.camera.lifecycle.ProcessCameraProvider
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
@@ -15,24 +40,34 @@ import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -48,60 +83,98 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.DpOffset
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.MultiFormatReader
+import com.google.zxing.PlanarYUVLuminanceSource
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
 import bridge.Bridge
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
+import java.util.concurrent.Executors
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.roundToInt
+import kotlin.math.roundToLong
+import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import kotlin.math.roundToInt
-import kotlin.math.roundToLong
 
 data class ProxyMemberUi(
     val name: String,
@@ -117,28 +190,74 @@ data class ProxyGroupUi(
     val members: List<ProxyMemberUi>,
 )
 
-data class ConfigCounts(val proxies: Int, val groups: Int, val rules: Int)
+/** 一轮逐节点测速的收尾统计。 */
+private data class SpeedReport(val total: Int, val ok: Int, val best: Long)
 
-private data class LogLine(val level: String, val text: String, val time: String)
+/**
+ * 节点测速的探测目标。
+ *
+ * 原来用 cp.cloudflare.com，但这个域名在直连和部分线路上解析/握手都不通，
+ * 会把本来健康的节点统一判成连接失败。换成国内可达的 204 端点后，
+ * 同一批节点立刻能测出延迟。
+ */
+private const val SPEED_TARGET_URL = "http://connect.rom.miui.com/generate_204"
+
+/** 直连/拒绝这类成员不参与测速，不能被算进「待测」，否则会一直停在「测速中」。 */
+private fun isBypassType(type: String): Boolean {
+    val k = type.lowercase(Locale.US)
+    return k == "direct" || k == "reject"
+}
+
+data class ConfigCounts(
+    val proxies: Int,
+    val groups: Int,
+    val rules: Int,
+    val fakeIp: String = "198.19.0.0/16",
+)
+
+private data class LogLine(val level: String, val text: String, val time: String, val key: String = "")
 
 private const val TAB_OVERVIEW = 0
-private const val TAB_NODES = 1
-private const val TAB_LOGS = 2
-private const val TAB_SETTINGS = 3
+private const val TAB_LOGS = 1
+private const val TAB_SETTINGS = 2
 
-// 回弹缓出：入场用它（0.16,1,0.3,1 ≈ iOS 的 easeOutExpo），退出用更快的 tween。
-private val EaseOut = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+private val EaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
-/** 按下即缩的手感，松手用弹簧回到原尺寸；不给 clickable 加涟漪，暗色界面里涟漪很廉价。 */
+/** 卡片：更亮的底 + 顶部一道高光 + 极淡描边，深色下也能「浮」起来。 */
+private fun Modifier.surfaceCard(
+    radius: Dp = 20.dp,
+    color: Color = Surface,
+    bordered: Boolean = true,
+    highlight: Boolean = true,
+): Modifier {
+    val shape = RoundedCornerShape(radius)
+    // 白纸上的卡片靠极淡投影浮起，不再画顶部高光（浅底上那道白线是看不见的）
+    var base = if (highlight) {
+        this.shadow(
+            elevation = 3.dp,
+            shape = shape,
+            clip = false,
+            ambientColor = Color.Black.copy(alpha = 0.55f),
+            spotColor = Color.Black.copy(alpha = 0.55f),
+        )
+    } else {
+        this
+    }
+    base = base.clip(shape).background(color)
+    if (bordered) base = base.border(1.dp, Hairline, shape)
+    return base
+}
+
+/** 按下轻缩，松手用高阻尼弹簧回位；暗色界面不加涟漪。 */
 @Composable
 private fun Modifier.pressScale(
     source: MutableInteractionSource,
-    pressedScale: Float = 0.96f,
+    pressedScale: Float = 0.97f,
 ): Modifier {
     val pressed by source.collectIsPressedAsState()
     val s by animateFloatAsState(
         targetValue = if (pressed) pressedScale else 1f,
-        animationSpec = spring(dampingRatio = 0.55f, stiffness = 520f),
+        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
         label = "pressScale",
     )
     return this.graphicsLayer {
@@ -147,7 +266,6 @@ private fun Modifier.pressScale(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun SiphonApp(
     state: VpnState,
@@ -157,29 +275,66 @@ fun SiphonApp(
     onResetConnections: () -> Unit,
 ) {
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val prefs = remember { context.getSharedPreferences(SiphonVpnService.PREFS, Context.MODE_PRIVATE) }
 
     var tab by remember { mutableIntStateOf(TAB_OVERVIEW) }
     var groups by remember { mutableStateOf<List<ProxyGroupUi>>(emptyList()) }
     var delays by remember { mutableStateOf<Map<String, Long>>(emptyMap()) }
     var testing by remember { mutableStateOf<String?>(null) }
+    var speedReport by remember { mutableStateOf<SpeedReport?>(null) }
+    // 本轮已经测完但失败的节点：立即从「测速中」切成「超时」，不必等整组跑完
+    var speedFailed by remember { mutableStateOf<Set<String>>(emptySet()) }
     var counts by remember { mutableStateOf(ConfigCounts(0, 0, 0)) }
     var summary by remember { mutableStateOf("—") }
 
-    var importOpen by remember { mutableStateOf(false) }
-    var confirmDisconnect by remember { mutableStateOf(false) }
+    var importKind by remember { mutableStateOf<String?>(null) }
+    var importSeed by remember { mutableStateOf("") }
+    var qrOpen by remember { mutableStateOf(false) }
+    var subsSheetOpen by remember { mutableStateOf(false) }
+    var nodeSheetOpen by remember { mutableStateOf(false) }
+    var subs by remember { mutableStateOf<List<Subscription>>(emptyList()) }
     var toast by remember { mutableStateOf<String?>(null) }
+    // 出口 IP 画像（地址 / 机房属性 / 纯净度），连上之后查一次
+    var egress by remember { mutableStateOf<EgressInfo?>(null) }
+    var egressLoading by remember { mutableStateOf(false) }
+    var egressTick by remember { mutableIntStateOf(0) }
 
     var modeIndex by remember { mutableIntStateOf(0) }
     val modes = listOf("rule", "global", "direct")
+    val modeLabels = listOf("规则", "全局", "直连")
 
     val nowMap = remember(groups) { groups.associate { it.name to it.now } }
-    val activeNode = remember(groups) {
-        resolveName(groups.firstOrNull()?.now.orEmpty(), nowMap)
-    }
+    val activeNode = remember(groups) { resolveName(groups.firstOrNull()?.now.orEmpty(), nowMap) }
     val activeMember = groups.firstOrNull()?.members?.firstOrNull { it.name == activeNode }
+    val activeSub = remember(subs) {
+        val id = SubscriptionStore.activeId(context)
+        subs.firstOrNull { it.id == id }
+    }
 
     LaunchedEffect(Unit) {
-        modeIndex = runCatching { modes.indexOf(Bridge.mode()).coerceAtLeast(0) }.getOrDefault(0)
+        val saved = prefs.getString(SiphonVpnService.KEY_MODE, "rule") ?: "rule"
+        modeIndex = modes.indexOf(saved).coerceAtLeast(0)
+    }
+
+    // 走势采样挂在页面容器之外：切 tab 只是把概览移出组合树，采样不能停
+    LaunchedEffect(state.tick) {
+        if (!state.running || state.tick <= 0L) return@LaunchedEffect
+        val prev = TrafficTrend.lastTick
+        TrafficTrend.lastTick = state.tick
+        TrafficTrend.push(
+            state.downRate.toFloat(),
+            state.upRate.toFloat(),
+            (state.tick - prev).toInt(),
+        )
+    }
+    LaunchedEffect(state.running) {
+        if (state.running) {
+            if (SessionClock.startedAt == 0L) SessionClock.startedAt = System.currentTimeMillis()
+        } else {
+            SessionClock.startedAt = 0L
+            TrafficTrend.reset()
+        }
     }
 
     suspend fun refreshSummary() {
@@ -191,11 +346,12 @@ fun SiphonApp(
         }
         counts = if (json == null || json.has("error")) ConfigCounts(0, 0, 0) else ConfigCounts(
             json.optInt("proxies"), json.optInt("groups"), json.optInt("rules"),
+            json.optString("fakeIp", "198.19.0.0/16"),
         )
         summary = when {
             json == null -> "默认直连配置"
             json.has("error") -> "配置异常"
-            else -> "${counts.proxies} 节点 · ${counts.groups} 组 · ${counts.rules} 规则"
+            else -> "${counts.proxies} 节点 · ${counts.groups} 分组 · ${counts.rules} 规则"
         }
     }
 
@@ -206,174 +362,770 @@ fun SiphonApp(
         }
     }
 
-    LaunchedEffect(Unit) { refreshSummary() }
+    fun selectProxy(groupName: String, member: ProxyMemberUi) {
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                runCatching { Bridge.selectProxy(groupName, member.name) }.exceptionOrNull()
+            }
+            val kind = member.type.lowercase(Locale.US)
+            toast = when {
+                err != null -> "切换失败：${err.message}"
+                kind != "direct" && kind != "reject" && !member.ok && member.delayMs <= 0L ->
+                    "已切换到 ${stripEmoji(member.name)}，该节点未通过健康检查"
+                else -> "已切换到 ${stripEmoji(member.name)}"
+            }
+            refreshGroups()
+            // 换节点等于换出口，IP 画像得重新查
+            if (err == null) egressTick++
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) { runCatching { SubscriptionStore.ensureMigrated(context, configFile) } }
+        subs = withContext(Dispatchers.IO) { runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList()) }
+        refreshSummary()
+    }
+    // 订阅自动刷新：按每份订阅自己设的间隔重拉，到点就换。
+    // 失败的压一小时再试，免得每轮都去撞同一个坏链接。
+    val stateRef = rememberUpdatedState(state)
+    val refreshCooldown = remember { mutableMapOf<String, Long>() }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val due = withContext(Dispatchers.IO) {
+                runCatching { SubscriptionStore.dueForRefresh(context) }.getOrDefault(emptyList())
+            }
+            val now = System.currentTimeMillis()
+            val todo = due.filter { (refreshCooldown[it.id] ?: 0L) < now }
+            if (todo.isNotEmpty()) {
+                val okIds = mutableSetOf<String>()
+                for (item in todo) {
+                    val err = withContext(Dispatchers.IO) {
+                        runCatching { SubscriptionStore.refresh(context, item) }.exceptionOrNull()
+                    }
+                    if (err == null) {
+                        okIds += item.id
+                        refreshCooldown.remove(item.id)
+                    } else {
+                        refreshCooldown[item.id] = now + 3_600_000L
+                    }
+                }
+                if (okIds.isNotEmpty()) {
+                    subs = withContext(Dispatchers.IO) {
+                        runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+                    }
+                    val activeId = SubscriptionStore.activeId(context)
+                    val cur = subs.firstOrNull { it.id == activeId }
+                    if (cur != null && okIds.contains(activeId)) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { SubscriptionStore.activate(context, cur, configFile) }
+                        }
+                        if (stateRef.value.running) {
+                            withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() } }
+                        }
+                        refreshSummary()
+                        groups = withContext(Dispatchers.IO) {
+                            runCatching { parseGroups(Bridge.proxiesJSON()) }.getOrDefault(emptyList())
+                        }
+                        toast = "订阅已更新：${cur.name}"
+                        if (stateRef.value.running) egressTick++
+                    }
+                }
+            }
+            delay(30_000)
+        }
+    }
     LaunchedEffect(state.running) {
         refreshGroups()
-        if (state.running) refreshSummary()
-        modeIndex = runCatching { modes.indexOf(Bridge.mode()).coerceAtLeast(0) }.getOrDefault(0)
+        if (state.running) {
+            refreshSummary()
+            modeIndex = runCatching { modes.indexOf(Bridge.mode()).coerceAtLeast(0) }.getOrDefault(0)
+            while (true) {
+                delay(3000)
+                refreshGroups()
+            }
+        } else {
+            val saved = prefs.getString(SiphonVpnService.KEY_MODE, "rule") ?: "rule"
+            modeIndex = modes.indexOf(saved).coerceAtLeast(0)
+        }
     }
     LaunchedEffect(toast) {
         if (toast != null) { delay(2200); toast = null }
     }
+    // 出口 IP：连上后等隧道稳定再查，避免查到切换前的旧出口；断开就清空。
+    // 分组名进 key：配置刚加载完那会儿 groups 还是空的，等它到齐再查一次，
+    // 否则会带着空组名去问内核，被兜底成本机直连的地址。
+    // activeNode 也进 key：健康检查每轮（约 3 分钟）把「自动选择」切到更快的节点后，
+    // 出口 IP 必须跟着换，否则界面还挂着上一个节点的地址。
+    val primaryGroup = groups.firstOrNull()?.name.orEmpty()
+    LaunchedEffect(state.running, egressTick, primaryGroup, activeNode) {
+        if (!state.running || primaryGroup.isEmpty()) {
+            egress = null
+            egressLoading = false
+            return@LaunchedEffect
+        }
+        egress = null
+        egressLoading = true
+        delay(1200)
+        // 刚连上那几秒，健康检查还没把活节点提上来，自动选择的当前出站还停在列表第一个
+        // （多半是死节点），一次查询很容易撞死节点报「出口未响应」，手动点重试立马就好。
+        // 这里失败后自己接着重试（内核侧 EgressJSON 内部也会换着租约重试），不把失败态甩给用户。
+        var info: EgressInfo? = null
+        for (attempt in 0 until 2) {
+            if (attempt > 0) delay(600)
+            info = withContext(Dispatchers.IO) { probeEgress(primaryGroup) }
+            if (info != null) break
+        }
+        egress = info
+        egressLoading = false
+    }
+    LaunchedEffect(speedReport) {
+        if (speedReport != null) { delay(6500); speedReport = null }
+    }
 
     fun runSpeedTest(group: ProxyGroupUi) {
         if (!state.running) { toast = "先连接再测速"; return }
+        if (testing != null) return
+        val targets = group.members.filter {
+            val k = it.type.lowercase(Locale.US)
+            k != "direct" && k != "reject"
+        }
+        if (targets.isEmpty()) { toast = "没有可测速的节点"; return }
         testing = group.name
-        toast = "测速中 · ${stripEmoji(group.name)}"
+        speedReport = null
+        speedFailed = emptySet()
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                runCatching { parseDelays(Bridge.testGroupDelay(group.name, "", 5000)) }.getOrDefault(emptyMap())
+            // 探测目标用国内可达的 204 端点：cp.cloudflare.com 在直连/部分线路上不通，
+            // 会把「节点其实正常」误判成 -1。
+            val sem = java.util.concurrent.Semaphore(6)
+            val results = coroutineScope {
+                targets.map { m ->
+                    async(Dispatchers.IO) {
+                        sem.acquire()
+                        val ms = try {
+                            runCatching {
+                                Bridge.testNodeDelay(group.name, m.name, SPEED_TARGET_URL, 5000)
+                            }.getOrDefault(-9L)
+                        } finally {
+                            sem.release()
+                        }
+                        // 每测完一个就推给 UI：成功写延迟，失败立刻标「超时」
+                        withContext(Dispatchers.Main) {
+                            if (ms > 0) delays = delays + (m.name to ms) else speedFailed = speedFailed + m.name
+                        }
+                        ms
+                    }
+                }.awaitAll()
             }
-            delays = delays + res
+            val okList = results.filter { it > 0 }
             testing = null
-            toast = if (res.isEmpty()) "测速失败" else "测速完成 · ${res.count { it.value > 0 }} 可用"
+            speedReport = SpeedReport(
+                total = targets.size,
+                ok = okList.size,
+                best = okList.minOrNull() ?: 0L,
+            )
+            refreshGroups()
         }
     }
 
     fun toggleVpn() {
         when {
-            state.running -> confirmDisconnect = true
+            state.running -> {
+                onDisconnect()
+                toast = "正在断开"
+            }
             state.connecting -> onDisconnect()
             else -> onConnect()
         }
     }
 
+    val overlayOpen = importKind != null || subsSheetOpen || nodeSheetOpen || qrOpen
+    val recede by animateFloatAsState(
+        targetValue = if (overlayOpen) 1f else 0f,
+        animationSpec = spring(dampingRatio = 0.86f, stiffness = 340f),
+        label = "recede",
+    )
+
     Box(Modifier.fillMaxSize().background(Bg)) {
-        // 页面切换按方向轻微横移 + 交叉淡入：左页往左走、右页往右走，不整屏硬切。
-        AnimatedContent(
-            targetState = tab,
-            transitionSpec = {
-                val dir = if (targetState > initialState) 1 else -1
-                (
-                    fadeIn(tween(180, easing = EaseOut)) +
-                        slideInHorizontally(tween(280, easing = EaseOut)) { it / 14 * dir }
-                    ).togetherWith(
-                    fadeOut(tween(140)) +
-                        slideOutHorizontally(tween(220, easing = EaseOut)) { -it / 14 * dir }
+        Column(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val s = 1f - 0.035f * recede
+                    scaleX = s
+                    scaleY = s
+                    alpha = 1f - 0.26f * recede
+                },
+        ) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                AnimatedContent(
+                    targetState = tab,
+                    modifier = Modifier.fillMaxSize(),
+                    transitionSpec = {
+                        val dir = if (targetState > initialState) 1 else -1
+                        (
+                            fadeIn(tween(180, easing = EaseOut)) +
+                                slideInHorizontally(tween(260, easing = EaseOut)) { it / 18 * dir }
+                            ).togetherWith(
+                            fadeOut(tween(140)) +
+                                slideOutHorizontally(tween(220, easing = EaseOut)) { -it / 18 * dir }
+                        )
+                    },
+                    label = "pages",
+                ) { current ->
+                    when (current) {
+                        TAB_OVERVIEW -> OverviewScreen(
+                            state = state,
+                            groups = groups,
+                            delays = delays,
+                            counts = counts,
+                            activeNode = activeNode,
+                            activeMember = activeMember,
+                            egress = egress,
+                            egressLoading = egressLoading,
+                            onRetryEgress = { egressTick++ },
+                            modeIndex = modeIndex,
+                            modeLabels = modeLabels,
+                            onMode = { idx ->
+                                modeIndex = idx
+                                prefs.edit().putString(SiphonVpnService.KEY_MODE, modes[idx]).apply()
+                                scope.launch {
+                                    if (!state.running) {
+                                        toast = "路由模式：${modeLabels[idx]}，连接后生效"
+                                        return@launch
+                                    }
+                                    val err = withContext(Dispatchers.IO) {
+                                        runCatching { Bridge.setMode(modes[idx]) }.exceptionOrNull()
+                                    }
+                                    toast = if (err == null) "路由模式：${modeLabels[idx]}" else "切换失败：${err.message}"
+                                }
+                            },
+                            onToggle = { toggleVpn() },
+                            activeSub = activeSub,
+                            onOpenSubs = { subsSheetOpen = true },
+                            onImportRemote = {
+                                importSeed = ""
+                                importKind = SubscriptionStore.KIND_REMOTE
+                            },
+                            onImportLocal = {
+                                importSeed = ""
+                                importKind = SubscriptionStore.KIND_LOCAL
+                            },
+                            onImportQr = { qrOpen = true },
+                            onOpenNodes = { nodeSheetOpen = true },
+                            onSelectMember = { member ->
+                                selectProxy(groups.firstOrNull()?.name.orEmpty(), member)
+                            },
+                        )
+
+                        TAB_LOGS -> LogsScreen(state = state, onToast = { toast = it })
+
+                        TAB_SETTINGS -> SettingsScreen(
+                            state = state,
+                            counts = counts,
+                            summary = summary,
+                            onResetNetwork = {
+                                scope.launch {
+                                    val err = withContext(Dispatchers.IO) { runCatching { Bridge.resetNetwork() }.exceptionOrNull() }
+                                    toast = if (err == null) "已重绑网络" else "重绑失败：${err.message}"
+                                }
+                            },
+                            onReloadConfig = {
+                                scope.launch {
+                                    val err = withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() }.exceptionOrNull() }
+                                    toast = if (err == null) "配置已热重载" else "重载失败：${err.message}"
+                                    if (err == null) { refreshSummary(); refreshGroups() }
+                                }
+                            },
+                            onRequestDisconnect = {
+                                if (state.running) {
+                                    onDisconnect()
+                                    toast = "正在断开"
+                                }
+                            },
+                            onToast = { toast = it },
+                        )
+                    }
+                }
+
+                ToastHost(toast, Modifier.align(Alignment.BottomCenter))
+                SpeedReportHost(
+                    report = speedReport,
+                    onDismiss = { speedReport = null },
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
                 )
-            },
-            label = "pages",
-        ) { current ->
-            when (current) {
-                TAB_OVERVIEW -> OverviewScreen(
-                state = state,
-                groups = groups,
-                delays = delays,
-                counts = counts,
-                summary = summary,
-                activeNode = activeNode,
-                activeMember = activeMember,
-                modeIndex = modeIndex,
-                onMode = { idx ->
-                    modeIndex = idx
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) {
-                            runCatching { Bridge.setMode(modes[idx]) }.exceptionOrNull()
-                        }
-                        toast = if (err == null) "路由模式 · ${modeLabels[idx]}" else "切换失败：${err.message}"
-                    }
-                },
-                onToggle = { toggleVpn() },
-                onImport = { importOpen = true },
-                onMore = { tab = TAB_NODES },
-                onSelectMember = { member ->
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) {
-                            runCatching { Bridge.selectProxy(groups.firstOrNull()?.name.orEmpty(), member.name) }.exceptionOrNull()
-                        }
-                        toast = if (err == null) "已切换到 ${stripEmoji(member.name)}" else "切换失败：${err.message}"
-                        refreshGroups()
-                    }
-                },
-                onResetNetwork = {
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) { runCatching { Bridge.resetNetwork() }.exceptionOrNull() }
-                        toast = if (err == null) "已重绑网络" else "重绑失败：${err.message}"
-                    }
-                },
-            )
-            TAB_NODES -> NodesScreen(
-                state = state,
-                groups = groups,
-                delays = delays,
-                testing = testing,
-                onTest = { g -> runSpeedTest(g) },
-                onSelect = { group, member ->
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) {
-                            runCatching { Bridge.selectProxy(group.name, member.name) }.exceptionOrNull()
-                        }
-                        toast = if (err == null) "已切换到 ${stripEmoji(member.name)}" else "切换失败：${err.message}"
-                        refreshGroups()
-                    }
-                },
-                onConnect = { toggleVpn() },
-            )
-            TAB_LOGS -> LogsScreen(state = state)
-            TAB_SETTINGS -> SettingsScreen(
-                state = state,
-                counts = counts,
-                summary = summary,
-                onImport = { importOpen = true },
-                onResetNetwork = {
-                    scope.launch {
-                        val err = withContext(Dispatchers.IO) { runCatching { Bridge.resetNetwork() }.exceptionOrNull() }
-                        toast = if (err == null) "已重绑网络" else "重绑失败：${err.message}"
-                    }
-                },
-                onRequestDisconnect = { if (state.running) confirmDisconnect = true },
-            )
             }
+            DockTabBar(tab = tab, onSelect = { tab = it })
         }
 
-        FloatingTabBar(
-            tab = tab,
-            onSelect = { tab = it },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 10.dp),
-        )
-
-        AnimatedVisibility(
-            visible = toast != null,
-            enter = fadeIn(tween(160, easing = EaseOut)) +
-                slideInVertically(
-                    animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
-                    initialOffsetY = { it / 2 },
-                ),
-            exit = fadeOut(tween(160)) + slideOutVertically(tween(180)) { it / 3 },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 96.dp),
-        ) { ToastPill(toast.orEmpty()) }
-
-        if (importOpen) {
+        importKind?.let { kind ->
             ImportSheet(
                 configFile = configFile,
                 running = state.running,
-                onDismiss = { importOpen = false },
+                initialKind = kind,
+                seedUrl = importSeed,
+                onDismiss = {
+                    importKind = null
+                    importSeed = ""
+                },
                 onDone = { msg ->
-                    importOpen = false
+                    importKind = null
+                    importSeed = ""
                     toast = msg
-                    scope.launch { refreshSummary(); refreshGroups() }
+                    scope.launch {
+                        subs = withContext(Dispatchers.IO) {
+                            runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+                        }
+                        refreshSummary()
+                        refreshGroups()
+                    }
+                },
+            )
+        }
+
+        if (subsSheetOpen) {
+            SubscriptionSheet(
+                subs = subs,
+                activeId = SubscriptionStore.activeId(context),
+                onDismiss = { subsSheetOpen = false },
+                onImport = {
+                    subsSheetOpen = false
+                    importSeed = ""
+                    importKind = SubscriptionStore.KIND_REMOTE
+                },
+                onSwitchSub = { sub ->
+                    scope.launch {
+                        val ok = withContext(Dispatchers.IO) {
+                            runCatching { SubscriptionStore.activate(context, sub, configFile) }.getOrDefault(false)
+                        }
+                        if (!ok) {
+                            toast = "切换失败：订阅文件缺失"
+                        } else {
+                            val reloadErr = if (state.running) {
+                                withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() }.exceptionOrNull() }
+                            } else null
+                            toast = when {
+                                !state.running -> "已切换到 ${sub.name}，连接后生效"
+                                reloadErr == null -> "已切换到 ${sub.name}"
+                                else -> "已切换，重载失败：${reloadErr.message}"
+                            }
+                            subs = withContext(Dispatchers.IO) {
+                                runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+                            }
+                            refreshSummary()
+                            refreshGroups()
+                            // 切完订阅留在面板里，方便接着挑节点
+                        }
+                    }
+                },
+                onDeleteSub = { sub ->
+                    scope.launch {
+                        withContext(Dispatchers.IO) { SubscriptionStore.remove(context, sub.id) }
+                        subs = withContext(Dispatchers.IO) {
+                            runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+                        }
+                        toast = "已删除 ${sub.name}"
+                    }
+                },
+            )
+        }
+
+        if (nodeSheetOpen) {
+            NodePickerSheet(
+                state = state,
+                groups = groups,
+                delays = delays,
+                failedNodes = speedFailed,
+                testing = testing,
+                onDismiss = { nodeSheetOpen = false },
+                onTest = { g -> runSpeedTest(g) },
+                onSelect = { group, member ->
+                    selectProxy(group.name, member)
+                    nodeSheetOpen = false
+                },
+            )
+        }
+
+        if (qrOpen) {
+            QrScanSheet(
+                onDismiss = { qrOpen = false },
+                onScanned = { url ->
+                    qrOpen = false
+                    importSeed = url
+                    importKind = SubscriptionStore.KIND_REMOTE
                 },
             )
         }
     }
+}
 
-    if (confirmDisconnect) {
-        DisconnectDialog(
-            summary = summary,
-            onDismiss = { confirmDisconnect = false },
-            onConfirm = {
-                confirmDisconnect = false
-                onDisconnect()
-                toast = "正在断开…"
-            },
+// ---------------------------------------------------------------------------
+// 图标（统一 24 网格、1.8 描边、圆端帽）
+// ---------------------------------------------------------------------------
+
+private enum class IconKind {
+    Route, Server, Logs, Sliders, Plus, ChevronRight, Close, Copy, Check, Search, ArrowRight, ChevronDoubleRight, Pulse,
+    QrCode, FileDoc, Link
+}
+
+@Composable
+private fun AppIcon(
+    kind: IconKind,
+    color: Color,
+    size: Dp = 20.dp,
+    strokeWidth: Dp = 1.8.dp,
+    modifier: Modifier = Modifier,
+) {
+    Canvas(modifier.size(size)) {
+        val k = this.size.minDimension / 24f
+        fun o(x: Float, y: Float) = Offset(x * k, y * k)
+        val sw = strokeWidth.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        fun line(x1: Float, y1: Float, x2: Float, y2: Float) {
+            drawLine(color, o(x1, y1), o(x2, y2), strokeWidth = sw, cap = StrokeCap.Round)
+        }
+        when (kind) {
+            IconKind.Route -> {
+                drawCircle(color, 2.6f * k, o(5f, 17.5f), style = stroke)
+                drawCircle(color, 2.6f * k, o(19f, 6.5f), style = stroke)
+                val p = Path().apply {
+                    moveTo(7f * k, 16f * k)
+                    cubicTo(12f * k, 15f * k, 11f * k, 7f * k, 16.2f * k, 7f * k)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            IconKind.Server -> {
+                drawRoundRect(color, o(4f, 4.5f), Size(16f * k, 6.5f * k), CornerRadius(2f * k), style = stroke)
+                drawRoundRect(color, o(4f, 13f), Size(16f * k, 6.5f * k), CornerRadius(2f * k), style = stroke)
+                drawCircle(color, 1.2f * k, o(7.6f, 7.75f))
+                drawCircle(color, 1.2f * k, o(7.6f, 16.25f))
+                line(11.2f, 7.75f, 16.6f, 7.75f)
+                line(11.2f, 16.25f, 16.6f, 16.25f)
+            }
+            IconKind.Logs -> {
+                line(5.5f, 5.5f, 20f, 5.5f)
+                line(5.5f, 9.8f, 16f, 9.8f)
+                line(5.5f, 14.2f, 20f, 14.2f)
+                line(5.5f, 18.5f, 13.5f, 18.5f)
+            }
+            IconKind.Sliders -> {
+                listOf(6.5f to 8.5f, 12f to 15.5f, 17.5f to 7.5f).forEach { (y, kx) ->
+                    line(4f, y, kx - 3f, y)
+                    line(kx + 3f, y, 20f, y)
+                    drawCircle(color, 2.3f * k, o(kx, y))
+                }
+            }
+            IconKind.Plus -> {
+                line(12f, 5f, 12f, 19f)
+                line(5f, 12f, 19f, 12f)
+            }
+            IconKind.ChevronRight -> {
+                val p = Path().apply {
+                    moveTo(9f * k, 6f * k)
+                    lineTo(15f * k, 12f * k)
+                    lineTo(9f * k, 18f * k)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            IconKind.Close -> {
+                line(6f, 6f, 18f, 18f)
+                line(18f, 6f, 6f, 18f)
+            }
+            IconKind.Copy -> {
+                drawRoundRect(color, o(8.5f, 8.5f), Size(11f * k, 11f * k), CornerRadius(2f * k), style = stroke)
+                val p = Path().apply {
+                    moveTo(5.5f * k, 15.5f * k)
+                    lineTo(5.5f * k, 6.5f * k)
+                    quadraticBezierTo(5.5f * k, 4.5f * k, 7.5f * k, 4.5f * k)
+                    lineTo(15.5f * k, 4.5f * k)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            IconKind.Check -> {
+                val p = Path().apply {
+                    moveTo(5f * k, 12.5f * k)
+                    lineTo(10f * k, 17.5f * k)
+                    lineTo(19f * k, 7f * k)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            IconKind.Search -> {
+                drawCircle(color, 5.8f * k, o(10.5f, 10.5f), style = stroke)
+                line(15f, 15f, 20f, 20f)
+            }
+            IconKind.ArrowRight -> {
+                line(5f, 12f, 19f, 12f)
+                val p = Path().apply {
+                    moveTo(13f * k, 6f * k)
+                    lineTo(19f * k, 12f * k)
+                    lineTo(13f * k, 18f * k)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            IconKind.ChevronDoubleRight -> {
+                val p1 = Path().apply {
+                    moveTo(6f * k, 6.5f * k)
+                    lineTo(11f * k, 12f * k)
+                    lineTo(6f * k, 17.5f * k)
+                }
+                val p2 = Path().apply {
+                    moveTo(13f * k, 6.5f * k)
+                    lineTo(18f * k, 12f * k)
+                    lineTo(13f * k, 17.5f * k)
+                }
+                drawPath(p1, color, style = stroke)
+                drawPath(p2, color, style = stroke)
+            }
+            IconKind.Pulse -> {
+                val p = Path().apply {
+                    moveTo(3f * k, 12.5f * k)
+                    lineTo(8f * k, 12.5f * k)
+                    lineTo(10.5f * k, 6.5f * k)
+                    lineTo(13.5f * k, 17.5f * k)
+                    lineTo(16f * k, 12.5f * k)
+                    lineTo(21f * k, 12.5f * k)
+                }
+                drawPath(p, color, style = stroke)
+            }
+            IconKind.QrCode -> {
+                // 左上 / 右上 / 左下三个定位角 + 右下一点内容
+                fun corner(x: Float, y: Float) {
+                    drawRoundRect(color, o(x, y), Size(7f * k, 7f * k), CornerRadius(1.6f * k), style = stroke)
+                    drawRoundRect(color, o(x + 2.4f, y + 2.4f), Size(2.2f * k, 2.2f * k), CornerRadius(0.6f * k))
+                }
+                corner(3f, 3f)
+                corner(14f, 3f)
+                corner(3f, 14f)
+                drawRoundRect(color, o(14.6f, 14.6f), Size(2.6f * k, 2.6f * k), CornerRadius(0.8f * k))
+                line(17.5f, 19.6f, 21f, 19.6f)
+                line(19.6f, 17.5f, 19.6f, 21f)
+            }
+            IconKind.FileDoc -> {
+                val p = Path().apply {
+                    moveTo(6f * k, 3.5f * k)
+                    lineTo(14f * k, 3.5f * k)
+                    lineTo(18.5f * k, 8f * k)
+                    lineTo(18.5f * k, 20.5f * k)
+                    lineTo(6f * k, 20.5f * k)
+                    close()
+                }
+                drawPath(p, color, style = stroke)
+                val fold = Path().apply {
+                    moveTo(14f * k, 3.5f * k)
+                    lineTo(14f * k, 8f * k)
+                    lineTo(18.5f * k, 8f * k)
+                }
+                drawPath(fold, color, style = stroke)
+                line(8.8f, 13f, 15.4f, 13f)
+                line(8.8f, 16.6f, 13f, 16.6f)
+            }
+            IconKind.Link -> {
+                val a = Path().apply {
+                    moveTo(10.5f * k, 13.5f * k)
+                    lineTo(13.5f * k, 10.5f * k)
+                }
+                drawPath(a, color, style = stroke)
+                drawRoundRect(
+                    color, o(3.2f, 12.2f), Size(8.2f * k, 8.2f * k),
+                    CornerRadius(4.1f * k), style = stroke,
+                )
+                drawRoundRect(
+                    color, o(12.6f, 3.6f), Size(8.2f * k, 8.2f * k),
+                    CornerRadius(4.1f * k), style = stroke,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AnimatedCheck(progress: Float, color: Color, size: Dp) {
+    Canvas(Modifier.size(size)) {
+        val k = this.size.minDimension / 24f
+        val p1 = Offset(4.5f * k, 12.5f * k)
+        val p2 = Offset(10f * k, 18f * k)
+        val p3 = Offset(19.5f * k, 7f * k)
+        val l1 = (p2 - p1).getDistance()
+        val l2 = (p3 - p2).getDistance()
+        val cur = (l1 + l2) * progress.coerceIn(0f, 1f)
+        val path = Path()
+        path.moveTo(p1.x, p1.y)
+        if (cur <= l1) {
+            val t = if (l1 > 0f) cur / l1 else 1f
+            path.lineTo(p1.x + (p2.x - p1.x) * t, p1.y + (p2.y - p1.y) * t)
+        } else {
+            path.lineTo(p2.x, p2.y)
+            val t = ((cur - l1) / l2).coerceIn(0f, 1f)
+            path.lineTo(p2.x + (p3.x - p2.x) * t, p2.y + (p3.y - p2.y) * t)
+        }
+        drawPath(
+            path,
+            color,
+            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// 通用动效件
+// ---------------------------------------------------------------------------
+
+/** 进场：整体上浮 + 淡入，用 delayMs 做阶梯，避免整页同时弹。 */
+@Composable
+private fun RevealBlock(
+    delayMs: Int = 0,
+    distance: Float = 10f,
+    content: @Composable () -> Unit,
+) {
+    val a = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        if (delayMs > 0) delay(delayMs.toLong())
+        a.animateTo(1f, tween(360, easing = EaseOut))
+    }
+    Box(
+        Modifier.graphicsLayer {
+            alpha = a.value
+            translationY = (1f - a.value) * distance
+        },
+    ) { content() }
+}
+
+/**
+ * 数字滚动：逐位竖直滚动。只在数字与小数点位上做动画，
+ * 单位等静态字符直接排，避免每个字符都包一层容器。
+ */
+@Composable
+private fun RollingNumber(
+    text: String,
+    style: TextStyle,
+    color: Color = TextMain,
+    modifier: Modifier = Modifier,
+    /** 高频刷新用：动画压到 80ms 以内，保证在下一个数据点到来前跑完，不会一直被打断 */
+    fast: Boolean = false,
+) {
+    val roll = if (fast) 80 else 180
+    val fade = if (fast) 60 else 130
+    Row(
+        modifier.animateContentSize(animationSpec = tween(if (fast) 80 else 220, easing = EaseOut)),
+        verticalAlignment = Alignment.Bottom,
+    ) {
+        text.forEachIndexed { i, ch ->
+            if (ch.isDigit() || ch == '.') {
+                androidx.compose.runtime.key(i) {
+                    AnimatedContent(
+                        targetState = ch,
+                        transitionSpec = {
+                            (
+                                slideInVertically(tween(roll, easing = EaseOut)) { h -> (h * 0.45f).toInt() } +
+                                    fadeIn(tween(fade, easing = EaseOut))
+                                ).togetherWith(
+                                slideOutVertically(tween(roll, easing = EaseOut)) { h -> -(h * 0.45f).toInt() } +
+                                    fadeOut(tween(fade / 2))
+                            )
+                        },
+                        label = "roll$i",
+                        // 每秒刷新一次时，旧字符上滑与新字符下滑会短暂同屏，
+                        // 不裁掉溢出就会糊成重影
+                        modifier = Modifier.graphicsLayer { clip = true },
+                    ) { c ->
+                        Text(c.toString(), style = style.copy(color = color), maxLines = 1, softWrap = false)
+                    }
+                }
+            } else {
+                Text(ch.toString(), style = style.copy(color = color), maxLines = 1, softWrap = false)
+            }
+        }
+    }
+}
+
+/**
+ * 连接起始时刻。和曲线采样一样必须活在组合树之外——
+ * 否则切一次 tab，本次连接时长就从 00:00 重新数了。
+ */
+private object SessionClock {
+    var startedAt by mutableStateOf(0L)
+}
+
+/** 连接时长：自己按秒走，只重组这一小块。 */
+@Composable
+private fun UptimeLabel(running: Boolean, modifier: Modifier = Modifier) {
+    if (!running) return
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(500)
+            now = System.currentTimeMillis()
+        }
+    }
+    val started = SessionClock.startedAt
+    val elapsed = if (started == 0L) 0L else ((now - started).coerceAtLeast(0L) / 1000L)
+    val mm = (elapsed / 60).toString().padStart(2, '0')
+    val ss = (elapsed % 60).toString().padStart(2, '0')
+    Text("本次连接 $mm:$ss", style = dataStyle(12, Text3, FontWeight.Normal), modifier = modifier, maxLines = 1)
+}
+
+/** 延迟小标签：语义色柔底 + 四格质量条 + 等宽数字。 */
+@Composable
+private fun LatencyBadge(delayMs: Long, modifier: Modifier = Modifier) {
+    val c = delayColor(delayMs)
+    // 四格信号：延迟越低点亮越多，一眼看出「这节点好不好」
+    val bars = when {
+        delayMs <= 0L -> 0
+        delayMs < 120 -> 4
+        delayMs < 250 -> 3
+        delayMs < 500 -> 2
+        else -> 1
+    }
+    Row(
+        modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(c.copy(alpha = 0.14f))
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Row(
+            Modifier.height(10.dp),
+            horizontalArrangement = Arrangement.spacedBy(1.5.dp),
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            repeat(4) { i ->
+                val on = i < bars
+                Box(
+                    Modifier
+                        .width(2.dp)
+                        .height((4 + i * 2).dp)
+                        .clip(RoundedCornerShape(1.dp))
+                        .background(if (on) c else c.copy(alpha = 0.22f)),
+                )
+            }
+        }
+        Spacer(Modifier.width(6.dp))
+        Text(
+            if (delayMs > 0L) "$delayMs ms" else "未测速",
+            style = dataStyle(12, c, FontWeight.Medium),
+            maxLines = 1,
+        )
+    }
+}
+
+/** 呼吸点：连接中 / 实时状态用。 */
+@Composable
+private fun BreathingDot(color: Color, active: Boolean, size: Dp = 7.dp) {
+    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "breath")
+    val a by t.animateFloat(
+        initialValue = 1f,
+        targetValue = if (active) 0.28f else 1f,
+        animationSpec = infiniteRepeatable(tween(1200, easing = EaseOut), RepeatMode.Reverse),
+        label = "breathA",
+    )
+    Box(
+        Modifier
+            .size(size)
+            .graphicsLayer { alpha = a }
+            .clip(CircleShape)
+            .background(color),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -386,189 +1138,185 @@ private fun OverviewScreen(
     groups: List<ProxyGroupUi>,
     delays: Map<String, Long>,
     counts: ConfigCounts,
-    summary: String,
     activeNode: String,
     activeMember: ProxyMemberUi?,
+    egress: EgressInfo?,
+    egressLoading: Boolean,
+    onRetryEgress: () -> Unit,
     modeIndex: Int,
+    modeLabels: List<String>,
     onMode: (Int) -> Unit,
     onToggle: () -> Unit,
-    onImport: () -> Unit,
-    onMore: () -> Unit,
+    activeSub: Subscription?,
+    onOpenSubs: () -> Unit,
+    onImportRemote: () -> Unit,
+    onImportLocal: () -> Unit,
+    onImportQr: () -> Unit,
+    onOpenNodes: () -> Unit,
     onSelectMember: (ProxyMemberUi) -> Unit,
-    onResetNetwork: () -> Unit,
 ) {
     val group = groups.firstOrNull()
-    val dns = remember { runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1") }
-    val latency = delays[activeNode] ?: activeMember?.delayMs ?: 0L
+    val dns = remember(state.running) {
+        runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1")
+    }
+    // 订阅里常混进「剩余流量 / 套餐到期」这类账单条目，它们不是节点：
+    // 既不该出现在列表里，也不该成为主卡标题。
+    val latency = if (isInfoNode(activeNode)) 0L else (delays[activeNode] ?: activeMember?.delayMs ?: 0L)
+    val nodeLabel = when {
+        !state.running -> "直接连接"
+        activeNode.isBlank() -> "直连"
+        isInfoNode(activeNode) -> "自动选择中"
+        else -> shortNodeName(activeNode)
+    }
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 0.dp, bottom = 132.dp),
+        contentPadding = PaddingValues(bottom = 96.dp),
     ) {
         item {
-            InlineNav(onAdd = onImport)
-        }
-        item {
-            HeroCard(
-                state = state,
-                groupName = when {
-                    group != null -> stripEmoji(group.name)
-                    state.running -> "未配置策略组"
-                    else -> "尚未连接"
-                },
-                nodeName = when {
-                    activeNode.isNotEmpty() -> stripEmoji(activeNode)
-                    state.running -> "直连"
-                    else -> "连接后读取节点"
-                },
-                latencyMs = latency,
-                onToggle = onToggle,
-            )
-        }
-        item { Spacer(Modifier.height(14.dp)) }
-        item {
-            Segmented(
-                index = modeIndex,
-                labels = modeLabels,
-                onSelect = onMode,
-            )
-        }
-        item {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                BentoCard(
-                    kicker = "配置摘要",
-                    value = counts.proxies.toString(),
-                    sub = "${counts.groups} 分组 · ${counts.rules} 规则",
-                    foot = "config.yaml",
-                    action = "更新",
-                    modifier = Modifier.weight(1f),
-                    onAction = onImport,
-                )
-                BentoCard(
-                    kicker = "上游 DNS",
-                    value = dns,
-                    valueSize = 18,
-                    sub = "FakeIP 198.19/16",
-                    foot = "MTU 1500",
-                    action = "重绑",
-                    modifier = Modifier.weight(1f),
-                    onAction = onResetNetwork,
+            Box(Modifier.padding(horizontal = 20.dp)) {
+                OverviewTopBar(
+                    subtitle = "${counts.proxies} 节点 · ${modeLabels.getOrNull(modeIndex) ?: "规则"}模式",
+                    onImportRemote = onImportRemote,
+                    onImportLocal = onImportLocal,
+                    onImportQr = onImportQr,
                 )
             }
         }
-        // 未连接时策略组还读不到（节点表来自运行中的内核），这时不摆一个空壳标题，
-        // 直接给一句状态说明，首屏也不会被 TabBar 压住。
-        if (state.running || group != null) {
-            item { Spacer(Modifier.height(18.dp)) }
-            item {
-                SectionHead(
-                    title = "快速切换 · ${stripEmoji(group?.name ?: "未选择分组")}",
-                    action = "全部 ›",
-                    onAction = onMore,
-                )
-            }
-            item {
-                if (group == null) {
-                    EmptyCard(
-                        "还没有节点",
-                        "导入订阅后，这里会列出可直接切换的出口节点。",
-                        onClick = onImport,
+        item {
+            RevealBlock(delayMs = 0) {
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    HeroCard(
+                        state = state,
+                        groupName = stripEmoji(group?.name ?: if (state.running) "未配置策略组" else "尚未连接"),
+                        nodeName = nodeLabel,
+                        latencyMs = latency,
+                        egress = egress,
+                        egressLoading = egressLoading,
+                        onRetryEgress = onRetryEgress,
+                        onToggle = onToggle,
                     )
-                } else {
-                    ListCard {
-                        group.members.take(3).forEachIndexed { i, m ->
-                            if (i > 0) HLine()
-                            NodeRow(
-                                name = stripEmoji(m.name),
-                                type = m.type,
-                                delayMs = delays[m.name] ?: m.delayMs,
-                                selected = m.name == group.now,
-                                trailingChevron = false,
-                                onClick = { onSelectMember(m) },
-                            )
-                        }
-                    }
                 }
             }
-        } else {
-            item { Spacer(Modifier.height(18.dp)) }
-            item {
-                Text(
-                    "连接后在这里快速切换出口节点",
-                    style = monoMeta(11, Text3),
-                    modifier = Modifier.fillMaxWidth(),
-                )
+        }
+        item { Spacer(Modifier.height(16.dp)) }
+        item {
+            RevealBlock(delayMs = 70) {
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    ModeSegmented(index = modeIndex, labels = modeLabels, onSelect = onMode)
+                }
             }
         }
+        item { Spacer(Modifier.height(16.dp)) }
+        item {
+            RevealBlock(delayMs = 110) {
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    ActiveSubCard(sub = activeSub, onOpen = onOpenSubs)
+                }
+            }
+        }
+        item { Spacer(Modifier.height(12.dp)) }
+        item {
+            RevealBlock(delayMs = 130) {
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    ConfigPanel(counts = counts, dns = dns, onOpen = onOpenNodes)
+                }
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
     }
 }
 
-private val modeLabels = listOf("规则模式", "全局代理", "直连模式")
-
 @Composable
-private fun InlineNav(onAdd: () -> Unit) {
-    Box(
+private fun OverviewTopBar(
+    subtitle: String,
+    onImportRemote: () -> Unit,
+    onImportLocal: () -> Unit,
+    onImportQr: () -> Unit,
+) {
+    var menuOpen by remember { mutableStateOf(false) }
+    Row(
         Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(top = 8.dp, bottom = 14.dp)
-            .height(44.dp),
+            .padding(top = 14.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(
-            Modifier.align(Alignment.CenterStart),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
+        Column(Modifier.weight(1f)) {
+            Text("SiphonGe", style = titleStyle())
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, style = metaStyle(Text3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        Spacer(Modifier.width(12.dp))
+        Box {
+            val src = remember { MutableInteractionSource() }
+            val pressed by src.collectIsPressedAsState()
+            val bg by animateColorAsState(if (pressed || menuOpen) Surface2 else Surface, tween(160), label = "addBg")
             Box(
                 Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Surface)
-                    .border(1.dp, Hairline, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 9.dp, vertical = 4.dp)
+                    .size(44.dp)
+                    .pressScale(src, 0.94f)
+                    .clip(CircleShape)
+                    .background(bg)
+                    .border(1.dp, Hairline, CircleShape)
+                    .clickable(interactionSource = src, indication = null) { menuOpen = !menuOpen },
+                contentAlignment = Alignment.Center,
+            ) { AppIcon(if (menuOpen) IconKind.Close else IconKind.Plus, TextMain, 19.dp) }
+
+            DropdownMenu(
+                expanded = menuOpen,
+                onDismissRequest = { menuOpen = false },
+                offset = DpOffset(0.dp, 6.dp),
+                shape = RoundedCornerShape(18.dp),
+                containerColor = Surface,
+                shadowElevation = 12.dp,
+                modifier = Modifier.width(208.dp),
             ) {
-                Text("v${Bridge.version().removeSuffix("-core")}", style = monoMeta(11, Text2))
+                ImportMenuItem(IconKind.Link, "订阅链接", "从远端地址拉取") {
+                    menuOpen = false
+                    onImportRemote()
+                }
+                ImportMenuItem(IconKind.FileDoc, ".yaml 文件", "从本地文件导入") {
+                    menuOpen = false
+                    onImportLocal()
+                }
+                ImportMenuItem(IconKind.QrCode, "扫码导入", "扫订阅二维码") {
+                    menuOpen = false
+                    onImportQr()
+                }
             }
-        }
-        Text(
-            "SiphonGe",
-            color = TextMain,
-            fontSize = 16.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = (-0.4).sp,
-            modifier = Modifier.align(Alignment.Center),
-        )
-        Row(Modifier.align(Alignment.CenterEnd)) {
-            IconButtonBordered(onAdd)
         }
     }
 }
 
 @Composable
-private fun IconButtonBordered(onClick: () -> Unit) {
+private fun ImportMenuItem(
+    icon: IconKind,
+    title: String,
+    sub: String,
+    onClick: () -> Unit,
+) {
     val src = remember { MutableInteractionSource() }
-    val pressed by src.collectIsPressedAsState()
-    // 按下时 ＋ 转 45°，像"准备展开"，松手弹回；比单纯的涟漪更有指向性。
-    val spin by animateFloatAsState(
-        targetValue = if (pressed) 45f else 0f,
-        animationSpec = spring(dampingRatio = 0.6f, stiffness = 480f),
-        label = "plusSpin",
-    )
-    Box(
+    Row(
         Modifier
-            .size(36.dp)
-            .pressScale(src, pressedScale = 0.92f)
-            .clip(CircleShape)
-            .background(Surface)
-            .border(1.dp, Hairline, CircleShape)
-            .clickable(interactionSource = src, indication = null, onClick = onClick),
-        contentAlignment = Alignment.Center,
+            .fillMaxWidth()
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(
-            "＋",
-            color = TextMain,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.Medium,
-            modifier = Modifier.graphicsLayer { rotationZ = spin },
-        )
+        Box(
+            Modifier
+                .size(34.dp)
+                .clip(RoundedCornerShape(11.dp))
+                .background(Surface2),
+            contentAlignment = Alignment.Center,
+        ) { AppIcon(icon, TextMain, 17.dp) }
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            Text(title, color = TextMain, fontSize = 13.5.sp, fontWeight = FontWeight.Medium)
+            Spacer(Modifier.height(1.dp))
+            Text(sub, style = metaStyle(Text3), maxLines = 1)
+        }
     }
 }
 
@@ -578,161 +1326,308 @@ private fun HeroCard(
     groupName: String,
     nodeName: String,
     latencyMs: Long,
+    egress: EgressInfo?,
+    egressLoading: Boolean,
+    onRetryEgress: () -> Unit,
     onToggle: () -> Unit,
 ) {
     val connected = state.running
+    val connecting = state.connecting
     val statusText = when {
-        state.connecting -> "连接中"
+        connecting -> "连接中"
         connected -> "已连接"
         else -> "未连接"
     }
-    val dotColor = when {
+    val statusColor = when {
         connected -> Green
-        state.connecting -> Amber
+        connecting -> Amber
         else -> Text3
     }
+    val detail: Pair<String, Color>? = when {
+        state.lastError.isNotBlank() -> state.lastError to Red
+        connecting && state.message.isNotBlank() -> state.message to Amber
+        connected && state.message.isNotBlank() && state.message != "运行中" -> state.message to Amber
+        else -> null
+    }
 
-    var samples by remember { mutableStateOf(List(24) { 0f }) }
-    var lastBytes by remember { mutableStateOf(0L) }
-    // LaunchedEffect 只随 running 重启，闭包里必须拿最新状态，否则读到的永远是
-    // 启动那一刻的 downBytes，折线就永远是一条 0。
-    val live = rememberUpdatedState(state)
-    LaunchedEffect(state.running) {
-        lastBytes = live.value.downBytes
-        while (true) {
-            delay(900)
-            val cur = live.value
-            val delta = (cur.downBytes - lastBytes).coerceAtLeast(0L).toFloat()
-            lastBytes = cur.downBytes
-            samples = if (cur.running) samples.drop(1) + delta else List(24) { 0f }
+    // 采样在 SiphonApp 层维护（TrafficTrend），这里只消费，
+    // 否则切到日志页再回来，整条曲线会从零重画
+    val downSamples = TrafficTrend.down
+    val upSamples = TrafficTrend.up
+    val downRate = state.downRate
+    val upRate = state.upRate
+
+    val cardBg by animateColorAsState(
+        targetValue = if (connected || connecting) Surface2 else Surface,
+        animationSpec = tween(420, easing = EaseOut),
+        label = "heroBg",
+    )
+    val borderCol by animateColorAsState(
+        targetValue = if (connected) Ink.copy(alpha = 0.14f) else if (connecting) Amber.copy(alpha = 0.28f) else Hairline,
+        animationSpec = tween(420, easing = EaseOut),
+        label = "heroBorder",
+    )
+    val shape = RoundedCornerShape(20.dp)
+
+    Column(Modifier.fillMaxWidth()) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .clip(shape)
+                .background(cardBg)
+                .border(1.dp, borderCol, shape)
+                .padding(18.dp),
+        ) {
+            // ① 状态 + 时长 + 开关
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                BreathingDot(statusColor, connected || connecting)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    statusText,
+                    color = if (connected) Accent else if (connecting) Amber else Text2,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.width(10.dp))
+                UptimeLabel(running = connected)
+                Spacer(Modifier.weight(1f))
+                IosSwitch(checked = connected || connecting, onToggle = onToggle)
+            }
+
+            Spacer(Modifier.height(14.dp))
+
+            // ② 当前出口：整张卡唯一的第一眼信息
+            Text(
+                if (connected) "出口节点 · $groupName" else "当前流量走向",
+                style = metaStyle(Text3),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(4.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AnimatedContent(
+                    targetState = nodeName,
+                    transitionSpec = {
+                        (
+                            fadeIn(tween(220, easing = EaseOut)) +
+                                slideInVertically(tween(260, easing = EaseOut)) { it / 4 }
+                            ).togetherWith(fadeOut(tween(140)))
+                    },
+                    label = "nodeName",
+                    modifier = Modifier.weight(1f, fill = false),
+                ) { name ->
+                    Text(
+                        name,
+                        style = heroStyle(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (latencyMs > 0) {
+                    Spacer(Modifier.width(10.dp))
+                    LatencyBadge(latencyMs)
+                }
+            }
+
+            AnimatedVisibility(
+                visible = detail != null,
+                enter = fadeIn(tween(180, easing = EaseOut)) + slideInVertically(tween(200, easing = EaseOut)) { -it / 2 },
+                exit = fadeOut(tween(140)),
+            ) {
+                detail?.let { d ->
+                    Column {
+                        Spacer(Modifier.height(10.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Box(Modifier.size(5.dp).clip(CircleShape).background(d.second))
+                            Spacer(Modifier.width(7.dp))
+                            Text(
+                                d.first,
+                                color = d.second,
+                                style = metaStyle(d.second),
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+
+            // 出口 IP 画像：地址、机房/住宅属性、纯净度。只有隧道起来才有意义
+            AnimatedVisibility(
+                visible = connected,
+                enter = fadeIn(tween(220, easing = EaseOut)) +
+                    expandVertically(tween(280, easing = EaseOut)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = EaseOut)),
+            ) {
+                Column {
+                    EgressBlock(egress, egressLoading, onRetryEgress)
+                    Spacer(Modifier.height(16.dp))
+                }
+            }
+
+            // ③④ 实时速率 + 走势：只有接了隧道才有意义，未连接时整块收起
+            AnimatedVisibility(
+                visible = connected || connecting,
+                enter = fadeIn(tween(220, easing = EaseOut)) +
+                    expandVertically(tween(280, easing = EaseOut)),
+                exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = EaseOut)),
+            ) {
+                Column {
+                    Spacer(Modifier.height(16.dp))
+                    // 两侧各占一半：右半边靠右对齐，上传涨到三位数时也不会顶出卡片被裁掉
+                    Row(verticalAlignment = Alignment.Bottom) {
+                        Row(Modifier.weight(1f), verticalAlignment = Alignment.Bottom) {
+                            Text("↓", style = dataStyle(19, if (connected) Accent else Text3, FontWeight.Normal))
+                            Spacer(Modifier.width(6.dp))
+                            RollingNumber(
+                                text = if (connected) byteText(downRate) + "/s" else "--",
+                                style = dataStyle(19, TextMain, FontWeight.Medium),
+                                color = if (connected) TextMain else Text3,
+                                fast = true,
+                            )
+                        }
+                        Row(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.End,
+                            verticalAlignment = Alignment.Bottom,
+                        ) {
+                            if (connected) {
+                                Text("↑ ", style = dataStyle(12, Text3, FontWeight.Normal))
+                                RollingNumber(
+                                    text = byteText(upRate) + "/s",
+                                    style = dataStyle(12, Text2, FontWeight.Normal),
+                                    color = Text2,
+                                    fast = true,
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Box(Modifier.fillMaxWidth().height(54.dp)) {
+                        TrafficChart(
+                            down = downSamples,
+                            up = upSamples,
+                            active = connected,
+                            modifier = Modifier.fillMaxSize(),
+                            bottomInset = 0.dp,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
+            Spacer(Modifier.height(12.dp))
+
+            // ⑤ 累计值（次要，降一级）
+            Row(Modifier.fillMaxWidth()) {
+                HeroMetric("累计下载", state.downBytes, Modifier.weight(1f))
+                HeroMetric("累计上传", state.upBytes, Modifier.weight(1f))
+                HeroMetric("连接数", state.activeConns, Modifier.weight(1f), isBytes = false)
+            }
         }
     }
-    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "live")
-    val dotAlpha by pulse.animateFloat(
-        initialValue = 1f,
-        targetValue = 0.35f,
-        animationSpec = infiniteRepeatable(tween(1200), RepeatMode.Reverse),
-        label = "dotAlpha",
-    )
+}
 
-    // 首屏 hero 轻微上浮 + 淡入，落地时有一点"落定"的重量感。
-    val enter = remember { Animatable(0f) }
-    LaunchedEffect(Unit) {
-        enter.animateTo(1f, spring(dampingRatio = 0.8f, stiffness = 360f))
+@Composable
+private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit) {
+    val purity = info?.purity ?: 0
+    val purityColor = when {
+        info == null -> Text3
+        purity >= 85 -> Green
+        purity >= 60 -> Amber
+        else -> Red
     }
-
+    val kindColor = when {
+        info == null -> Text3
+        info.proxy -> Red
+        info.hosting -> Amber
+        else -> Green
+    }
+    val retrySource = remember { MutableInteractionSource() }
     Column(
         Modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                val a = enter.value
-                alpha = a
-                translationY = (1f - a) * 18f
-                val s = 0.985f + 0.015f * a
-                scaleX = s
-                scaleY = s
-            }
-            .clip(RoundedCornerShape(26.dp))
-            .background(Surface)
-            .border(1.dp, HairlineStrong, RoundedCornerShape(26.dp))
-            .padding(20.dp),
+            .clip(RoundedCornerShape(14.dp))
+            .background(Surface3.copy(alpha = 0.55f))
+            .then(
+                if (info == null && !loading) {
+                    Modifier.clickable(
+                        interactionSource = retrySource,
+                        indication = null,
+                        onClick = onRetry,
+                    )
+                } else Modifier,
+            )
+            .padding(horizontal = 14.dp, vertical = 12.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            // 胶囊底色跟着状态迁移：连上染一层很淡的绿，断开回中性白。
-            val pillBg by animateColorAsState(
-                targetValue = when {
-                    connected -> Color(0x1A30D158)
-                    state.connecting -> Color(0x1AFF9F0A)
-                    else -> Color(0x12FFFFFF)
-                },
-                animationSpec = tween(300, easing = EaseOut),
-                label = "pillBg",
-            )
-            val pillBorder by animateColorAsState(
-                targetValue = when {
-                    connected -> Color(0x3330D158)
-                    state.connecting -> Color(0x33FF9F0A)
-                    else -> Color(0x1AFFFFFF)
-                },
-                animationSpec = tween(300, easing = EaseOut),
-                label = "pillBorder",
-            )
-            Row(
-                Modifier
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(pillBg)
-                    .border(1.dp, pillBorder, RoundedCornerShape(999.dp))
-                    .padding(horizontal = 11.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
-                    Modifier
-                        .size(7.dp)
-                        .graphicsLayer { alpha = if (connected || state.connecting) dotAlpha else 1f }
-                        .clip(CircleShape)
-                        .background(dotColor)
-                )
-                Spacer(Modifier.width(7.dp))
-                AnimatedContent(
-                    targetState = statusText,
-                    transitionSpec = { fadeIn(tween(160, easing = EaseOut)).togetherWith(fadeOut(tween(120))) },
-                    label = "statusText",
-                ) { s ->
-                    Text(s, color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                }
-            }
+            Text("出口 IP", style = metaStyle(Text3))
             Spacer(Modifier.weight(1f))
-            IosSwitch(checked = connected || state.connecting, onToggle = onToggle)
-        }
-        Spacer(Modifier.height(16.dp))
-        Text("当前出口节点 · $groupName", style = kicker(Text2))
-        Spacer(Modifier.height(4.dp))
-        Row(verticalAlignment = Alignment.Bottom) {
-            // 切换节点时名字做一次纵向交叉淡入，像"翻牌"而不是原地换字。
-            AnimatedContent(
-                targetState = nodeName,
-                transitionSpec = {
-                    (fadeIn(tween(180, easing = EaseOut)) +
-                        slideInVertically(tween(220, easing = EaseOut)) { it / 3 })
-                        .togetherWith(fadeOut(tween(120)))
-                },
-                label = "nodeName",
-                modifier = Modifier.weight(1f, fill = false),
-            ) { name ->
+            if (info != null) {
+                InlineTag(info.kind, kindColor)
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    name,
-                    color = TextMain,
-                    fontSize = 24.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.6).sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+                    "纯净度",
+                    style = metaStyle(Text3),
                 )
-            }
-            Spacer(Modifier.width(10.dp))
-            // 没测过延迟就不占位：一个 "--" 会让首屏读起来像没加载完。
-            if (latencyMs > 0) {
-                Box(
-                    Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0x0FFFFFFF))
-                        .border(1.dp, Hairline, RoundedCornerShape(999.dp))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text("$latencyMs ms", style = monoMeta(11, Green))
-                }
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    "$purity%",
+                    style = dataStyle(13, purityColor, FontWeight.SemiBold),
+                    maxLines = 1,
+                )
+            } else if (!loading) {
+                Text("点此重试", style = metaStyle(Text3))
             }
         }
-        Spacer(Modifier.height(16.dp))
-        SparkBars(samples, Modifier.fillMaxWidth().height(34.dp))
-        Spacer(Modifier.height(14.dp))
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
-        Spacer(Modifier.height(12.dp))
-        Row(Modifier.fillMaxWidth()) {
-            HeroMetric("上行 ↑", state.upBytes, Modifier.weight(1f))
-            HeroMetric("下行 ↓", state.downBytes, Modifier.weight(1f))
-            HeroMetric("活跃连接", state.activeConns.toLong(), Modifier.weight(1f), isBytes = false)
+        Spacer(Modifier.height(7.dp))
+        Text(
+            info?.ip ?: if (loading) "正在查询出口地址…" else "查询失败 · 出口未响应",
+            style = dataStyle(19, if (info == null) Text3 else TextMain, FontWeight.Medium),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        if (info != null && info.place.isNotBlank()) {
+            Spacer(Modifier.height(3.dp))
+            Text(
+                if (info.isp.isBlank()) info.place else "${info.place} · ${info.isp}",
+                style = metaStyle(Text3),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
+        Spacer(Modifier.height(10.dp))
+        // 纯净度条：住宅满格接近走满，机房/代理会被压掉一大截
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Hairline),
+        ) {
+            Box(
+                Modifier
+                    .fillMaxWidth(if (info == null) 0f else (purity / 100f).coerceIn(0.02f, 1f))
+                    .fillMaxHeight()
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(purityColor),
+            )
+        }
+    }
+}
+
+@Composable
+private fun InlineTag(text: String, tint: Color) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(7.dp))
+            .background(tint.copy(alpha = 0.14f))
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+    ) {
+        Text(text, color = tint, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
     }
 }
 
@@ -743,76 +1638,300 @@ private fun HeroMetric(
     modifier: Modifier = Modifier,
     isBytes: Boolean = true,
 ) {
-    // 数字滚动到新值：轮询一秒一跳，直接替换会像故障重启，插值之后读起来是"在涨"。
-    val shown by animateFloatAsState(
-        targetValue = value.toFloat(),
-        animationSpec = tween(520, easing = EaseOut),
-        label = "metric",
-    )
-    Column(modifier) {
-        Text(label, style = kicker(Text3))
-        Spacer(Modifier.height(3.dp))
-        Text(
-            if (isBytes) byteText(shown.roundToLong()) else shown.roundToLong().toString(),
-            style = monoNum(14),
-            maxLines = 1,
+    val prev = remember { mutableStateOf(value) }
+    val flash = remember { Animatable(0f) }
+    LaunchedEffect(value) {
+        if (value > prev.value) {
+            flash.snapTo(1f)
+            flash.animateTo(0f, tween(760, easing = EaseOut))
+        }
+        prev.value = value
+    }
+    val c = lerp(TextMain, Accent, flash.value * 0.9f)
+    Column(modifier.padding(end = 8.dp)) {
+        Text(label, style = metaStyle(Text3))
+        Spacer(Modifier.height(4.dp))
+        RollingNumber(
+            // 累计值去掉单位间空格，三列等宽时才不会互相顶到一起
+            text = if (isBytes) byteText(value).replace(" ", "") else value.toString(),
+            style = dataStyle(17, c, FontWeight.Medium),
+            color = c,
         )
     }
 }
 
-@Composable
-private fun SparkBars(samples: List<Float>, modifier: Modifier = Modifier) {
-    // 新旧两帧采样之间插值：柱子是新的一根"长出来"，不是整排硬跳。
-    val from = remember { mutableStateOf(samples) }
-    val to = remember { mutableStateOf(samples) }
-    val reveal = remember { Animatable(1f) }
-    LaunchedEffect(samples) {
-        from.value = to.value
-        to.value = samples
-        reveal.snapTo(0f)
-        reveal.animateTo(1f, tween(460, easing = EaseOut))
+/**
+ * 曲线采样窗口。
+ *
+ * 之前它挂在 HeroCard 内部的 remember 上，切到日志/设置页时 HeroCard 会被
+ * AnimatedContent 移出组合树，remember 跟着一起销毁，切回来曲线就从零重画了。
+ * 挪到 App 层这个进程级单例后，只要内核还在跑，采样就一直连续。
+ */
+private object TrafficTrend {
+    const val N = 28
+
+    var down by mutableStateOf(List(N) { 0f })
+    var up by mutableStateOf(List(N) { 0f })
+    var lastTick = 0L
+
+    fun reset() {
+        down = List(N) { 0f }
+        up = List(N) { 0f }
+        lastTick = 0L
     }
-    Canvas(modifier) {
-        val n = samples.size
-        val gap = 2.dp.toPx()
-        val bw = ((size.width - gap * (n - 1)) / n).coerceAtLeast(1f)
-        val t = reveal.value
-        for (i in 0 until n) {
-            val a = (from.value.getOrNull(i) ?: 0f) * (1f - t)
-            val b = (to.value.getOrNull(i) ?: 0f) * t
-            val v = a + b
-            val peak = (to.value.maxOrNull() ?: 0f).coerceAtLeast(1f)
-            val active = v > 0.5f
-            val h = if (active) ((v / peak) * size.height * 0.92f).coerceAtLeast(2f) else 2f
-            drawRoundRect(
-                color = TextMain.copy(alpha = if (active) 0.16f + 0.5f * (i.toFloat() / n) else 0.05f),
-                topLeft = Offset(i * (bw + gap), size.height - h),
-                size = Size(bw, h),
-                cornerRadius = androidx.compose.ui.geometry.CornerRadius(bw / 2f),
-            )
+
+    /** 一次统计周期结束：窗口左移一格，右端补一个 EMA 平滑后的采样点。 */
+    fun push(rawDown: Float, rawUp: Float, gap: Int) {
+        var d = down
+        var u = up
+        // 统计停摆时 tick 会跳号：补几帧缓降，绝不用 0 填坑，避免曲线被拦腰截断
+        if (lastTick > 0L && gap in 2..8) {
+            repeat(gap - 1) {
+                d = d.drop(1) + (d.lastOrNull() ?: 0f) * 0.6f
+                u = u.drop(1) + (u.lastOrNull() ?: 0f) * 0.6f
+            }
         }
+        val prevDown = d.lastOrNull() ?: 0f
+        d = d.drop(1) + (if (rawDown <= 0f) prevDown * 0.5f else prevDown * 0.28f + rawDown * 0.72f)
+        val prevUp = u.lastOrNull() ?: 0f
+        u = u.drop(1) + (if (rawUp <= 0f) prevUp * 0.5f else prevUp * 0.28f + rawUp * 0.72f)
+        down = d
+        up = u
+    }
+}
+
+/**
+ * 一段走势的量程：只取窗口峰值再留 15% 余量，并设一个下限。
+ *
+ * 这里特意不用均值兜底——均值随窗口滑动每帧都在微变，
+ * 量程跟着微变会让整条曲线持续纵向"呼吸"，看起来就是抖。
+ * 峰值则是阶跃变化的，配合下面的"升快降慢"就能稳住。
+ */
+private fun chartPeakOf(values: List<Float>, floor: Float): Float {
+    val mx = values.maxOrNull() ?: 0f
+    return max(mx * 1.15f, floor)
+}
+
+@Composable
+private fun TrafficChart(
+    down: List<Float>,
+    up: List<Float>,
+    active: Boolean,
+    modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
+) {
+    // 采样窗口每 tick 整体左移一格、右侧补一个新点。
+    // 关键：不做逐点插值。相邻两帧的同一下标其实是不同采样点，
+    // 插值会让 28 个点同时往左爬、形状互相拉扯，看起来就是在抖。
+    // 改成真正的横向滚动——整条曲线先摆到"上一格"的位置，再滑回来；
+    // 数据本身也正好左移了一格，两者抵消，曲线形状全程冻结，只做平移。
+    //
+    // 偏移量完全由时钟推进，不再用 Animatable + remember(down)：
+    // 那种写法每个 tick 都会重建一个 Animatable(1f)，动画跑到一半就被腰斩；
+    // 而 scheduleAtFixedRate 在 Android 上本来就不精确（GC、JNI 都会让周期抖动）。
+    //
+    // 起点用 remember(down) 同步取 —— 这点很关键：
+    // 换成 LaunchedEffect(down) 的话，它要等这一帧画完才跑，
+    // 于是每格末尾会先按旧起点算出一个已经归零的偏移、再猛地弹回 1，
+    // 就是左侧填满、右侧进新点时看到的那两下顿挫。
+    val tickAt = remember(down) { System.nanoTime() }
+    var prevTickAt by remember { mutableLongStateOf(0L) }
+    var tickGap by remember { mutableFloatStateOf(1f) }
+    val slideNow = remember { mutableFloatStateOf(0f) }
+    SideEffect {
+        if (tickAt != prevTickAt) {
+            if (prevTickAt != 0L) {
+                val measured = (tickAt - prevTickAt) / 1_000_000_000f
+                // 只接受合理区间，避免统计停摆补帧后的异常间隔把滚动速度带偏
+                if (measured in 0.35f..2.5f) tickGap = measured
+            }
+            prevTickAt = tickAt
+            // 新数据的这一帧必须立刻站到"上一格"，不能等下一帧 withFrameNanos 再算：
+            // 否则这一帧会拿上一轮归零的偏移去画已经左移过的数据，曲线先左跳一格再弹回来。
+            slideNow.floatValue = 1f
+        }
+    }
+    val tickAtNow = rememberUpdatedState(tickAt)
+    LaunchedEffect(Unit) {
+        while (true) {
+            withFrameNanos { frameNs ->
+                val dt = (frameNs - tickAtNow.value) / 1_000_000_000f
+                val next = (1f - dt / tickGap).coerceIn(0f, 1f)
+                if (next != slideNow.floatValue) slideNow.floatValue = next
+            }
+        }
+    }
+    val peakDownTarget = remember(down) { chartPeakOf(down, 1024f) }
+    val peakUpTarget = remember(up) { chartPeakOf(up, 48f) }
+    val peakDownAnim = remember { Animatable(1024f) }
+    val peakUpAnim = remember { Animatable(48f) }
+    // 量程升要快，否则突然来一波大流量会把峰削平；
+    // 降要慢，否则尖峰滑出窗口时整条曲线会跟着纵向缩一下。
+    // 上升也别太快：曲线生长期峰值每秒抬一次，200ms 会变成一格一格地弹。
+    LaunchedEffect(peakDownTarget) {
+        val growing = peakDownTarget > peakDownAnim.value
+        peakDownAnim.animateTo(peakDownTarget, tween(if (growing) 420 else 2200, easing = EaseOut))
+    }
+    LaunchedEffect(peakUpTarget) {
+        val growing = peakUpTarget > peakUpAnim.value
+        peakUpAnim.animateTo(peakUpTarget, tween(if (growing) 420 else 2200, easing = EaseOut))
+    }
+    val peakDown = peakDownAnim.value
+    val peakUp = peakUpAnim.value
+    Canvas(modifier) {
+        val n = down.size
+        if (n < 2) return@Canvas
+        val w = size.width
+        val h = size.height
+        val padTop = 8.dp.toPx()
+        val baseY = h - 2.dp.toPx() - bottomInset.toPx()
+        val span = baseY - padTop
+
+        // slide 从 1 走到 0：起步时整条曲线停在上一格，收尾时归位到当前格
+        val slideV = slideNow.floatValue
+        fun xAt(i: Int) = w * (i + slideV) / (n - 1).toFloat()
+
+        // 一条 Catmull-Rom 转贝塞尔的平滑器，上下行共用同一套插值，
+        // 保证两条线的曲率语言完全一致，只是量程与线型不同。
+        fun pathOf(values: FloatArray, peak: Float): Path {
+            fun yAt(i: Int) = baseY - (values[i] / peak).coerceIn(0f, 1f) * span
+            val p = Path()
+            p.moveTo(xAt(0), yAt(0))
+            for (i in 0 until n - 1) {
+                val p0x = xAt(max(i - 1, 0)); val p0y = yAt(max(i - 1, 0))
+                val p1x = xAt(i); val p1y = yAt(i)
+                val p2x = xAt(i + 1); val p2y = yAt(i + 1)
+                val p3x = xAt(minOf(i + 2, n - 1)); val p3y = yAt(minOf(i + 2, n - 1))
+                p.cubicTo(
+                    p1x + (p2x - p0x) / 6f, p1y + (p2y - p0y) / 6f,
+                    p2x - (p3x - p1x) / 6f, p2y - (p3y - p1y) / 6f,
+                    p2x, p2y,
+                )
+            }
+            return p
+        }
+
+        val downVals = down.toFloatArray()
+        val upVals = up.toFloatArray()
+        val hasData = active && (downVals.any { it > 0.5f } || upVals.any { it > 0.5f })
+
+        // 基线 + 量程刻度：三条极淡虚线，给曲线一个参考系
+        if (hasData) {
+            drawLine(HairlineStrong, Offset(0f, baseY), Offset(w, baseY), strokeWidth = 1.dp.toPx())
+            repeat(3) { k ->
+                val y = baseY - span * (k + 1) / 4f
+                drawLine(
+                    color = Color.Black.copy(alpha = 0.07f),
+                    start = Offset(0f, y),
+                    end = Offset(w, y),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 7.dp.toPx())),
+                )
+            }
+        }
+
+        if (!hasData) {
+            // 没有流量时不画一条看不见的平线，改成区间的虚线占位，明确告诉用户「这里会有走势」
+            val midY = (baseY + padTop) / 2f
+            drawLine(
+                color = Text3.copy(alpha = 0.22f),
+                start = Offset(0f, midY),
+                end = Offset(w, midY),
+                strokeWidth = 1.2.dp.toPx(),
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 6.dp.toPx()), 0f),
+            )
+            return@Canvas
+        }
+
+        val downPath = pathOf(downVals, peakDown)
+        val upPath = pathOf(upVals, peakUp)
+
+        // 下行：实线 + 贴着曲线往下铺的一层同色渐变
+        val fill = Path().apply {
+            addPath(downPath)
+            lineTo(xAt(n - 1), baseY)
+            lineTo(xAt(0), baseY)
+            close()
+        }
+        drawPath(
+            fill,
+            brush = Brush.verticalGradient(
+                0f to Ink.copy(alpha = 0.18f),
+                1f to Color.Transparent,
+            ),
+        )
+
+        // 上行：细一档的虚线压在下行下面，只交代趋势，不抢主线
+        drawPath(
+            upPath,
+            color = Text2.copy(alpha = 0.55f),
+            style = Stroke(
+                width = 1.6.dp.toPx(),
+                cap = StrokeCap.Round,
+                join = StrokeJoin.Round,
+                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx())),
+            ),
+        )
+        drawPath(
+            downPath,
+            color = Ink,
+            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+
+        // 末端：上行一枚小灰点，下行白点压黑晕 + 一条垂到基线的虚线
+        // 用 xAt(n-1) 而不是画布右边缘——滚动过程中新点要从右侧滑进来
+        val lastX = xAt(n - 1)
+        val upLastY = baseY - (upVals[n - 1] / peakUp).coerceIn(0f, 1f) * span
+        drawCircle(Text2.copy(alpha = 0.20f), radius = 4.dp.toPx(), center = Offset(lastX, upLastY))
+        drawCircle(Text2, radius = 1.6.dp.toPx(), center = Offset(lastX, upLastY))
+
+        val downLastY = baseY - (downVals[n - 1] / peakDown).coerceIn(0f, 1f) * span
+        drawLine(
+            color = Ink.copy(alpha = 0.16f),
+            start = Offset(lastX, downLastY),
+            end = Offset(lastX, baseY),
+            strokeWidth = 1.dp.toPx(),
+            pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 4.dp.toPx())),
+        )
+        drawCircle(Ink.copy(alpha = 0.22f), radius = 6.dp.toPx(), center = Offset(lastX, downLastY))
+        drawCircle(Color.White, radius = 2.4.dp.toPx(), center = Offset(lastX, downLastY))
     }
 }
 
 @Composable
 private fun IosSwitch(checked: Boolean, onToggle: () -> Unit) {
     val haptic = LocalHapticFeedback.current
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val thumbW by animateDpAsState(
+        targetValue = if (pressed) 32.dp else 28.dp,
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
+        label = "thumbW",
+    )
     val offset by animateDpAsState(
-        targetValue = if (checked) 20.dp else 0.dp,
-        animationSpec = spring(dampingRatio = 0.62f, stiffness = 320f),
+        targetValue = when {
+            checked && pressed -> 16.dp
+            checked -> 20.dp
+            else -> 0.dp
+        },
+        animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
         label = "thumb",
     )
     val track by animateColorAsState(
-        targetValue = if (checked) Green else Color(0x61787880),
-        animationSpec = tween(260, easing = EaseOut),
+        targetValue = if (checked) Accent else Surface3,
+        animationSpec = tween(220, easing = EaseOut),
         label = "track",
     )
-    val src = remember { MutableInteractionSource() }
+    val thumbColor by animateColorAsState(
+        targetValue = if (checked) OnInk else Text2,
+        animationSpec = tween(220, easing = EaseOut),
+        label = "thumbColor",
+    )
     Box(
         Modifier
             .size(width = 52.dp, height = 32.dp)
-            .pressScale(src, pressedScale = 0.94f)
-            .clip(RoundedCornerShape(999.dp))
+            .pressScale(src, pressedScale = 0.95f)
+            .clip(RoundedCornerShape(16.dp))
             .background(track)
             .clickable(interactionSource = src, indication = null) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -823,58 +1942,65 @@ private fun IosSwitch(checked: Boolean, onToggle: () -> Unit) {
         Box(
             Modifier
                 .offset(x = offset)
-                .size(28.dp)
-                .clip(RoundedCornerShape(999.dp))
-                .background(Color(0xFFFFFFFF))
+                .size(width = thumbW, height = 28.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(thumbColor),
         )
     }
 }
 
 @Composable
-private fun Segmented(index: Int, labels: List<String>, onSelect: (Int) -> Unit) {
-    Box(
+private fun ModeSegmented(
+    index: Int,
+    labels: List<String>,
+    onSelect: (Int) -> Unit,
+) {
+    BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .height(48.dp)
+            .clip(RoundedCornerShape(18.dp))
             .background(Surface)
-            .border(1.dp, Hairline, RoundedCornerShape(14.dp))
-            .padding(3.dp)
+            .padding(4.dp),
     ) {
-        // 滑块
-        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxWidth()) {
-            val segW = (maxWidth - 0.dp) / labels.size
-            val x by animateDpAsState(segW * index.toFloat(), spring(dampingRatio = 0.75f, stiffness = 400f), label = "seg")
-            Box(
-                Modifier
-                    .offset(x = x)
-                    .width(segW)
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(Surface2)
-                    .border(1.dp, HairlineStrong, RoundedCornerShape(11.dp))
-            )
-            Row(Modifier.fillMaxWidth().height(36.dp)) {
-                labels.forEachIndexed { i, label ->
-                    val amt by animateFloatAsState(
-                        targetValue = if (i == index) 1f else 0f,
-                        animationSpec = tween(200, easing = EaseOut),
-                        label = "segLabel",
+        val segW = maxWidth / labels.size
+        val x by animateDpAsState(
+            targetValue = segW * index,
+            animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f),
+            label = "modeIndicator",
+        )
+        Box(
+            Modifier
+                .offset(x = x)
+                .width(segW)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(14.dp))
+                .background(Ink),
+        )
+        Row(Modifier.fillMaxSize()) {
+            labels.forEachIndexed { i, label ->
+                val active = i == index
+                val color by animateColorAsState(
+                    targetValue = if (active) OnInk else Text2,
+                    animationSpec = tween(180, easing = EaseOut),
+                    label = "modeColor",
+                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                        ) { onSelect(i) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        label,
+                        color = color,
+                        fontSize = 15.sp,
+                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                     )
-                    val src = remember { MutableInteractionSource() }
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .clip(RoundedCornerShape(11.dp))
-                            .clickable(interactionSource = src, indication = null) { onSelect(i) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            label,
-                            color = TextMain.copy(alpha = 0.68f + 0.32f * amt),
-                            fontSize = 13.sp,
-                            fontWeight = if (i == index) FontWeight.SemiBold else FontWeight.Normal,
-                        )
-                    }
                 }
             }
         }
@@ -882,87 +2008,301 @@ private fun Segmented(index: Int, labels: List<String>, onSelect: (Int) -> Unit)
 }
 
 @Composable
-private fun BentoCard(
-    kicker: String,
-    value: String,
-    sub: String,
-    foot: String,
-    action: String,
-    modifier: Modifier = Modifier,
-    valueSize: Int = 26,
-    onAction: () -> Unit,
-) {
+private fun KindTag(text: String) {
+    Box(
+        Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(Surface2)
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+    ) { Text(text, style = metaStyle(Text3)) }
+}
+
+@Composable
+private fun ActiveSubCard(sub: Subscription?, onOpen: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
     Column(
-        modifier
-            .heightIn(min = 124.dp)
-            .clip(RoundedCornerShape(22.dp))
-            .background(Surface)
-            .border(1.dp, Hairline, RoundedCornerShape(22.dp))
-            .padding(16.dp),
+        Modifier
+            .fillMaxWidth()
+            .surfaceCard(16.dp, Surface)
+            .pressScale(src, 0.985f)
+            .clickable(interactionSource = src, indication = null, onClick = onOpen),
     ) {
-        Text(kicker, style = kicker(Text2))
-        Spacer(Modifier.height(4.dp))
-        Text(
-            value,
-            style = monoNum(valueSize).copy(fontWeight = FontWeight.Bold),
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-        Spacer(Modifier.height(2.dp))
-        Text(sub, style = monoMeta(11, Text2), maxLines = 1)
-        Spacer(Modifier.weight(1f))
-        Box(Modifier.fillMaxWidth().height(1.dp).background(Hairline))
-        Spacer(Modifier.height(10.dp))
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(foot, style = monoMeta(11, Text2), maxLines = 1, modifier = Modifier.weight(1f))
-            val src = remember { MutableInteractionSource() }
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("当前订阅", style = sectionStyle())
+            Spacer(Modifier.weight(1f))
+            Row(
+                Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("切换", style = metaMedium(Text2))
+                Spacer(Modifier.width(2.dp))
+                AppIcon(IconKind.ChevronRight, Text3, 14.dp)
+            }
+        }
+        if (sub == null) {
             Text(
-                action,
-                color = TextMain,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier
-                    .pressScale(src, pressedScale = 0.9f)
-                    .clickable(interactionSource = src, indication = null, onClick = onAction)
-                    .padding(6.dp),
+                "还没有选中的订阅，点右上角 + 导入",
+                style = metaStyle(Text3),
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
             )
+        } else {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Surface2),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    AppIcon(
+                        if (sub.kind == SubscriptionStore.KIND_REMOTE) IconKind.Link else IconKind.FileDoc,
+                        TextMain,
+                        17.dp,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        sub.name,
+                        style = dataStyle(15, TextMain, FontWeight.Medium),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (sub.desc.isNotBlank()) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            sub.desc,
+                            style = metaStyle(Text3),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+                KindTag(if (sub.kind == SubscriptionStore.KIND_REMOTE) "远端" else "本地")
+            }
+            Spacer(Modifier.height(8.dp))
+            Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(Hairline))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("${sub.proxies} 节点 · ${sub.intervalLabel()}", style = metaStyle(Text2))
+                Spacer(Modifier.weight(1f))
+                Text("更新于 ${sub.updatedLabel()}", style = metaStyle(Text3))
+            }
         }
     }
 }
 
 @Composable
-private fun SectionHead(title: String, action: String, onAction: () -> Unit) {
+private fun ConfigPanel(
+    counts: ConfigCounts,
+    dns: String,
+    onOpen: () -> Unit,
+) {
+    val cardSrc = remember { MutableInteractionSource() }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .surfaceCard(16.dp, Surface)
+            .pressScale(cardSrc, 0.985f)
+            .clickable(interactionSource = cardSrc, indication = null, onClick = onOpen),
+    ) {
+        Row(
+            Modifier.fillMaxWidth().padding(start = 16.dp, end = 8.dp, top = 10.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text("运行配置", style = sectionStyle())
+            Spacer(Modifier.weight(1f))
+            Row(
+                Modifier.padding(horizontal = 8.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("节点", style = metaMedium(Text2))
+                Spacer(Modifier.width(2.dp))
+                AppIcon(IconKind.ChevronRight, Text3, 14.dp)
+            }
+        }
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp)) {
+            StatCell("节点", counts.proxies.toString(), Modifier.weight(1f))
+            StatCell("分组", counts.groups.toString(), Modifier.weight(1f))
+            StatCell("规则", counts.rules.toString(), Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(12.dp))
+        Box(Modifier.fillMaxWidth().padding(horizontal = 16.dp).height(1.dp).background(Hairline))
+        Row(
+            Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("上游 DNS", style = metaStyle(Text3))
+                Spacer(Modifier.height(3.dp))
+                Text(
+                    dns,
+                    style = dataStyle(if (dns.length > 13) 12 else 13, TextMain, FontWeight.Medium),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Text("FakeIP", style = metaStyle(Text3))
+                Spacer(Modifier.height(3.dp))
+                Text(compactCidr(counts.fakeIp), style = dataStyle(12, Text2, FontWeight.Normal))
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatCell(label: String, value: String, modifier: Modifier = Modifier) {
+    Column(modifier) {
+        Text(label, style = metaStyle(Text3))
+        Spacer(Modifier.height(4.dp))
+        RollingNumber(text = value, style = dataStyle(19, TextMain, FontWeight.Medium))
+    }
+}
+
+@Composable
+private fun ScreenHeader(
+    title: String,
+    subtitle: String,
+    trailing: @Composable RowScope.() -> Unit = {},
+) {
     Row(
-        Modifier.fillMaxWidth().padding(bottom = 10.dp),
+        Modifier
+            .fillMaxWidth()
+            .statusBarsPadding()
+            .padding(top = 20.dp, bottom = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(title, color = TextMain, fontSize = 15.sp, fontWeight = FontWeight.Bold, letterSpacing = (-0.3).sp)
-        Spacer(Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(title, style = titleStyle())
+            Spacer(Modifier.height(4.dp))
+            Text(subtitle, style = metaStyle(Text3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        trailing()
+    }
+}
+
+@Composable
+private fun TestButton(testing: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "test")
+    val alpha by pulse.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(600), RepeatMode.Reverse),
+        label = "testAlpha",
+    )
+    Row(
+        Modifier
+            .height(40.dp)
+            .pressScale(src, if (enabled) 0.95f else 1f)
+            .clip(RoundedCornerShape(20.dp))
+            .background(Surface)
+            .border(1.dp, Hairline, RoundedCornerShape(20.dp))
+            .clickable(interactionSource = src, indication = null, enabled = enabled && !testing, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (testing) {
+            Box(Modifier.size(7.dp).graphicsLayer { this.alpha = alpha }.clip(CircleShape).background(Amber))
+            Spacer(Modifier.width(6.dp))
+            Text("测速中", style = metaMedium(Amber))
+        } else {
+            AppIcon(IconKind.Pulse, if (enabled) Text2 else Text3, 16.dp)
+            Spacer(Modifier.width(6.dp))
+            Text("测速", style = metaMedium(if (enabled) TextMain else Text3))
+        }
+    }
+}
+
+@Composable
+private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val bg by animateColorAsState(
+        targetValue = if (selected) Surface3 else Surface,
+        animationSpec = tween(190, easing = EaseOut),
+        label = "chipBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = if (selected) TextMain else Text2,
+        animationSpec = tween(190, easing = EaseOut),
+        label = "chipFg",
+    )
+    val line by animateColorAsState(
+        targetValue = if (selected) Color.Transparent else Hairline,
+        animationSpec = tween(190, easing = EaseOut),
+        label = "chipLine",
+    )
+    Box(
+        Modifier
+            .height(34.dp)
+            .pressScale(src, 0.95f)
+            .clip(RoundedCornerShape(17.dp))
+            .background(bg)
+            .border(1.dp, line, RoundedCornerShape(17.dp))
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        contentAlignment = Alignment.Center,
+    ) {
         Text(
-            action,
-            color = Text2,
+            label,
+            color = fg,
             fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.clickable(onClick = onAction).padding(horizontal = 4.dp, vertical = 6.dp),
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
         )
     }
 }
 
 @Composable
-private fun ListCard(content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit) {
-    Column(
+private fun SearchField(query: String, onQueryChange: (String) -> Unit) {
+    Row(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
+            .height(44.dp)
+            .clip(RoundedCornerShape(16.dp))
             .background(Surface)
-            .border(1.dp, Hairline, RoundedCornerShape(22.dp)),
-        content = content,
-    )
-}
-
-@Composable
-private fun HLine() {
-    Box(Modifier.fillMaxWidth().padding(start = 16.dp).height(1.dp).background(Hairline))
+            .border(1.dp, Hairline, RoundedCornerShape(16.dp))
+            .padding(start = 14.dp, end = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        AppIcon(IconKind.Search, Text3, 18.dp)
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.weight(1f)) {
+            if (query.isEmpty()) {
+                Text("搜索节点或协议", color = Text3, style = bodyStyle(Text3))
+            }
+            BasicTextField(
+                value = query,
+                onValueChange = onQueryChange,
+                singleLine = true,
+                textStyle = bodyStyle(TextMain),
+                cursorBrush = SolidColor(Accent),
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
+        if (query.isNotEmpty()) {
+            val src = remember { MutableInteractionSource() }
+            Box(
+                Modifier
+                    .height(34.dp)
+                    .pressScale(src, 0.93f)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable(interactionSource = src, indication = null) { onQueryChange("") }
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.Center,
+            ) { Text("清空", style = metaMedium(Text2)) }
+        }
+    }
 }
 
 @Composable
@@ -971,285 +2311,276 @@ private fun NodeRow(
     type: String,
     delayMs: Long,
     selected: Boolean,
-    trailingChevron: Boolean,
+    pending: Boolean,
+    failed: Boolean = false,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
+    val haptic = LocalHapticFeedback.current
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
-    // 按下在行内铺一层极淡的白：手指落点有反馈，但不弹涟漪。
-    val rowBg by animateColorAsState(
-        targetValue = if (pressed) Color(0x12FFFFFF) else Color.Transparent,
-        animationSpec = tween(140),
+    val bg by animateColorAsState(
+        targetValue = when {
+            selected -> Ink
+            pressed && enabled -> Surface2
+            else -> Color.Transparent
+        },
+        animationSpec = tween(190, easing = EaseOut),
         label = "rowBg",
+    )
+    val fg by animateColorAsState(
+        targetValue = when {
+            selected -> OnInk
+            enabled -> TextMain
+            else -> Text3
+        },
+        animationSpec = tween(180, easing = EaseOut),
+        label = "rowFg",
+    )
+    val subFg by animateColorAsState(
+        targetValue = if (selected) OnInkMuted else Text3,
+        animationSpec = tween(180, easing = EaseOut),
+        label = "rowSub",
+    )
+    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "nodePending")
+    val pendingAlpha by pulse.animateFloat(
+        initialValue = 0.35f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(tween(650), RepeatMode.Reverse),
+        label = "pendingAlpha",
     )
     Row(
         Modifier
             .fillMaxWidth()
-            .background(rowBg)
-            .clickable(interactionSource = src, indication = null, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 13.dp),
+            .heightIn(min = 60.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(bg)
+            .clickable(interactionSource = src, indication = null, enabled = enabled) {
+                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                onClick()
+            }
+            .padding(horizontal = 14.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioDot(selected)
-        Spacer(Modifier.width(12.dp))
         Column(Modifier.weight(1f)) {
             Text(
                 name,
-                color = TextMain,
-                fontSize = 13.sp,
+                color = fg,
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
                 fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(2.dp))
-            Text(type.uppercase(Locale.US), style = monoMeta(11, Text2))
+            Text(typeLabel(type), style = metaStyle(subFg), maxLines = 1, overflow = TextOverflow.Ellipsis)
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(
-                Modifier
-                    .size(6.dp)
-                    .clip(CircleShape)
-                    .background(delayColor(delayMs))
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(if (delayMs > 0) "$delayMs ms" else "--", style = monoMeta(12, if (delayMs > 0) TextMain else Text3))
-            if (trailingChevron) {
-                Spacer(Modifier.width(6.dp))
-                Text("›", color = Text3, fontSize = 13.sp)
+        Spacer(Modifier.width(10.dp))
+        // 延迟列固定宽度右对齐：长节点名先省略，不许把数字挤到脸上
+        Box(Modifier.widthIn(min = 76.dp), contentAlignment = Alignment.CenterEnd) {
+            if (pending) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(6.dp)
+                            .graphicsLayer { alpha = pendingAlpha }
+                            .clip(CircleShape)
+                            .background(if (selected) AmberInk else Amber),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("测速中", style = metaStyle(if (selected) OnInkMuted else Amber))
+                }
+            } else if (failed) {
+                // 单个节点测完就出结论，失败的立刻标「超时」，不再挂着「测速中」
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (selected) OnInkMuted.copy(alpha = 0.45f) else Text3),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("超时", style = metaStyle(if (selected) OnInkMuted.copy(alpha = 0.6f) else Text3))
+                }
+            } else {
+                val latColor = when {
+                    selected -> if (delayMs <= 0L) OnInkMuted else delayColor(delayMs, onInk = true)
+                    delayMs <= 0L -> subFg
+                    else -> delayColor(delayMs)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.size(6.dp).clip(CircleShape).background(latColor))
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        if (delayMs > 0) "$delayMs ms" else "--",
+                        style = dataStyle(12, latColor, FontWeight.Normal),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        AnimatedVisibility(
+            visible = selected,
+            enter = fadeIn(tween(180, easing = EaseOut)) +
+                scaleIn(initialScale = 0.5f, animationSpec = spring(dampingRatio = 0.66f, stiffness = 520f)),
+            exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.7f, animationSpec = tween(120)),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(8.dp))
+                AppIcon(IconKind.Check, OnInk, 16.dp, 2.4.dp)
             }
         }
     }
 }
 
 @Composable
-private fun RadioDot(selected: Boolean) {
-    // 选中不是换一个图标，而是内点从 0 长出来、描边同步提亮（Radio Migrate 的简化版）。
-    val fill by animateFloatAsState(
-        targetValue = if (selected) 1f else 0f,
-        animationSpec = spring(dampingRatio = 0.5f, stiffness = 420f),
-        label = "dotFill",
-    )
-    val ring by animateColorAsState(
-        targetValue = if (selected) TextMain else Text3,
-        animationSpec = tween(200, easing = EaseOut),
-        label = "dotRing",
-    )
-    Box(
-        Modifier
-            .size(18.dp)
-            .clip(CircleShape)
-            .border(1.5.dp, ring, CircleShape),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            Modifier
-                .size(8.dp)
-                .graphicsLayer {
-                    scaleX = fill
-                    scaleY = fill
-                    alpha = fill
-                }
-                .clip(CircleShape)
-                .background(TextMain)
-        )
-    }
-}
-
-@Composable
-private fun EmptyCard(
+private fun EmptyState(
     title: String,
     body: String,
-    action: String = "导入订阅",
-    onClick: () -> Unit,
+    actionLabel: String,
+    onAction: () -> Unit,
+    icon: IconKind = IconKind.Server,
 ) {
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(Surface)
-            .border(1.dp, Hairline, RoundedCornerShape(22.dp))
-            .clickable(onClick = onClick)
-            .padding(18.dp),
+            .surfaceCard(20.dp, Surface)
+            .padding(20.dp),
     ) {
-        Text(title, color = TextMain, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+        Box(
+            Modifier
+                .size(46.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Surface2),
+            contentAlignment = Alignment.Center,
+        ) { AppIcon(icon, Text2, 20.dp) }
+        Spacer(Modifier.height(16.dp))
+        Text(title, style = sectionStyle())
         Spacer(Modifier.height(6.dp))
-        Text(body, color = Text2, fontSize = 12.sp, lineHeight = 18.sp)
-        Spacer(Modifier.height(12.dp))
-        Text(action, color = TextMain, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(body, style = bodyStyle(Text3))
+        Spacer(Modifier.height(18.dp))
+        val src = remember { MutableInteractionSource() }
+        Box(
+            Modifier
+                .height(38.dp)
+                .pressScale(src, 0.95f)
+                .clip(RoundedCornerShape(19.dp))
+                .background(Surface3)
+                .clickable(interactionSource = src, indication = null, onClick = onAction)
+                .padding(horizontal = 18.dp),
+            contentAlignment = Alignment.Center,
+        ) { Text(actionLabel, color = TextMain, style = bodyMedium(TextMain)) }
     }
 }
 
 // ---------------------------------------------------------------------------
-// 节点页
+// 日志
 // ---------------------------------------------------------------------------
 
 @Composable
-private fun NodesScreen(
-    state: VpnState,
-    groups: List<ProxyGroupUi>,
-    delays: Map<String, Long>,
-    testing: String?,
-    onTest: (ProxyGroupUi) -> Unit,
-    onSelect: (ProxyGroupUi, ProxyMemberUi) -> Unit,
-    onConnect: () -> Unit,
-) {
-    var active by remember(groups) { mutableStateOf(groups.firstOrNull()?.name) }
-    val group = groups.firstOrNull { it.name == active } ?: groups.firstOrNull()
-
-    LazyColumn(
-        Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 132.dp),
-    ) {
-        item {
-            PageTitle(
-                title = "节点",
-                subtitle = if (group == null) "未连接 · 没有可用分组" else "${stripEmoji(group.name)} · ${group.members.size} 项",
-                trailing = if (group == null) null else if (testing == group.name) "测速中…" else "测速",
-                onTrailing = { group?.let(onTest) },
-            )
-        }
-        if (groups.isEmpty()) {
-            item {
-                EmptyCard(
-                    "没有可切换的节点",
-                    if (state.running) "当前配置里没有策略组，检查订阅内容。" else "先连接后再读取策略组，或先导入一份订阅。",
-                    action = if (state.running) "重新读取" else "去连接",
-                    onClick = onConnect,
-                )
-            }
-        } else {
-            item {
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(groups, key = { it.name }) { g ->
-                        GroupPill(
-                            label = stripEmoji(g.name),
-                            active = g.name == active,
-                            onClick = { active = g.name },
-                        )
-                    }
-                }
-                Spacer(Modifier.height(14.dp))
-            }
-            item {
-                if (group != null) {
-                    ListCard {
-                        group.members.forEachIndexed { i, m ->
-                            if (i > 0) HLine()
-                            NodeRow(
-                                name = stripEmoji(m.name),
-                                type = m.type,
-                                delayMs = delays[m.name] ?: m.delayMs,
-                                selected = m.name == group.now,
-                                trailingChevron = false,
-                                onClick = { onSelect(group, m) },
-                            )
-                        }
-                    }
-                }
-            }
-            item {
-                Spacer(Modifier.height(12.dp))
-                Text(
-                    if (group?.type == "select") "点选即切换出口" else "自动策略组按延迟择优，不可手动指定",
-                    style = monoMeta(11, Text3),
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun GroupPill(label: String, active: Boolean, onClick: () -> Unit) {
-    val bg by animateColorAsState(
-        targetValue = if (active) Surface2 else Surface,
-        animationSpec = tween(200, easing = EaseOut),
-        label = "pillBg",
-    )
-    val border by animateColorAsState(
-        targetValue = if (active) HairlineStrong else Hairline,
-        animationSpec = tween(200, easing = EaseOut),
-        label = "pillBorder",
-    )
-    val src = remember { MutableInteractionSource() }
-    Box(
-        Modifier
-            .height(36.dp)
-            .pressScale(src, pressedScale = 0.94f)
-            .clip(RoundedCornerShape(999.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(999.dp))
-            .clickable(interactionSource = src, indication = null, onClick = onClick)
-            .padding(horizontal = 14.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            label,
-            color = if (active) TextMain else Text2,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 1,
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 日志页
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun LogsScreen(state: VpnState) {
+private fun LogsScreen(state: VpnState, onToast: (String) -> Unit) {
     var logs by remember { mutableStateOf<List<LogLine>>(emptyList()) }
     var tick by remember { mutableIntStateOf(0) }
+    var filter by remember { mutableStateOf("all") }
+    val context = LocalContext.current
+
     LaunchedEffect(tick) {
         logs = withContext(Dispatchers.IO) {
-            runCatching { parseLogs(Bridge.logsJSON(120)) }.getOrDefault(emptyList())
+            runCatching { parseLogs(Bridge.logsJSON(160)) }.getOrDefault(emptyList())
         }
     }
     LaunchedEffect(Unit) {
         while (true) { delay(1500); tick++ }
     }
 
+    val counts = remember(logs) {
+        mapOf(
+            "all" to logs.size,
+            "info" to logs.count { it.level == "info" },
+            "warning" to logs.count { it.level == "warning" },
+            "error" to logs.count { it.level == "error" },
+        )
+    }
+    val filtered = remember(logs, filter) {
+        if (filter == "all") logs else logs.filter { it.level == filter }
+    }
+    val filterDefs = remember { listOf("all" to "全部", "info" to "信息", "warning" to "警告", "error" to "错误") }
+
+    fun copyFiltered() {
+        if (filtered.isEmpty()) {
+            onToast("没有可复制的日志")
+            return
+        }
+        val levelName = mapOf("error" to "ERROR", "warning" to "WARN", "info" to "INFO")
+        val text = filtered.joinToString("\n") {
+            "${it.time} ${levelName[it.level] ?: "INFO"} ${it.text}"
+        }
+        runCatching {
+            context.getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(android.content.ClipData.newPlainText("siphon-log", text))
+        }
+        onToast("已复制 ${filtered.size} 条日志")
+    }
+
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 132.dp),
+        contentPadding = PaddingValues(bottom = 96.dp),
     ) {
         item {
-            PageTitle(
-                title = "日志",
-                subtitle = "KERNEL · ${logs.size} LINES · LIVE",
-            )
+            Box(Modifier.padding(horizontal = 20.dp)) {
+                ScreenHeader(
+                    title = "日志",
+                    subtitle = buildString {
+                        append("${filtered.size} 条记录")
+                        if (state.running) append(" · 实时")
+                    },
+                ) {
+                    ActionPill(
+                        label = "复制",
+                        icon = IconKind.Copy,
+                        enabled = filtered.isNotEmpty(),
+                        onClick = { copyFiltered() },
+                    )
+                }
+            }
         }
         item {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(Surface)
-                    .border(1.dp, Hairline, RoundedCornerShape(22.dp))
-                    .padding(vertical = 4.dp),
+            LazyRow(
+                contentPadding = PaddingValues(horizontal = 20.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                logs.forEachIndexed { i, line ->
-                    if (i > 0) HLine()
-                    Column(Modifier.padding(horizontal = 16.dp, vertical = 9.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                line.level.uppercase(Locale.US),
-                                style = monoMeta(9, when (line.level) {
-                                    "error" -> Red
-                                    "warning" -> Amber
-                                    else -> Text3
-                                }),
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(logTime(line.time), style = monoMeta(9, Text3))
-                        }
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            line.text,
-                            color = Text2,
-                            fontSize = 10.sp,
-                            fontFamily = Mono,
-                            lineHeight = 15.sp,
+                items(filterDefs, key = { it.first }) { (key, label) ->
+                    FilterChip(
+                        label = "$label ${counts[key] ?: 0}",
+                        selected = filter == key,
+                        onClick = { filter = key },
+                    )
+                }
+            }
+            Spacer(Modifier.height(14.dp))
+        }
+        if (filtered.isEmpty()) {
+            item {
+                Box(Modifier.padding(horizontal = 20.dp)) {
+                    EmptyState(
+                        title = if (logs.isEmpty()) "暂无内核日志" else "当前筛选下没有日志",
+                        body = if (logs.isEmpty()) "连接后内核运行日志会出现在这里，保留最近 160 条。" else "切换上方级别查看其他日志。",
+                        actionLabel = if (logs.isEmpty()) "刷新" else "查看全部",
+                        onAction = { if (logs.isEmpty()) tick++ else filter = "all" },
+                    )
+                }
+            }
+        } else {
+            itemsIndexed(filtered, key = { _, line -> line.key }) { i, line ->
+                Column(Modifier.padding(horizontal = 20.dp)) {
+                    LogRow(line)
+                    if (i < filtered.lastIndex) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 70.dp)
+                                .height(1.dp)
+                                .background(Hairline),
                         )
                     }
                 }
@@ -1258,8 +2589,43 @@ private fun LogsScreen(state: VpnState) {
     }
 }
 
+@Composable
+private fun LogRow(line: LogLine) {
+    val lvColor = when (line.level) {
+        "error" -> Red
+        "warning" -> Amber
+        else -> Text3
+    }
+    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+        Text(
+            line.time,
+            style = dataStyle(11, Text3, FontWeight.Normal),
+            modifier = Modifier.width(62.dp),
+            maxLines = 1,
+        )
+        Spacer(Modifier.width(8.dp))
+        Box(
+            Modifier
+                .padding(top = 3.dp)
+                .width(2.dp)
+                .height(20.dp)
+                .clip(RoundedCornerShape(1.dp))
+                .background(lvColor),
+        )
+        Spacer(Modifier.width(8.dp))
+        Text(
+            line.text,
+            color = if (line.level == "error") TextMain else Text2,
+            fontSize = 13.sp,
+            lineHeight = 20.sp,
+            fontFamily = Mono,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
 // ---------------------------------------------------------------------------
-// 设置页
+// 设置
 // ---------------------------------------------------------------------------
 
 @Composable
@@ -1267,264 +2633,290 @@ private fun SettingsScreen(
     state: VpnState,
     counts: ConfigCounts,
     summary: String,
-    onImport: () -> Unit,
     onResetNetwork: () -> Unit,
+    onReloadConfig: () -> Unit,
     onRequestDisconnect: () -> Unit,
+    onToast: (String) -> Unit,
 ) {
-    val dns = remember { runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1") }
+    val context = LocalContext.current
+    val dns = remember(state.running) {
+        runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1")
+    }
+    val appVersion = remember {
+        runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "—"
+    }
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 132.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 96.dp),
     ) {
-        item { PageTitle(title = "设置", subtitle = "APP · KERNEL") }
         item {
-            ListCard {
+            ScreenHeader(
+                title = "设置",
+                subtitle = "v$appVersion · " + if (state.running) "已连接" else "未连接",
+            )
+        }
+        item {
+            SettingsSection("配置") {
                 SettingRow(
-                    title = "config.yaml",
-                    meta = "${counts.proxies} 节点 · ${counts.groups} 分组 · ${counts.rules} 规则",
-                    value = "更新",
-                    onClick = onImport,
+                    title = "重载配置",
+                    subtitle = if (state.running) "重新读取 config.yaml 并热切换" else "连接后可用",
+                    value = "重载",
+                    action = true,
+                    enabled = state.running,
+                    onClick = onReloadConfig,
                 )
-                HLine()
+                SettingDivider()
                 SettingRow(
                     title = "上游 DNS",
-                    meta = "隧道内解析 · AAAA 已收敛",
+                    subtitle = "系统解析上游 · 隧道内劫持 :53",
                     value = dns,
-                    onClick = onResetNetwork,
+                    monoValue = true,
+                    showChevron = false,
+                    onClick = {
+                        runCatching {
+                            context.getSystemService(ClipboardManager::class.java)
+                                ?.setPrimaryClip(android.content.ClipData.newPlainText("dns", dns))
+                        }
+                        onToast("已复制上游 DNS：$dns")
+                    },
                 )
-                HLine()
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
+        item {
+            SettingsSection("连接") {
                 SettingRow(
                     title = "重置连接",
-                    meta = "断开所有出站并重绑网络",
+                    subtitle = "断开所有出站并重绑网络",
                     value = "重绑",
+                    action = true,
                     onClick = onResetNetwork,
                 )
-                HLine()
+                SettingDivider()
+                SettingRow(
+                    title = if (state.running) "断开连接" else "当前未连接",
+                    subtitle = if (state.running) "系统流量回到直连，读数清零" else "打开开关即可接管流量",
+                    value = "",
+                    showChevron = state.running,
+                    enabled = state.running,
+                    danger = state.running,
+                    onClick = onRequestDisconnect,
+                )
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
+        item {
+            SettingsSection("关于") {
                 SettingRow(
                     title = "内核版本",
-                    meta = "SiphonGe core · arm64",
+                    subtitle = "单进程 Go 内核 · arm64",
                     value = Bridge.version(),
+                    monoValue = true,
+                    showChevron = false,
+                    onClick = {},
+                )
+                SettingDivider()
+                SettingRow(
+                    title = "客户端版本",
+                    subtitle = "VpnService 壳 · Jetpack Compose",
+                    value = "v$appVersion",
+                    monoValue = true,
+                    showChevron = false,
                     onClick = {},
                 )
             }
-        }
-        item { Spacer(Modifier.height(18.dp)) }
-        item {
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
-                    .background(Surface)
-                    .border(1.dp, Hairline, RoundedCornerShape(22.dp))
-            ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .clickable(enabled = state.running, onClick = onRequestDisconnect)
-                        .padding(horizontal = 16.dp, vertical = 14.dp)
-                ) {
-                    Column {
-                        Text(
-                            if (state.running) "断开连接" else "当前未连接",
-                            color = if (state.running) Red else Text3,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            if (state.running) "系统流量回到直连，会话读数清零" else "打开开关即可接管流量",
-                            style = monoMeta(11, Text3),
-                        )
-                    }
-                }
-            }
-        }
-        item {
-            Spacer(Modifier.height(20.dp))
-            Text(
-                summary,
-                style = monoMeta(11, Text3),
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center,
-            )
-        }
-        item {
-            Spacer(Modifier.height(6.dp))
-            Text(
-                "SIPHONGE · 单进程 Go 内核 · TUN/TCP 分流",
-                style = monoMeta(10, Text3),
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center,
-            )
         }
     }
 }
 
 @Composable
-private fun SettingRow(title: String, meta: String, value: String, onClick: () -> Unit) {
+private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+    Column(Modifier.fillMaxWidth()) {
+        Text(title, style = metaMedium(Text3), modifier = Modifier.padding(start = 4.dp, bottom = 10.dp))
+        Column(Modifier.fillMaxWidth().surfaceCard(16.dp, Surface), content = content)
+    }
+}
+
+@Composable
+private fun SettingDivider() {
+    Box(Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp).height(1.dp).background(Hairline))
+}
+
+@Composable
+private fun SettingRow(
+    title: String,
+    subtitle: String,
+    value: String,
+    monoValue: Boolean = false,
+    showChevron: Boolean = true,
+    enabled: Boolean = true,
+    danger: Boolean = false,
+    action: Boolean = false,
+    onClick: () -> Unit,
+) {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val rowBg by animateColorAsState(
-        targetValue = if (pressed) Color(0x12FFFFFF) else Color.Transparent,
+        targetValue = if (pressed && enabled) Surface2 else Color.Transparent,
         animationSpec = tween(140),
         label = "settingBg",
     )
     Row(
         Modifier
             .fillMaxWidth()
+            .heightIn(min = 60.dp)
+            .graphicsLayer { alpha = if (enabled) 1f else 0.55f }
             .background(rowBg)
-            .clickable(interactionSource = src, indication = null, onClick = onClick)
-            .padding(horizontal = 16.dp, vertical = 14.dp),
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(title, color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-            Spacer(Modifier.height(2.dp))
-            Text(meta, style = monoMeta(11, Text2), maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-        Text(value, style = monoMeta(12, Text2), maxLines = 1)
-        Spacer(Modifier.width(4.dp))
-        // 箭头在按下时朝里收一点，暗示"这一行会翻过去"。
-        val arrowX by animateFloatAsState(
-            targetValue = if (pressed) 3f else 0f,
-            animationSpec = spring(dampingRatio = 0.6f, stiffness = 480f),
-            label = "rowArrow",
-        )
-        Text(
-            "›",
-            color = Text3,
-            fontSize = 13.sp,
-            modifier = Modifier.graphicsLayer { translationX = arrowX },
-        )
-    }
-}
-
-// ---------------------------------------------------------------------------
-// 页标题 & 悬浮 TabBar
-// ---------------------------------------------------------------------------
-
-@Composable
-private fun PageTitle(title: String, subtitle: String, trailing: String? = null, onTrailing: () -> Unit = {}) {
-    Column(
-        Modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(top = 18.dp, bottom = 16.dp)
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 title,
-                color = TextMain,
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = (-0.8).sp,
-                modifier = Modifier.weight(1f),
+                color = when {
+                    !enabled -> Text3
+                    danger -> Red
+                    else -> TextMain
+                },
+                fontSize = 14.sp,
+                lineHeight = 19.sp,
+                fontWeight = FontWeight.Medium,
             )
-            if (trailing != null) {
+            Spacer(Modifier.height(2.dp))
+            Text(subtitle, style = metaStyle(Text3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
+        if (value.isNotEmpty()) {
+            Spacer(Modifier.width(10.dp))
+            if (action) {
+                // 动作：字大一点、亮一点，暗示「这里能点」
                 Text(
-                    trailing,
-                    color = Text2,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable(onClick = onTrailing).padding(6.dp),
+                    value,
+                    color = if (enabled) Text2 else Text3,
+                    style = bodyMedium(if (enabled) Text2 else Text3),
+                    maxLines = 1,
+                )
+            } else {
+                // 值：等宽小字压暗，明确「这里只是读数」
+                Text(
+                    value,
+                    color = Text3,
+                    style = if (monoValue) dataStyle(12, Text3, FontWeight.Normal) else metaStyle(Text3),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
         }
-        Spacer(Modifier.height(4.dp))
-        Text(subtitle, style = monoMeta(11, Text3), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        if (showChevron) {
+            Spacer(Modifier.width(4.dp))
+            val arrowX by animateFloatAsState(
+                targetValue = if (pressed) 2.5f else 0f,
+                animationSpec = spring(dampingRatio = 0.75f, stiffness = 480f),
+                label = "rowArrow",
+            )
+            AppIcon(
+                IconKind.ChevronRight,
+                when {
+                    !enabled -> Text3.copy(alpha = 0.5f)
+                    danger -> Red.copy(alpha = 0.75f)
+                    else -> Text3
+                },
+                16.dp,
+                modifier = Modifier.graphicsLayer { translationX = arrowX },
+            )
+        }
     }
 }
 
+// ---------------------------------------------------------------------------
+// 底部导航（墨色填充胶囊 = 选中态）
+// ---------------------------------------------------------------------------
+
+private data class TabItem(val label: String, val icon: IconKind)
+
 @Composable
-private fun FloatingTabBar(tab: Int, onSelect: (Int) -> Unit, modifier: Modifier = Modifier) {
-    Row(
-        modifier
+private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
+    val items = listOf(
+        TabItem("概览", IconKind.Route),
+        TabItem("日志", IconKind.Logs),
+        TabItem("设置", IconKind.Sliders),
+    )
+    // 悬浮胶囊：脱离屏幕底边浮起，选中指示器是一枚实心块，在四格之间弹着走
+    Box(
+        Modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp)
-            .height(64.dp)
-            .clip(RoundedCornerShape(32.dp))
-            .background(Color(0xE61C1C1E))
-            .border(1.dp, HairlineStrong, RoundedCornerShape(32.dp)),
-        verticalAlignment = Alignment.CenterVertically,
+            .navigationBarsPadding()
+            .padding(horizontal = 18.dp, vertical = 10.dp),
     ) {
-        val labels = listOf("概览", "节点", "日志", "设置")
-        labels.forEachIndexed { i, label ->
-            val active = tab == i
-            // 选中态靠插值迁移：图标放大一点点、文字从 .38 白提到纯白，而不是瞬间跳色。
-            val amt by animateFloatAsState(
-                targetValue = if (active) 1f else 0f,
-                animationSpec = tween(220, easing = EaseOut),
-                label = "tabActive",
-            )
-            val src = remember { MutableInteractionSource() }
-            Column(
-                Modifier
-                    .weight(1f)
-                    .fillMaxSize()
-                    .pressScale(src, pressedScale = 0.9f)
-                    .clickable(interactionSource = src, indication = null) { onSelect(i) },
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                Box(
-                    Modifier.graphicsLayer {
-                        val s = 0.94f + 0.08f * amt
-                        scaleX = s
-                        scaleY = s
-                    },
-                ) { TabIcon(i, active) }
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    label,
-                    color = TextMain.copy(alpha = 0.38f + 0.62f * amt),
-                    fontSize = 10.sp,
-                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+        BoxWithConstraints(
+            Modifier
+                .fillMaxWidth()
+                .height(60.dp)
+                .shadow(
+                    elevation = 8.dp,
+                    shape = RoundedCornerShape(26.dp),
+                    clip = false,
+                    ambientColor = Color.Black.copy(alpha = 0.5f),
+                    spotColor = Color.Black.copy(alpha = 0.5f),
                 )
-            }
-        }
-    }
-}
-
-@Composable
-private fun TabIcon(tab: Int, active: Boolean) {
-    val tint = if (active) TextMain else Text3
-    Canvas(Modifier.size(20.dp)) {
-        val s = size.minDimension
-        when (tab) {
-            0 -> {
-                val g = s * 0.44f
-                val r = androidx.compose.ui.geometry.CornerRadius(s * 0.1f)
-                drawRoundRect(tint.copy(alpha = 0.9f), Offset(0f, 0f), Size(g, g), r)
-                drawRoundRect(tint.copy(alpha = 0.9f), Offset(s - g, 0f), Size(g, g), r)
-                drawRoundRect(tint.copy(alpha = 0.9f), Offset(0f, s - g), Size(g, g), r)
-                drawRoundRect(tint.copy(alpha = 0.9f), Offset(s - g, s - g), Size(g, g), r)
-            }
-            1 -> {
-                drawCircle(tint, radius = s * 0.44f, style = Stroke(width = s * 0.09f))
-                drawLine(tint, Offset(0f, s * 0.5f), Offset(s, s * 0.5f), strokeWidth = s * 0.07f)
-                drawLine(tint, Offset(s * 0.18f, s * 0.2f), Offset(s * 0.18f, s * 0.8f), strokeWidth = s * 0.06f)
-            }
-            2 -> {
-                val w = s * 0.9f
-                listOf(0.28f to w, 0.5f to w, 0.72f to w * 0.6f).forEach { (y, len) ->
-                    drawLine(tint, Offset(0f, s * y), Offset(len, s * y), strokeWidth = s * 0.1f)
-                }
-            }
-            else -> {
-                drawCircle(tint, radius = s * 0.2f, style = Stroke(width = s * 0.09f))
-                repeat(8) { i ->
-                    val angle = (Math.PI / 4 * i).toFloat()
-                    val inner = s * 0.32f
-                    val outer = s * 0.46f
-                    val cx = s / 2f
-                    val cy = s / 2f
-                    drawLine(
-                        tint,
-                        Offset(cx + inner * kotlin.math.cos(angle), cy + inner * kotlin.math.sin(angle)),
-                        Offset(cx + outer * kotlin.math.cos(angle), cy + outer * kotlin.math.sin(angle)),
-                        strokeWidth = s * 0.08f,
+                .clip(RoundedCornerShape(26.dp))
+                .background(Surface)
+                .border(1.dp, Hairline, RoundedCornerShape(26.dp)),
+        ) {
+            val slotW = maxWidth / items.size
+            val pillW = 54.dp
+            val x by animateDpAsState(
+                targetValue = slotW * tab + (slotW - pillW) / 2,
+                animationSpec = spring(dampingRatio = 0.8f, stiffness = 360f),
+                label = "tabPill",
+            )
+            Box(
+                Modifier
+                    .offset(x = x, y = 8.dp)
+                    .width(pillW)
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Ink),
+            )
+            Row(Modifier.fillMaxSize()) {
+                items.forEachIndexed { i, item ->
+                    val active = tab == i
+                    val contentColor by animateColorAsState(
+                        targetValue = if (active) OnInk else Text2,
+                        animationSpec = tween(200, easing = EaseOut),
+                        label = "tabColor",
                     )
+                    val lift by animateFloatAsState(
+                        targetValue = if (active) 1f else 0f,
+                        animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
+                        label = "tabLift",
+                    )
+                    val src = remember { MutableInteractionSource() }
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .fillMaxSize()
+                            .pressScale(src, 0.94f)
+                            .clickable(interactionSource = src, indication = null) { onSelect(i) },
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Box(
+                            Modifier.graphicsLayer {
+                                scaleX = 0.97f + 0.05f * lift
+                                scaleY = 0.97f + 0.05f * lift
+                            },
+                        ) { AppIcon(item.icon, contentColor, 19.dp, 2.dp) }
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            item.label,
+                            color = contentColor,
+                            fontSize = 11.sp,
+                            lineHeight = 14.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
                 }
             }
         }
@@ -1532,47 +2924,195 @@ private fun TabIcon(tab: Int, active: Boolean) {
 }
 
 // ---------------------------------------------------------------------------
-// 浮层
-// -------------------------------------------------------------------------------------------------------------------------------------------
+// 浮层：Toast / 导入订阅 / 滑动确认断开
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun ToastHost(text: String?, modifier: Modifier = Modifier) {
+    Box(modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+        AnimatedVisibility(
+            visible = text != null,
+            enter = fadeIn(tween(160, easing = EaseOut)) +
+                slideInVertically(tween(240, easing = EaseOut)) { it / 3 },
+            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { it / 4 },
+        ) { ToastPill(text.orEmpty()) }
+    }
+}
 
 @Composable
 private fun ToastPill(text: String) {
-    Box(
+    Row(
         Modifier
-            .clip(RoundedCornerShape(20.dp))
-            .background(Color(0xF22C2C2E))
-            .border(1.dp, HairlineStrong, RoundedCornerShape(20.dp))
-            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Surface2)
+            .border(1.dp, HairlineStrong, RoundedCornerShape(16.dp))
+            .padding(horizontal = 16.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Text(text, color = TextMain, fontSize = 12.sp, maxLines = 2, textAlign = TextAlign.Center)
+        Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = TextMain, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2)
     }
 }
 
 @Composable
-private fun ImportSheet(
-    configFile: File,
-    running: Boolean,
+private fun SpeedReportHost(
+    report: SpeedReport?,
     onDismiss: () -> Unit,
-    onDone: (String) -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val scope = rememberCoroutineScope()
-    val context = LocalContext.current
-
-    var input by remember { mutableStateOf("") }
-    var status by remember { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-
-    fun paste() {
-        val cm = context.getSystemService(ClipboardManager::class.java)
-        val text = cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
-        if (text.isNullOrBlank()) status = "剪贴板是空的" else {
-            input = text
-            status = "已粘贴 ${text.length} 字符"
+    Box(modifier) {
+        androidx.compose.animation.AnimatedVisibility(
+            visible = report != null,
+            enter = slideInVertically(
+                animationSpec = spring(dampingRatio = 0.86f, stiffness = 320f),
+                initialOffsetY = { it / 2 },
+            ) + fadeIn(tween(180)),
+            exit = slideOutVertically(tween(180)) { it / 2 } + fadeOut(tween(140)),
+        ) {
+            val r = report
+            if (r != null) SpeedReportCard(report = r, onDismiss = onDismiss)
         }
     }
+}
 
-    // 不用 ModalBottomSheet：它跑在独立 Dialog 窗口里，窗口装饰底色是白的，
-    // OLED 黑界面下面会露出一条白色系统导航栏。这里直接在同一个窗口里画遮罩 + 面板。
+@Composable
+private fun SpeedReportCard(report: SpeedReport, onDismiss: () -> Unit) {
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .surfaceCard(18.dp, Surface)
+            .padding(start = 16.dp, end = 8.dp, top = 13.dp, bottom = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(
+                    "${report.ok}",
+                    fontSize = 26.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = if (report.ok > 0) Ink else Red,
+                    lineHeight = 28.sp,
+                )
+                Text(
+                    " / ${report.total} 可用",
+                    fontSize = 13.sp,
+                    color = Text2,
+                    modifier = Modifier.padding(bottom = 4.dp, start = 2.dp),
+                )
+            }
+            Spacer(Modifier.height(3.dp))
+            Text(
+                if (report.ok == 0) "没有节点通过测速" else "测速完成 · 最快 ${report.best} ms",
+                style = metaStyle(Text3),
+            )
+        }
+        val src = remember { MutableInteractionSource() }
+        Box(
+            Modifier
+                .size(34.dp)
+                .pressScale(src)
+                .clip(CircleShape)
+                .clickable(interactionSource = src, indication = null, onClick = onDismiss),
+            contentAlignment = Alignment.Center,
+        ) {
+            AppIcon(IconKind.Close, Text3, 12.dp)
+        }
+    }
+}
+
+@Composable
+private fun ActionPill(
+    label: String,
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    icon: IconKind? = null,
+) {
+    val src = remember { MutableInteractionSource() }
+    val pressed by src.collectIsPressedAsState()
+    val bg by animateColorAsState(
+        targetValue = if (pressed && enabled) Surface2 else Surface,
+        animationSpec = tween(140),
+        label = "actionBg",
+    )
+    Row(
+        Modifier
+            .height(40.dp)
+            .pressScale(src, if (enabled) 0.95f else 1f)
+            .clip(RoundedCornerShape(20.dp))
+            .background(bg)
+            .border(1.dp, Hairline, RoundedCornerShape(20.dp))
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
+            .padding(horizontal = 14.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (icon != null) {
+            AppIcon(icon, if (enabled) Text2 else Text3, 16.dp)
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(label, style = metaMedium(if (enabled) TextMain else Text3))
+    }
+}
+
+@Composable
+private fun SoftChip(text: String, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    Box(
+        Modifier
+            .height(32.dp)
+            .pressScale(src, 0.94f)
+            .clip(RoundedCornerShape(16.dp))
+            .background(Surface2)
+            .clickable(interactionSource = src, indication = null, onClick = onClick)
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(text, color = Text2, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+    }
+}
+
+@Composable
+private fun Spinner(size: Dp, color: Color, strokeWidth: Dp = 2.dp) {
+    val pulse = androidx.compose.animation.core.rememberInfiniteTransition(label = "spinner")
+    val angle by pulse.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(tween(850, easing = LinearEasing)),
+        label = "spinnerAngle",
+    )
+    Canvas(Modifier.size(size).graphicsLayer { rotationZ = angle }) {
+        val sw = strokeWidth.toPx()
+        drawArc(
+            color = color,
+            startAngle = 0f,
+            sweepAngle = 110f,
+            useCenter = false,
+            topLeft = Offset(sw / 2f, sw / 2f),
+            size = Size(this.size.width - sw, this.size.height - sw),
+            style = Stroke(width = sw, cap = StrokeCap.Round),
+        )
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 订阅面板 / 节点面板
+//
+// 两件事彻底分开：
+//   · 概览右上角 → 订阅面板，只管切订阅、删订阅、导入
+//   · 运行配置右上角 → 节点面板，只管组、搜索、测速、选节点
+// 谁也不在对方的界面里出现。
+// ---------------------------------------------------------------------------
+
+@Composable
+private fun SubscriptionSheet(
+    subs: List<Subscription>,
+    activeId: String,
+    onDismiss: () -> Unit,
+    onImport: () -> Unit,
+    onSwitchSub: (Subscription) -> Unit,
+    onDeleteSub: (Subscription) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
     val close = {
@@ -1583,231 +3123,1421 @@ private fun ImportSheet(
         }
         Unit
     }
-
-    // 抓手下拉关闭：面板跟手位移，松手超过 110dp 或快速甩动才真正关闭，否则弹回去。
-    val drag = remember { Animatable(0f) }
-    val dismissPx = with(androidx.compose.ui.platform.LocalDensity.current) { 110.dp.toPx() }
-    val pull = remember {
-        Modifier.pointerInput(Unit) {
-            detectVerticalDragGestures(
-                onDragEnd = {
-                    scope.launch {
-                        if (drag.value > dismissPx) close()
-                        else drag.animateTo(0f, spring(dampingRatio = 0.78f, stiffness = 320f))
-                    }
-                },
-            ) { change, dy ->
-                change.consume()
-                scope.launch {
-                    drag.snapTo((drag.value + dy).coerceAtLeast(0f))
-                }
-            }
-        }
-    }
+    BackHandler(enabled = shown) { close() }
+    val activeName = subs.firstOrNull { it.id == activeId }?.name
 
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color(0x99000000))
-                .clickable { close() },
+                .background(Color.Black.copy(alpha = 0.34f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { close() },
+        )
+        AnimatedVisibility(
+            visible = shown,
+            enter = scaleIn(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                initialScale = 0.9f,
+            ) + fadeIn(tween(150)),
+            exit = scaleOut(animationSpec = tween(180), targetScale = 0.94f) + fadeOut(tween(130)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth(0.92f)
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(Surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白区点击，别穿透到遮罩把弹窗关掉 */ }
+                    .padding(top = 18.dp, bottom = 18.dp),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("订阅", style = dialogStyle())
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            when {
+                                subs.isEmpty() -> "还没有订阅，先导入一份"
+                                activeName != null -> "${subs.size} 份订阅 · 当前 $activeName"
+                                else -> "${subs.size} 份订阅"
+                            },
+                            style = metaStyle(Text3),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    val xSrc = remember { MutableInteractionSource() }
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .pressScale(xSrc)
+                            .clip(CircleShape)
+                            .background(Surface3)
+                            .clickable(interactionSource = xSrc, indication = null) { close() },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AppIcon(IconKind.Close, Text2, 14.dp)
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                if (subs.isEmpty()) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp)
+                            .height(96.dp)
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(Surface2)
+                            .border(1.dp, Hairline, RoundedCornerShape(18.dp)),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("还没有保存的订阅", style = bodyStyle(Text3))
+                    }
+                } else {
+                    LazyColumn(
+                        Modifier.heightIn(max = 330.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        itemsIndexed(subs, key = { _, s -> s.id }) { _, s ->
+                            SubRow(
+                                sub = s,
+                                active = s.id == activeId,
+                                onSwitch = { onSwitchSub(s) },
+                                onDelete = { onDeleteSub(s) },
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
+                val ctaSrc = remember { MutableInteractionSource() }
+                Box(
+                    Modifier
+                        .padding(horizontal = 20.dp)
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .pressScale(ctaSrc, 0.98f)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Ink)
+                        .clickable(interactionSource = ctaSrc, indication = null, onClick = onImport),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("导入新订阅", color = OnInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NodePickerSheet(
+    state: VpnState,
+    groups: List<ProxyGroupUi>,
+    delays: Map<String, Long>,
+    failedNodes: Set<String>,
+    testing: String?,
+    onDismiss: () -> Unit,
+    onTest: (ProxyGroupUi) -> Unit,
+    onSelect: (ProxyGroupUi, ProxyMemberUi) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val close = {
+        scope.launch {
+            shown = false
+            delay(200)
+            onDismiss()
+        }
+        Unit
+    }
+    BackHandler(enabled = shown) { close() }
+
+    var active by remember { mutableStateOf<String?>(null) }
+    val group = groups.firstOrNull { it.name == active } ?: groups.firstOrNull()
+    var query by remember { mutableStateOf("") }
+    LaunchedEffect(group?.name) { query = "" }
+    val members = remember(group, query) {
+        val all = group?.members.orEmpty()
+        val q = query.trim()
+        if (q.isEmpty()) all else all.filter {
+            stripEmoji(it.name).contains(q, ignoreCase = true) ||
+                it.type.contains(q, ignoreCase = true) ||
+                typeLabel(it.type).contains(q, ignoreCase = true)
+        }
+    }
+    val isTesting = group != null && testing == group.name
+    val canSearch = (group?.members?.size ?: 0) > 6
+
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.34f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                ) { close() },
         )
         AnimatedVisibility(
             visible = shown,
             enter = slideInVertically(
-                animationSpec = spring(dampingRatio = 0.86f, stiffness = 300f),
+                animationSpec = spring(dampingRatio = 0.9f, stiffness = 340f),
                 initialOffsetY = { it },
-            ) + fadeIn(tween(140)),
-            exit = slideOutVertically(
-                animationSpec = tween(200),
-                targetOffsetY = { it },
-            ) + fadeOut(tween(140)),
+            ) + fadeIn(tween(160)),
+            exit = slideOutVertically(tween(200)) { it } + fadeOut(tween(140)),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .graphicsLayer { translationY = drag.value }
+                    .fillMaxHeight(0.92f)
                     .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
                     .background(Surface)
                     .navigationBarsPadding()
-                    .imePadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(top = 8.dp, bottom = 18.dp),
+                    .padding(top = 10.dp, bottom = 10.dp),
             ) {
-                Box(
-                    Modifier
-                        .fillMaxWidth()
-                        .height(24.dp)
-                        .then(pull),
-                    contentAlignment = Alignment.Center,
-                ) {
+                Box(Modifier.fillMaxWidth().height(22.dp), contentAlignment = Alignment.Center) {
                     Box(
                         Modifier
-                            .size(width = 36.dp, height = 5.dp)
-                            .clip(RoundedCornerShape(3.dp))
-                            .background(Surface3)
+                            .size(width = 36.dp, height = 4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(HairlineStrong)
                     )
                 }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("导入配置 / 订阅", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                    Spacer(Modifier.height(3.dp))
-                    Text("支持订阅链接、分享链接或 Clash YAML", color = Text2, fontSize = 12.sp)
-                }
-                Box(
-                    Modifier
-                        .size(32.dp)
-                        .clip(CircleShape)
-                        .background(Surface2)
-                        .clickable { close() },
-                    contentAlignment = Alignment.Center,
-                ) { Text("✕", color = Text2, fontSize = 13.sp) }
-            }
-            Spacer(Modifier.height(14.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                SheetChip("粘贴剪贴板") { paste() }
-                SheetChip("清空") { input = ""; status = "" }
-            }
-            Spacer(Modifier.height(12.dp))
-            OutlinedTextField(
-                value = input,
-                onValueChange = { input = it },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp, max = 190.dp),
-                placeholder = { Text("粘贴 https:// 订阅地址、vless:// 节点或 YAML 配置…", style = monoMeta(11, Text3)) },
-                textStyle = TextStyle(fontSize = 11.sp, color = TextMain, fontFamily = Mono, lineHeight = 17.sp),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                colors = OutlinedTextFieldDefaults.colors(
-                    focusedBorderColor = Text2,
-                    unfocusedBorderColor = HairlineStrong,
-                    cursorColor = TextMain,
-                    focusedContainerColor = Surface2,
-                    unfocusedContainerColor = Surface2,
-                ),
-                shape = RoundedCornerShape(12.dp),
-            )
-            if (status.isNotEmpty()) {
-                Spacer(Modifier.height(8.dp))
-                Text(status, style = monoMeta(11, Text2), maxLines = 2)
-            }
-            Spacer(Modifier.height(16.dp))
-            val ctaSrc = remember { MutableInteractionSource() }
-            Box(
-                Modifier
-                    .fillMaxWidth()
-                    .height(50.dp)
-                    .pressScale(ctaSrc, pressedScale = 0.97f)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(if (busy) Surface2 else TextMain)
-                    .clickable(
-                        interactionSource = ctaSrc,
-                        indication = null,
-                        enabled = !busy,
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 20.dp, end = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("节点", style = dialogStyle())
+                        Spacer(Modifier.height(3.dp))
+                        Text(
+                            when {
+                                group == null -> if (state.running) "没有可切换的分组" else "连接后才能切换"
+                                members.size == group.members.size -> "${stripEmoji(group.name)} · ${group.members.size} 项"
+                                else -> "${stripEmoji(group.name)} · ${members.size}/${group.members.size} 项"
+                            },
+                            style = metaStyle(Text3),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TestButton(testing = isTesting, enabled = group != null) {
+                        group?.let(onTest)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    val xSrc = remember { MutableInteractionSource() }
+                    Box(
+                        Modifier
+                            .size(36.dp)
+                            .pressScale(xSrc)
+                            .clip(CircleShape)
+                            .background(Surface)
+                            .clickable(interactionSource = xSrc, indication = null) { close() },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        val text = input.trim()
-                        if (text.isEmpty()) {
-                            status = "内容为空"
-                        } else {
-                            busy = true
-                            status = "校验中…"
-                            scope.launch {
-                                val err = withContext(Dispatchers.IO) {
-                                    runCatching { Bridge.importConfig(text, configFile.absolutePath) }.exceptionOrNull()
+                        AppIcon(IconKind.Close, Text2, 14.dp)
+                    }
+                }
+
+                if (canSearch) {
+                    Box(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+                        SearchField(query) { query = it }
+                    }
+                } else {
+                    Spacer(Modifier.height(12.dp))
+                }
+
+                if (groups.size > 1) {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        items(groups, key = { it.name }) { g ->
+                            HubChip(
+                                label = stripEmoji(g.name),
+                                selected = g.name == group?.name,
+                                onClick = { active = g.name },
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(12.dp))
+                }
+
+                if (group == null) {
+                    Box(
+                        Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp),
+                        contentAlignment = Alignment.TopCenter,
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth()
+                                .height(96.dp)
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(Surface)
+                                .border(1.dp, Hairline, RoundedCornerShape(18.dp)),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (state.running) "当前配置没有可用分组" else "连接后才能切换节点",
+                                style = bodyStyle(Text3),
+                            )
+                        }
+                    }
+                } else if (members.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 20.dp)) {
+                        EmptyState(
+                            title = "没有匹配的节点",
+                            body = "换个关键词试试，节点名和协议都支持筛选。",
+                            actionLabel = "清空筛选",
+                            onAction = { query = "" },
+                        )
+                    }
+                } else {
+                    Column(
+                        Modifier
+                            .weight(1f)
+                            .padding(horizontal = 20.dp)
+                            .surfaceCard(radius = 22.dp, bordered = false),
+                    ) {
+                        LazyColumn(
+                            Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(vertical = 6.dp),
+                        ) {
+                            itemsIndexed(members, key = { _, m -> m.name }) { i, m ->
+                                Box(Modifier.padding(horizontal = 8.dp).fillMaxWidth()) {
+                                    NodeRow(
+                                        name = stripEmoji(m.name),
+                                        type = m.type,
+                                        delayMs = delays[m.name] ?: m.delayMs,
+                                        selected = m.name == group.now,
+                                        pending = isTesting && !delays.containsKey(m.name) && m.name !in failedNodes && !isBypassType(m.type),
+                                        failed = m.name in failedNodes,
+                                        enabled = true,
+                                        onClick = { onSelect(group, m) },
+                                    )
                                 }
-                                busy = false
-                                if (err != null) status = "失败 · ${err.message}"
-                                else onDone(if (running) "已导入并热重载" else "已保存，连接后生效")
+                                if (i < members.lastIndex) {
+                                    Box(
+                                        Modifier
+                                            .padding(start = 22.dp, end = 14.dp)
+                                            .fillMaxWidth()
+                                            .height(1.dp)
+                                            .background(Hairline),
+                                    )
+                                }
                             }
                         }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    if (busy) "导入中…" else "保存并应用",
-                    color = if (busy) Text3 else Bg,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+                    }
+                }
             }
         }
     }
 }
 
 @Composable
-private fun SheetChip(text: String, onClick: () -> Unit) {
+private fun HubLabel(text: String) {
+    Text(
+        text,
+        style = metaStyle(Text3),
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(start = 20.dp, end = 20.dp, top = 14.dp, bottom = 8.dp),
+    )
+}
+
+@Composable
+private fun HubChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     Box(
         Modifier
-            .height(34.dp)
-            .pressScale(src, pressedScale = 0.93f)
-            .clip(RoundedCornerShape(999.dp))
-            .background(Surface2)
-            .border(1.dp, Hairline, RoundedCornerShape(999.dp))
+            .pressScale(src, 0.96f)
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) Ink else Surface)
+            .border(1.dp, if (selected) Color.Transparent else Hairline, RoundedCornerShape(14.dp))
             .clickable(interactionSource = src, indication = null, onClick = onClick)
-            .padding(horizontal = 13.dp),
-        contentAlignment = Alignment.Center,
+            .padding(horizontal = 13.dp, vertical = 8.dp),
     ) {
-        Text(text, color = Text2, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        Text(
+            label,
+            color = if (selected) OnInk else Text2,
+            fontSize = 13.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}@Composable
+private fun SubRow(
+    sub: Subscription,
+    active: Boolean,
+    onSwitch: () -> Unit,
+    onDelete: () -> Unit,
+) {
+    val rowSrc = remember { MutableInteractionSource() }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .pressScale(rowSrc, 0.985f)
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (active) Surface3 else Surface2)
+            .border(1.dp, if (active) Ink.copy(alpha = 0.16f) else Hairline, RoundedCornerShape(16.dp))
+            .clickable(interactionSource = rowSrc, indication = null, onClick = onSwitch)
+            .padding(start = 14.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(
+            Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(if (active) Green else HairlineStrong)
+        )
+        Spacer(Modifier.width(11.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                sub.name,
+                fontSize = 14.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextMain,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Spacer(Modifier.height(3.dp))
+            Text(
+                "${sub.proxies} 节点 · ${sub.groups} 分组 · ${sub.addedLabel()}",
+                style = metaStyle(Text3),
+            )
+        }
+        if (active) {
+            Box(
+                Modifier
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Ink)
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+            ) {
+                Text("当前", color = OnInk, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        } else {
+            val delSrc = remember { MutableInteractionSource() }
+            Box(
+                Modifier
+                    .size(34.dp)
+                    .pressScale(delSrc)
+                    .clip(CircleShape)
+                    .clickable(interactionSource = delSrc, indication = null, onClick = onDelete),
+                contentAlignment = Alignment.Center,
+            ) {
+                AppIcon(IconKind.Close, Text3, 13.dp)
+            }
+        }
+    }
+}
+
+private val YAML_MIMES = arrayOf(
+    "application/octet-stream",
+    "text/plain",
+    "application/x-yaml",
+    "application/yaml",
+    "text/yaml",
+    "text/x-yaml",
+)
+
+@Composable
+private fun ImportSheet(
+    configFile: File,
+    running: Boolean,
+    initialKind: String,
+    seedUrl: String,
+    onDismiss: () -> Unit,
+    onDone: (String) -> Unit,
+) {
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+
+    var kind by remember {
+        mutableStateOf(
+            if (initialKind == SubscriptionStore.KIND_LOCAL) SubscriptionStore.KIND_LOCAL
+            else SubscriptionStore.KIND_REMOTE
+        )
+    }
+    var name by remember { mutableStateOf(if (seedUrl.isNotBlank()) SubscriptionStore.nameOfUrl(seedUrl, 1) else "") }
+    var desc by remember { mutableStateOf("") }
+    var url by remember { mutableStateOf(seedUrl) }
+    var ua by remember { mutableStateOf("") }
+    var interval by remember { mutableStateOf("720") }
+
+    var pickedUri by remember { mutableStateOf<Uri?>(null) }
+    var pickedName by remember { mutableStateOf("") }
+
+    var status by remember { mutableStateOf("") }
+    var statusError by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var done by remember { mutableStateOf(false) }
+
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val display = runCatching {
+            context.contentResolver.query(uri, null, null, null, null)?.use { c ->
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && c.moveToFirst()) c.getString(idx) else null
+            }
+        }.getOrNull() ?: uri.lastPathSegment.orEmpty()
+        val lower = display.lowercase(Locale.US)
+        // 只认 .yaml / .yml：文件管理器给的名字不一定带后缀，带了就必须对
+        if (lower.contains('.') && !lower.endsWith(".yaml") && !lower.endsWith(".yml")) {
+            pickedUri = null
+            pickedName = ""
+            status = "只支持 .yaml / .yml 订阅文件"
+            statusError = true
+            return@rememberLauncherForActivityResult
+        }
+        pickedUri = uri
+        pickedName = display
+        status = ""
+        statusError = false
+    }
+
+    // 内核报错会把落盘路径和「配置校验失败：」这类前缀带出来，对用户没意义，收拾干净
+    fun shortErr(t: Throwable?): String {
+        var m = t?.message?.takeIf { it.isNotBlank() } ?: return "未知错误"
+        if (m.contains("Cleartext", ignoreCase = true)) {
+            return "这个地址是 http，系统只允许 https，换 https 再试"
+        }
+        val data = m.indexOf("/data/")
+        if (data > 6) m = m.substring(0, data).trimEnd(':', '：', ' ', '（', '(')
+        for (i in 0..2) {
+            val colon = m.indexOfFirst { it == '：' || it == ':' }
+            if (colon !in 1..8) break
+            m = m.substring(colon + 1)
+        }
+        return m.trim()
+    }
+
+    fun validate(): Boolean {
+        fun fail(msg: String): Boolean {
+            Log.i("SiphonQr", "validate fail: $msg")
+            status = msg
+            statusError = true
+            return false
+        }
+        if (name.isBlank()) return fail("请填写名称")
+        if (desc.isBlank()) return fail("请填写描述")
+        val mins = interval.trim().toIntOrNull()
+        if (mins == null) return fail("更新间隔要填数字（分钟）")
+        if (kind == SubscriptionStore.KIND_REMOTE) {
+            if (url.isBlank()) return fail("请填写订阅链接")
+            if (!url.trim().startsWith("http://") && !url.trim().startsWith("https://")) {
+                return fail("链接需要以 http:// 或 https:// 开头")
+            }
+        } else if (pickedUri == null) {
+            return fail("请选择 .yaml 文件")
+        }
+        return true
+    }
+
+    fun finish() {
+        scope.launch {
+            if (running) withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() } }
+            status = ""
+            statusError = false
+            done = true
+            delay(780)
+            onDone(if (running) "已导入并热重载" else "已保存，连接后生效")
+        }
+    }
+
+    fun doImport() {
+        Log.i("SiphonQr", "doImport kind=$kind name=$name desc=$desc url=$url interval=$interval")
+        if (!validate()) return
+        busy = true
+        statusError = false
+        status = if (kind == SubscriptionStore.KIND_REMOTE) "正在拉取订阅…" else "正在解析文件…"
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                runCatching {
+                    val probe = if (kind == SubscriptionStore.KIND_REMOTE) {
+                        SubscriptionStore.probeRemote(context, url.trim(), ua.trim())
+                    } else {
+                        val text = context.contentResolver.openInputStream(pickedUri!!)
+                            ?.bufferedReader()?.use { it.readText() }
+                            ?: throw IllegalStateException("读不到这个文件")
+                        SubscriptionStore.probeText(context, text)
+                    }
+                    val sub = SubscriptionStore.commit(
+                        context,
+                        probe,
+                        SubMeta(
+                            name = name.trim(),
+                            desc = desc.trim(),
+                            kind = if (kind == SubscriptionStore.KIND_REMOTE) {
+                                SubscriptionStore.KIND_REMOTE
+                            } else {
+                                SubscriptionStore.KIND_LOCAL
+                            },
+                            url = if (kind == SubscriptionStore.KIND_REMOTE) url.trim() else "",
+                            ua = if (kind == SubscriptionStore.KIND_REMOTE) ua.trim() else "",
+                            intervalMin = interval.trim().toIntOrNull() ?: 0,
+                        ),
+                    )
+                    SubscriptionStore.activate(context, sub, configFile)
+                }.exceptionOrNull()
+            }
+            busy = false
+            if (err != null) {
+                status = shortErr(err)
+                statusError = true
+            } else {
+                finish()
+            }
+        }
+    }
+
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    val close = {
+        scope.launch {
+            shown = false
+            delay(180)
+            onDismiss()
+        }
+        Unit
+    }
+    BackHandler(enabled = shown && !busy && !done) { close() }
+    val scroll = rememberScrollState()
+
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = if (done) 0.10f else 0.42f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = !busy && !done,
+                ) { close() },
+        )
+        AnimatedVisibility(
+            visible = shown,
+            enter = scaleIn(
+                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
+                initialScale = 0.92f,
+            ) + fadeIn(tween(150, easing = EaseOut)),
+            exit = scaleOut(animationSpec = tween(180, easing = EaseOut), targetScale = 0.95f) + fadeOut(tween(130)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 440.dp)
+                    .fillMaxWidth(0.94f)
+                    .heightIn(max = 660.dp)
+                    .clip(RoundedCornerShape(26.dp))
+                    .background(Surface)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白区点击，别穿透到遮罩把弹窗关掉 */ }
+                    .imePadding(),
+            ) {
+                Row(
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("导入订阅", style = dialogStyle())
+                        Spacer(Modifier.height(3.dp))
+                        Text("填好导入设置，直接选订阅来源", style = metaStyle(Text3))
+                    }
+                    val xSrc = remember { MutableInteractionSource() }
+                    Box(
+                        Modifier
+                            .size(34.dp)
+                            .pressScale(xSrc, 0.92f)
+                            .clip(CircleShape)
+                            .background(Surface2)
+                            .clickable(
+                                interactionSource = xSrc,
+                                indication = null,
+                                enabled = !busy && !done,
+                            ) { close() },
+                        contentAlignment = Alignment.Center,
+                    ) { AppIcon(IconKind.Close, Text2, 14.dp) }
+                }
+
+                Column(
+                    Modifier
+                        .weight(1f, fill = false)
+                        .fillMaxWidth()
+                        .verticalScroll(scroll)
+                        .padding(horizontal = 18.dp),
+                ) {
+                    KindTabs(
+                        kind = kind,
+                        enabled = !busy && !done,
+                    ) {
+                        kind = it
+                        status = ""
+                        statusError = false
+                    }
+
+                    Spacer(Modifier.height(10.dp))
+                    FormField(
+                        label = "名称",
+                        value = name,
+                        placeholder = "给这份订阅起个名字",
+                        required = true,
+                        enabled = !busy && !done,
+                        onValueChange = { name = it; if (statusError) { status = ""; statusError = false } },
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    FormField(
+                        label = "描述",
+                        value = desc,
+                        placeholder = "一句话说明用途，比如：机场 A · 备用",
+                        required = true,
+                        enabled = !busy && !done,
+                        onValueChange = { desc = it; if (statusError) { status = ""; statusError = false } },
+                    )
+
+                    Spacer(Modifier.height(12.dp))
+                    if (kind == SubscriptionStore.KIND_REMOTE) {
+                        FormField(
+                            label = "订阅链接",
+                            value = url,
+                            placeholder = "https://example.com/api/v1/client/subscribe",
+                            required = true,
+                            enabled = !busy && !done,
+                            keyboardType = KeyboardType.Uri,
+                            onValueChange = { url = it; if (statusError) { status = ""; statusError = false } },
+                        )
+                        Spacer(Modifier.height(12.dp))
+                        FormField(
+                            label = "User Agent",
+                            value = ua,
+                            placeholder = "选填，默认 SiphonGe/0.5 (Android)",
+                            required = false,
+                            enabled = !busy && !done,
+                            onValueChange = { ua = it },
+                        )
+                    } else {
+                        Column(Modifier.fillMaxWidth()) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text("配置文件", style = metaStyle(Text3))
+                                Spacer(Modifier.width(3.dp))
+                                Text("*", color = Red, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                            }
+                            Spacer(Modifier.height(6.dp))
+                            val pickSrc = remember { MutableInteractionSource() }
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(52.dp)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Surface2)
+                                    .border(1.dp, if (pickedUri != null) AccentLine else Hairline, RoundedCornerShape(14.dp))
+                                    .pressScale(pickSrc, 0.99f)
+                                    .clickable(
+                                        interactionSource = pickSrc,
+                                        indication = null,
+                                        enabled = !busy && !done,
+                                    ) { picker.launch(YAML_MIMES) }
+                                    .padding(horizontal = 13.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AppIcon(IconKind.FileDoc, Text2, 17.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    pickedName.ifBlank { "选择 .yaml 文件" },
+                                    style = dataStyle(12, if (pickedName.isBlank()) Text3 else TextMain),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text(
+                                    if (pickedUri == null) "选择" else "换一个",
+                                    style = metaMedium(Text2),
+                                )
+                            }
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    FormField(
+                        label = "更新间隔",
+                        value = interval,
+                        placeholder = "分钟，0 表示不自动刷新",
+                        required = true,
+                        enabled = !busy && !done,
+                        keyboardType = KeyboardType.Number,
+                        suffix = "分钟",
+                        onValueChange = { v -> interval = v.filter { it.isDigit() }.take(6) },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        listOf("60" to "1 小时", "720" to "12 小时", "1440" to "1 天", "0" to "关闭").forEach { (v, label) ->
+                            IntervalChip(
+                                text = label,
+                                active = interval == v,
+                                enabled = !busy && !done,
+                            ) { interval = v }
+                        }
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(10.dp))
+                }
+
+                // 状态行贴在 CTA 上方，不跟着表单滚，免得提示被裁掉看不见
+                AnimatedVisibility(
+                    visible = status.isNotEmpty(),
+                    enter = fadeIn(tween(160, easing = EaseOut)),
+                    exit = fadeOut(tween(120)),
+                ) {
+                    Text(
+                        status,
+                        style = metaStyle(if (statusError) Red else Text2),
+                        maxLines = 3,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 6.dp),
+                    )
+                }
+                Box(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 16.dp)) {
+                    val ctaEnabled = !busy && !done
+                    val ctaSrc = remember { MutableInteractionSource() }
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(52.dp)
+                            .pressScale(ctaSrc, if (ctaEnabled) 0.98f else 1f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (done) Accent else if (busy) Surface3 else Ink)
+                            .clickable(interactionSource = ctaSrc, indication = null, enabled = ctaEnabled) {
+                                Log.i("SiphonQr", "cta clicked busy=$busy done=$done")
+                                doImport()
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (done) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                val check = remember { Animatable(0f) }
+                                LaunchedEffect(done) { check.animateTo(1f, tween(240, easing = EaseOut)) }
+                                AnimatedCheck(progress = check.value, color = OnInk, size = 20.dp)
+                                Spacer(Modifier.width(8.dp))
+                                Text("已导入", color = OnInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                            }
+                        } else if (busy) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Spinner(16.dp, Text2)
+                                Spacer(Modifier.width(8.dp))
+                                Text("导入中", color = Text2, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            }
+                        } else {
+                            Text("导入订阅", color = OnInk, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 导入弹窗的表单输入框：整框可点聚焦，必填带星号，右侧可带单位后缀。 */
+@Composable
+private fun FormField(
+    label: String,
+    value: String,
+    placeholder: String,
+    required: Boolean,
+    enabled: Boolean,
+    keyboardType: KeyboardType = KeyboardType.Text,
+    suffix: String? = null,
+    onValueChange: (String) -> Unit,
+) {
+    val focus = remember { FocusRequester() }
+    var focused by remember { mutableStateOf(false) }
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(label, style = metaStyle(Text3))
+            if (required) {
+                Spacer(Modifier.width(3.dp))
+                Text("*", color = Red, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+            }
+        }
+        Spacer(Modifier.height(6.dp))
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(50.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(Surface2)
+                .border(1.dp, if (focused) AccentLine else Hairline, RoundedCornerShape(14.dp))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    enabled = enabled,
+                ) { focus.requestFocus() }
+                .padding(horizontal = 13.dp),
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                    if (value.isEmpty()) {
+                        Text(
+                            placeholder,
+                            style = dataStyle(12, Text3.copy(alpha = 0.62f), FontWeight.Normal),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    BasicTextField(
+                        value = value,
+                        onValueChange = { if (enabled) onValueChange(it) },
+                        enabled = enabled,
+                        singleLine = true,
+                        textStyle = TextStyle(color = TextMain, fontSize = 13.sp),
+                        cursorBrush = SolidColor(Ink),
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = keyboardType,
+                            imeAction = ImeAction.Next,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .focusRequester(focus)
+                            .onFocusChanged { focused = it.isFocused },
+                    )
+                }
+                if (suffix != null) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(suffix, style = metaStyle(Text3))
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun DisconnectDialog(summary: String, onDismiss: () -> Unit, onConfirm: () -> Unit) {
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        // Dialog 默认硬弹；这里自己补一段 scale 0.92→1 + 淡入，和底部浮层的手感统一。
-        val appear = remember { Animatable(0f) }
-        LaunchedEffect(Unit) {
-            appear.animateTo(1f, spring(dampingRatio = 0.72f, stiffness = 300f))
+private fun IntervalChip(text: String, active: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    val src = remember { MutableInteractionSource() }
+    val bg by animateColorAsState(if (active) Ink else Surface2, tween(160, easing = EaseOut), label = "chipBg")
+    val fg by animateColorAsState(if (active) OnInk else Text2, tween(160, easing = EaseOut), label = "chipFg")
+    Box(
+        Modifier
+            .height(30.dp)
+            .pressScale(src, 0.94f)
+            .clip(RoundedCornerShape(15.dp))
+            .background(bg)
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
+            .padding(horizontal = 11.dp),
+        contentAlignment = Alignment.Center,
+    ) { Text(text, color = fg, fontSize = 11.5.sp, fontWeight = FontWeight.Medium) }
+}
+
+/** 导入弹窗里的两段切换：订阅链接 / 本地文件 */
+@Composable
+private fun KindTabs(kind: String, enabled: Boolean, onSelect: (String) -> Unit) {
+    val labels = listOf(
+        SubscriptionStore.KIND_REMOTE to "订阅链接",
+        SubscriptionStore.KIND_LOCAL to "本地文件",
+    )
+    BoxWithConstraints(
+        Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(Surface2)
+            .padding(3.dp),
+    ) {
+        val idx = if (kind == SubscriptionStore.KIND_LOCAL) 1 else 0
+        val segW = maxWidth / labels.size
+        val x by animateDpAsState(
+            targetValue = segW * idx,
+            animationSpec = spring(dampingRatio = 0.8f, stiffness = 420f),
+            label = "kindSeg",
+        )
+        Box(
+            Modifier
+                .offset(x = x)
+                .width(segW)
+                .fillMaxHeight()
+                .clip(RoundedCornerShape(11.dp))
+                .background(Ink),
+        )
+        Row(Modifier.fillMaxSize()) {
+            labels.forEachIndexed { i, item ->
+                val active = i == idx
+                val color by animateColorAsState(
+                    targetValue = if (active) OnInk else Text2,
+                    animationSpec = tween(160, easing = EaseOut),
+                    label = "kindSegColor",
+                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            enabled = enabled,
+                        ) { onSelect(item.first) },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(item.second, color = color, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
         }
+    }
+}
+
+/** 订阅二维码识别：机场的二维码常写成 clash://install-config?url=… 的协议形式，这里把真正的订阅地址剥出来。 */
+private fun extractSubUrl(raw: String): String? {
+    val t = raw.trim()
+    if (t.startsWith("http://") || t.startsWith("https://")) return t
+    val q = t.substringAfter('?', "")
+    if (q.isEmpty() || q == t) return null
+    for (kv in q.split('&')) {
+        val k = kv.substringBefore('=')
+        if (!k.equals("url", ignoreCase = true)) continue
+        val v = kv.substringAfter('=', "")
+        if (!v.startsWith("http")) continue
+        return runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+    }
+    return null
+}
+
+/** 分析帧是 RGBA_8888，直接拷进 Bitmap；相机横向出图，顺便转 90° 给竖屏用。 */
+private fun rgbaToBitmap(proxy: ImageProxy): android.graphics.Bitmap? = runCatching {
+    val w = proxy.width
+    val h = proxy.height
+    if (w <= 0 || h <= 0) return null
+    val plane = proxy.planes[0]
+    if (plane.rowStride != w * 4) return null
+    val buf = plane.buffer
+    buf.rewind()
+    val raw = android.graphics.Bitmap.createBitmap(w, h, android.graphics.Bitmap.Config.ARGB_8888)
+    raw.copyPixelsFromBuffer(buf)
+    val turned = android.graphics.Bitmap.createBitmap(h, w, android.graphics.Bitmap.Config.ARGB_8888)
+    val canvas = android.graphics.Canvas(turned)
+    canvas.translate(h.toFloat(), 0f)
+    canvas.rotate(90f)
+    canvas.drawBitmap(raw, 0f, 0f, null)
+    turned
+}.getOrNull()
+
+private fun decodeQrBitmap(bmp: android.graphics.Bitmap): String? = runCatching {
+    val w = bmp.width
+    val h = bmp.height
+    if (w <= 0 || h <= 0) return null
+    val pixels = IntArray(w * h)
+    bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+    val source = RGBLuminanceSource(w, h, pixels)
+    val bitmap = BinaryBitmap(HybridBinarizer(source))
+    val reader = MultiFormatReader()
+    reader.setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+    try {
+        reader.decodeWithState(bitmap).text
+    } finally {
+        reader.reset()
+    }
+}.getOrNull()
+
+/** 把 YUV_420_888 的 Y 平面拍平成 8bit 灰度，顺手去掉行里的 padding，喂给 ZXing。 */
+private fun decodeQrFrame(proxy: ImageProxy): String? = runCatching {
+    val w = proxy.width
+    val h = proxy.height
+    if (w <= 0 || h <= 0) return null
+    val plane = proxy.planes[0]
+    val buf = plane.buffer
+    val cap = buf.capacity()
+    val rowStride = plane.rowStride
+    val pixelStride = plane.pixelStride
+    if (rowStride <= 0 || pixelStride <= 0) return null
+    val gray = ByteArray(w * h)
+    val row = ByteArray(rowStride)
+    var off = 0
+    for (y in 0 until h) {
+        val base = y * rowStride
+        if (base >= cap) break
+        buf.position(base)
+        val len = minOf(rowStride, cap - base)
+        buf.get(row, 0, len)
+        var x = 0
+        while (x < w && x * pixelStride < len) {
+            gray[off++] = row[x * pixelStride]
+            x++
+        }
+        if (off >= gray.size) break
+    }
+    if (off < gray.size) return null
+    val source = PlanarYUVLuminanceSource(gray, w, h, 0, 0, w, h, false)
+    val bitmap = BinaryBitmap(HybridBinarizer(source))
+    val reader = MultiFormatReader()
+    reader.setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+    reader.decodeWithState(bitmap).text
+}.getOrNull()
+
+/** 相册/截图里的二维码也吃：拍不方便时直接选图。大图先降采样，免得 OOM。 */
+private fun decodeQrImage(ctx: Context, uri: Uri): String? = runCatching {
+    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    ctx.contentResolver.openInputStream(uri)?.use {
+        android.graphics.BitmapFactory.decodeStream(it, null, bounds)
+    }
+    var sample = 1
+    while (bounds.outWidth / sample > 1800 || bounds.outHeight / sample > 1800) sample *= 2
+    val opts = android.graphics.BitmapFactory.Options().apply { inSampleSize = sample }
+    val bitmap = ctx.contentResolver.openInputStream(uri)?.use {
+        android.graphics.BitmapFactory.decodeStream(it, null, opts)
+    } ?: return null
+    val w = bitmap.width
+    val h = bitmap.height
+    val pixels = IntArray(w * h)
+    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+    val source = RGBLuminanceSource(w, h, pixels)
+    val binary = BinaryBitmap(HybridBinarizer(source))
+    val reader = MultiFormatReader()
+    reader.setHints(mapOf(DecodeHintType.POSSIBLE_FORMATS to listOf(BarcodeFormat.QR_CODE)))
+    reader.decodeWithState(binary).text
+}.getOrNull()
+
+/** 扫码导入：相机取景 → 识别二维码 → 回到导入表单并预填链接。 */
+@Composable
+private fun QrScanSheet(onDismiss: () -> Unit, onScanned: (String) -> Unit) {
+    val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
+    val haptic = LocalHapticFeedback.current
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+
+    var granted by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+    var denied by remember { mutableStateOf(false) }
+    val permLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { ok ->
+        granted = ok
+        denied = !ok
+    }
+    LaunchedEffect(Unit) { if (!granted) permLauncher.launch(Manifest.permission.CAMERA) }
+
+    var hint by remember { mutableStateOf("把订阅二维码放进框里") }
+    var hit by remember { mutableStateOf(false) }
+    var frame by remember { mutableStateOf<android.graphics.Bitmap?>(null) }
+    val scope = rememberCoroutineScope()
+    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) {
+            hint = "正在识别…"
+            scope.launch {
+                val text = withContext(Dispatchers.IO) { decodeQrImage(context, uri) }
+                val sub = text?.let { extractSubUrl(it) }
+                if (sub == null) {
+                    hint = if (text == null) "这张图里没找到二维码" else "识别到了内容，但不是订阅链接"
+                } else {
+                    runCatching { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+                    onScanned(sub)
+                }
+            }
+        }
+    }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val executor = remember { Executors.newSingleThreadExecutor() }
+    DisposableEffect(Unit) { onDispose { executor.shutdown() } }
+
+    fun close() {
+        shown = false
+        mainHandler.postDelayed({ onDismiss() }, 150)
+    }
+
+    Box(Modifier.fillMaxSize().background(Color.Black)) {
+        if (granted) {
+            frame?.let { bmp ->
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            }
+            LaunchedEffect(Unit) {
+                val provider = runCatching {
+                    withContext(Dispatchers.IO) { ProcessCameraProvider.getInstance(context).get() }
+                }.getOrNull() ?: return@LaunchedEffect
+                // 这台机器的 TextureView/PreviewView 都接不到画面，改成从分析帧里转 Bitmap 自己画
+                val analysis = ImageAnalysis.Builder()
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_RGBA_8888)
+                    .setTargetResolution(android.util.Size(640, 480))
+                    .build()
+                var tick = 0
+                analysis.setAnalyzer(executor) { proxy ->
+                    try {
+                        tick++
+                        val shown = rgbaToBitmap(proxy)
+                        if (tick <= 2) {
+                            Log.i(
+                                "SiphonQr",
+                                "bitmap " + tick + " " + proxy.width + "x" + proxy.height +
+                                    " ok=" + (shown != null),
+                            )
+                        }
+                        if (shown != null && tick % 2 == 1) {
+                            mainHandler.post { frame = shown }
+                        }
+                        if (hit || tick % 2 != 0) return@setAnalyzer
+                        if (tick <= 6) {
+                            Log.i("SiphonQr", "frame " + tick + " " + proxy.width + "x" + proxy.height)
+                        }
+                        val text = shown?.let { decodeQrBitmap(it) } ?: return@setAnalyzer
+                        val sub = extractSubUrl(text)
+                        if (sub == null) {
+                            mainHandler.post { hint = "识别到了内容，但不是订阅链接" }
+                            return@setAnalyzer
+                        }
+                        hit = true
+                        mainHandler.post {
+                            runCatching { haptic.performHapticFeedback(HapticFeedbackType.LongPress) }
+                            onScanned(sub)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        proxy.close()
+                    }
+                }
+                provider.unbindAll()
+                runCatching {
+                    provider.bindToLifecycle(
+                        lifecycleOwner,
+                        CameraSelector.DEFAULT_BACK_CAMERA,
+                        analysis,
+                    )
+                    Log.i("SiphonQr", "camera bound ok")
+                }.onFailure { Log.e("SiphonQr", "camera bind failed", it) }
+            }
+            DisposableEffect(Unit) {
+                onDispose {
+                    runCatching { ProcessCameraProvider.getInstance(context).get().unbindAll() }
+                }
+            }
+        }
+
+        // 取景遮罩：四周压暗，中间留方框，四角画白线
+        Canvas(Modifier.fillMaxSize()) {
+            val boxW = size.width * 0.66f
+            val left = (size.width - boxW) / 2f
+            val top = size.height * 0.29f
+            val mask = Color.Black.copy(alpha = 0.60f)
+            drawRect(mask, Offset.Zero, Size(size.width, top))
+            drawRect(mask, Offset(0f, top + boxW), Size(size.width, size.height - top - boxW))
+            drawRect(mask, Offset(0f, top), Size(left, boxW))
+            drawRect(mask, Offset(left + boxW, top), Size(size.width - left - boxW, boxW))
+            val corner = 30.dp.toPx()
+            val stroke = 2.5.dp.toPx()
+            fun seg(a: Offset, b: Offset) =
+                drawLine(Color.White, a, b, strokeWidth = stroke, cap = StrokeCap.Round)
+            seg(Offset(left, top + corner), Offset(left, top))
+            seg(Offset(left, top), Offset(left + corner, top))
+            seg(Offset(left + boxW - corner, top), Offset(left + boxW, top))
+            seg(Offset(left + boxW, top), Offset(left + boxW, top + corner))
+            seg(Offset(left, top + boxW - corner), Offset(left, top + boxW))
+            seg(Offset(left, top + boxW), Offset(left + corner, top + boxW))
+            seg(Offset(left + boxW - corner, top + boxW), Offset(left + boxW, top + boxW))
+            seg(Offset(left + boxW, top + boxW), Offset(left + boxW, top + boxW - corner))
+        }
+
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(start = 16.dp, end = 16.dp, top = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val backSrc = remember { MutableInteractionSource() }
+            Box(
+                Modifier
+                    .size(40.dp)
+                    .pressScale(backSrc, 0.92f)
+                    .clip(CircleShape)
+                    .background(Color.White.copy(alpha = 0.16f))
+                    .clickable(interactionSource = backSrc, indication = null) { close() },
+                contentAlignment = Alignment.Center,
+            ) { AppIcon(IconKind.Close, Color.White, 16.dp) }
+            Spacer(Modifier.width(12.dp))
+            Column {
+                Text("扫码导入", color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(2.dp))
+                Text("对着订阅二维码", color = Color.White.copy(alpha = 0.62f), fontSize = 11.5.sp)
+            }
+        }
+
+        Column(
+            Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = 52.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (denied && !granted) {
+                Text(
+                    "需要相机权限才能扫码",
+                    color = Color.White.copy(alpha = 0.86f),
+                    fontSize = 13.sp,
+                )
+                Spacer(Modifier.height(10.dp))
+                val setSrc = remember { MutableInteractionSource() }
+                Box(
+                    Modifier
+                        .height(40.dp)
+                        .pressScale(setSrc, 0.95f)
+                        .clip(RoundedCornerShape(20.dp))
+                        .background(Color.White)
+                        .clickable(interactionSource = setSrc, indication = null) {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(
+                                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                        Uri.fromParts("package", context.packageName, null),
+                                    )
+                                )
+                            }
+                        }
+                        .padding(horizontal = 20.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("去授权", color = Ink, fontSize = 13.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+            } else {
+                Text(hint, color = Color.White.copy(alpha = 0.72f), fontSize = 12.5.sp)
+                Spacer(Modifier.height(16.dp))
+                val albumSrc = remember { MutableInteractionSource() }
+                Box(
+                    Modifier
+                        .height(42.dp)
+                        .pressScale(albumSrc, 0.95f)
+                        .clip(RoundedCornerShape(21.dp))
+                        .background(Color.White.copy(alpha = 0.16f))
+                        .clickable(interactionSource = albumSrc, indication = null) {
+                            imagePicker.launch("image/*")
+                        }
+                        .padding(horizontal = 18.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("从相册选二维码", color = Color.White, fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SwipeConfirm(enabled: Boolean, onCommit: () -> Unit) {
+    val density = LocalDensity.current
+    val scope = rememberCoroutineScope()
+    var dragX by remember { mutableFloatStateOf(0f) }
+    var busy by remember { mutableStateOf(false) }
+    BoxWithConstraints(Modifier.fillMaxWidth().height(56.dp)) {
+        val inset = 4.dp
+        val thumbSize = 48.dp
+        val maxDragPx = with(density) {
+            (maxWidth - thumbSize - inset * 2).toPx().coerceAtLeast(1f)
+        }
+        val progress = (dragX / maxDragPx).coerceIn(0f, 1f)
+        val trackLine by animateColorAsState(
+            targetValue = if (dragX > 0f) Red.copy(alpha = 0.35f + 0.35f * progress) else Hairline,
+            animationSpec = tween(180, easing = EaseOut),
+            label = "swipeLine",
+        )
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color(0xB3000000))
-                .clickable(onClick = onDismiss),
-            contentAlignment = Alignment.Center,
+                .clip(RoundedCornerShape(28.dp))
+                .background(Surface2)
+                .border(1.dp, trackLine, RoundedCornerShape(28.dp))
+                .pointerInput(enabled) {
+                    if (!enabled) return@pointerInput
+                    fun settleBack() {
+                        scope.launch {
+                            Animatable(dragX).animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 340f)) {
+                                dragX = value
+                            }
+                        }
+                    }
+                    detectHorizontalDragGestures(
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            if (!busy) dragX = (dragX + dragAmount).coerceIn(0f, maxDragPx)
+                        },
+                        onDragEnd = {
+                            if (!busy) {
+                                val p = dragX / maxDragPx
+                                if (p >= 0.85f) {
+                                    busy = true
+                                    scope.launch {
+                                        Animatable(dragX).animateTo(
+                                            maxDragPx,
+                                            spring(dampingRatio = 0.86f, stiffness = 380f),
+                                        ) { dragX = value }
+                                        onCommit()
+                                    }
+                                } else {
+                                    settleBack()
+                                }
+                            }
+                        },
+                        onDragCancel = { if (!busy) settleBack() },
+                    )
+                },
         ) {
-            Column(
+            Canvas(
                 Modifier
-                    .widthIn(max = 320.dp)
-                    .padding(horizontal = 24.dp)
-                    .graphicsLayer {
-                        val a = appear.value
-                        scaleX = 0.92f + 0.08f * a
-                        scaleY = 0.92f + 0.08f * a
-                        alpha = a
-                    }
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Surface)
-                    .border(1.dp, HairlineStrong, RoundedCornerShape(20.dp))
-                    .clickable(enabled = false) {}
-                    .padding(20.dp),
+                    .matchParentSize()
+                    .clip(RoundedCornerShape(28.dp)),
             ) {
-                Text("断开 VPN？", color = TextMain, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    "系统流量会回到直连，本次会话的读数清零。",
-                    color = Text2,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                )
-                Spacer(Modifier.height(12.dp))
-                Text(summary, style = monoMeta(11, Text3))
-                Spacer(Modifier.height(18.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    SheetChip("继续使用") { onDismiss() }
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(38.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(TextMain)
-                            .clickable(onClick = onConfirm),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("断开", color = Bg, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
-                    }
+                val w = size.width * progress
+                if (w > 0f) {
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Red.copy(alpha = 0.14f), Red.copy(alpha = 0.40f)),
+                            startX = 0f,
+                            endX = size.width,
+                        ),
+                        size = Size(w, size.height),
+                    )
                 }
+            }
+            Text(
+                if (progress >= 0.62f) "松手断开" else "滑动断开",
+                color = if (progress >= 0.62f) Red else Text2,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .graphicsLayer { alpha = 1f - 0.55f * progress },
+            )
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = inset)
+                    .offset { IntOffset(dragX.roundToInt(), 0) }
+                    .graphicsLayer {
+                        val s = 1f + 0.07f * progress
+                        scaleX = s
+                        scaleY = s
+                    }
+                    .size(thumbSize)
+                    .clip(CircleShape)
+                    .background(Ink),
+                contentAlignment = Alignment.Center,
+            ) {
+                AppIcon(IconKind.ChevronDoubleRight, OnInk, 20.dp, 2.2.dp)
             }
         }
     }
@@ -1815,7 +4545,7 @@ private fun DisconnectDialog(summary: String, onDismiss: () -> Unit, onConfirm: 
 
 // ---------------------------------------------------------------------------
 // 解析与格式化
-// -------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 
 private fun resolveName(start: String, nowMap: Map<String, String>): String {
     var name = start
@@ -1828,26 +4558,62 @@ private fun resolveName(start: String, nowMap: Map<String, String>): String {
 }
 
 private fun stripEmoji(raw: String): String {
-    val sb = StringBuilder(raw.length)
+    val out = StringBuilder(raw.length)
     var i = 0
     while (i < raw.length) {
-        val c = raw[i]
-        when {
-            c.code in 0x1F000..0x1FAFF -> i++
-            c.code in 0x2600..0x27BF -> i++
-            c.code in 0x2B00..0x2BFF -> i++
-            c.code == 0xFE0F || c.code == 0x200D || c.code == 0x20E3 -> i++
-            else -> { sb.append(c); i++ }
-        }
+        val cp = raw.codePointAt(i)
+        val n = Character.charCount(cp)
+        val drop = cp in 0x1F000..0x1FAFF || cp in 0x2600..0x27BF || cp in 0x2B00..0x2BFF ||
+            cp in 0xFE00..0xFE0F || cp == 0x200D || cp == 0x20E3 || cp == 0xFEFF
+        if (!drop) out.appendCodePoint(cp)
+        i += n
     }
-    return sb.toString().trim()
+    return out.toString().replace(Regex("\\s+"), " ").trim()
 }
 
-private fun delayColor(delayMs: Long): Color = when {
-    delayMs <= 0 -> Text3
-    delayMs < 200 -> Green
-    delayMs < 500 -> Amber
-    else -> Red
+private fun shortNodeName(raw: String): String {
+    val clean = stripEmoji(raw)
+    return clean.substringBefore(" | ").trim().ifEmpty { clean }
+}
+
+private fun typeLabel(raw: String): String = when (raw.lowercase(Locale.US)) {
+    "select" -> "手动选择"
+    "url-test" -> "自动测速"
+    "fallback" -> "故障转移"
+    "load-balance" -> "负载均衡"
+    "relay" -> "链式转发"
+    "direct" -> "直连"
+    "reject" -> "拒绝"
+    "vless" -> "VLESS"
+    "vmess" -> "VMess"
+    "trojan" -> "Trojan"
+    "ss" -> "Shadowsocks"
+    "ss2022" -> "Shadowsocks 2022"
+    "hysteria2", "hy2" -> "Hysteria2"
+    "tuic" -> "TUIC"
+    "wireguard" -> "WireGuard"
+    "anytls" -> "AnyTLS"
+    else -> raw.replaceFirstChar { if (it.isLowerCase()) it.uppercaseChar().toString() else it.toString() }
+}
+
+private fun delayColor(delayMs: Long, onInk: Boolean = false): Color = when {
+    delayMs <= 0 -> if (onInk) OnInkMuted else Text3
+    delayMs < 200 -> if (onInk) GreenInk else Green
+    delayMs < 500 -> if (onInk) AmberInk else Amber
+    else -> if (onInk) RedInk else Red
+}
+
+private fun compactCidr(cidr: String): String {
+    val parts = cidr.trim().split("/", limit = 2)
+    val octets = parts[0].split(".")
+    if (octets.size == 4 && parts.size == 2) {
+        return if (octets[2] == "0" && octets[3] == "0") {
+            "${octets[0]}.${octets[1]}/${parts[1]}"
+        } else {
+            "${octets[0]}.${octets[1]}.${octets[2]}/${parts[1]}"
+        }
+    }
+    return cidr
 }
 
 private fun byteText(bytes: Long): String {
@@ -1859,6 +4625,24 @@ private fun byteText(bytes: Long): String {
     return String.format(Locale.US, "%.2f GB", mb / 1024.0)
 }
 
+/**
+ * 机场常在 proxies / 策略组里塞「账单类」伪节点：
+ * 「剩余流量：50 GB」「套餐到期：2027-05-05」「距离下次重置剩余：21 天」…
+ * 它们没有真实出口，既不能当节点展示，也不能被选中。
+ */
+private fun isInfoNode(name: String, type: String = ""): Boolean {
+    val t = type.lowercase(Locale.US)
+    if (t == "info" || t == "announce" || t == "billing") return true
+    val n = stripEmoji(name)
+    if (n.isEmpty()) return false
+    val keys = listOf(
+        "剩余流量", "剩余额度", "流量重置", "重置剩余", "下次重置", "距离下次重置",
+        "套餐到期", "到期时间", "过期时间", "订阅到期", "官网", "客服",
+        "expire", "remaining", "traffic reset",
+    )
+    return keys.any { n.contains(it, ignoreCase = true) }
+}
+
 private fun parseGroups(raw: String): List<ProxyGroupUi> = runCatching {
     val arr = JSONArray(raw)
     buildList {
@@ -1868,7 +4652,11 @@ private fun parseGroups(raw: String): List<ProxyGroupUi> = runCatching {
             val members = buildList {
                 for (j in 0 until memArr.length()) {
                     val m = memArr.getJSONObject(j)
-                    add(ProxyMemberUi(m.optString("name"), m.optString("type"), m.optLong("delay", 0L), m.optBoolean("ok", false)))
+                    val name = m.optString("name")
+                    val type = m.optString("type")
+                    if (!isInfoNode(name, type)) {
+                        add(ProxyMemberUi(name, type, m.optLong("delay", 0L), m.optBoolean("ok", false)))
+                    }
                 }
             }
             add(ProxyGroupUi(g.optString("name"), g.optString("type"), g.optString("now"), members))
@@ -1889,27 +4677,33 @@ private fun parseDelays(raw: String): Map<String, Long> = runCatching {
 
 private fun parseLogs(raw: String): List<LogLine> = runCatching {
     val arr = JSONArray(raw)
-    buildList {
-        for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
-            val time = o.optString("time")
-            add(
-                LogLine(
-                    level = o.optString("type", "info"),
-                    text = o.optString("payload"),
-                    time = if (time.length >= 19) time.substring(11, 19) else time,
-                )
-            )
+    val base = ArrayList<LogLine>(arr.length())
+    val formatter = java.time.format.DateTimeFormatter.ofPattern("HH:mm:ss")
+    val zone = java.time.ZoneId.systemDefault()
+    for (i in 0 until arr.length()) {
+        val o = arr.getJSONObject(i)
+        val rawTime = o.optString("time")
+        val time = runCatching {
+            java.time.OffsetDateTime.parse(rawTime).atZoneSameInstant(zone).format(formatter)
+        }.getOrElse {
+            if (rawTime.length >= 19) rawTime.substring(11, 19) else rawTime
         }
+        base.add(
+            LogLine(
+                level = o.optString("type", "info"),
+                text = o.optString("payload"),
+                time = time,
+            )
+        )
     }
+    val seen = HashMap<String, Int>()
+    val out = ArrayList<LogLine>(base.size)
+    for (i in base.indices.reversed()) {
+        val l = base[i]
+        val baseKey = "${l.time}|${l.level}|${l.text}"
+        val n = seen.getOrDefault(baseKey, 0)
+        seen[baseKey] = n + 1
+        out.add(l.copy(key = "$baseKey#$n"))
+    }
+    out
 }.getOrDefault(emptyList())
-
-private fun logTime(raw: String): String {
-    if (raw.length >= 8 && raw[2] == ':') return raw
-    return runCatching {
-        val parsed = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).parse(raw.take(19))
-        SimpleDateFormat("HH:mm:ss", Locale.US).format(parsed ?: Date())
-    }.getOrDefault(raw)
-}
-
-

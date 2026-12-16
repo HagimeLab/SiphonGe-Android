@@ -198,6 +198,9 @@ func dialWSOverHeaders(ctx context.Context, conn net.Conn, hostHeader, sni, path
 	u := "ws://" + host + path
 	d := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
+		// 同 vless.dialWS：默认 4KB 缓冲会把 32K 写入拆成 8 帧 8 条 TLS 记录。
+		ReadBufferSize:  64 << 10,
+		WriteBufferSize: 64 << 10,
 		NetDialContext: func(context.Context, string, string) (net.Conn, error) {
 			return conn, nil
 		},

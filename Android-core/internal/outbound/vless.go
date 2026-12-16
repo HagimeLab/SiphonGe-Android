@@ -383,6 +383,10 @@ func (v *VLESS) dialWS(ctx context.Context, conn net.Conn) (net.Conn, error) {
 	u := "ws://" + host + path
 	d := websocket.Dialer{
 		HandshakeTimeout: 10 * time.Second,
+		// gorilla 默认 4KB 读/写缓冲：一次 32K 的 Copy 会被拆成 8 个 WS 帧、8 个 TLS 记录，
+		// 每帧还要单独做掩码和加密。放大到 64K 后一次 Copy 基本一帧出完。
+		ReadBufferSize:  64 << 10,
+		WriteBufferSize: 64 << 10,
 		NetDialContext: func(context.Context, string, string) (net.Conn, error) {
 			return conn, nil // TLS 已在外层完成，这里只在其上跑 HTTP Upgrade
 		},
