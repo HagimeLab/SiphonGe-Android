@@ -126,13 +126,30 @@ func Init(p Protector, dnsUpstream string) {
 	mu.Lock()
 	defer mu.Unlock()
 	protect = p
-	dnsAddr = dnsUpstream
+	// dnsUpstream 可能是逗号分隔的多个上游（给 netx 多解析器并发用），
+	// 但内核 Options.DefaultDNS 只接受单个地址：喂给它整串会拼出
+	// "udp://a,b,c" 这种非法上游，导致 VPN 的 DNS 引擎整体失效、打不开外网。
+	dnsAddr = ""
 	if p != nil {
 		netx.SetProtect(func(fd int) bool { return p.Protect(int32(fd)) })
 	}
 	if dnsUpstream != "" {
 		netx.SetDNSServer(dnsUpstream)
+		first := dnsUpstream
+		if i := strings.IndexAny(first, ",; "); i >= 0 {
+			first = first[:i]
+		}
+		first = strings.TrimSpace(first)
+		if first != "" {
+			if ip := net.ParseIP(first); ip != nil && strings.Contains(first, ":") && !strings.HasPrefix(first, "[") {
+				first = "[" + first + "]:53"
+			}
+			dnsAddr = first
+		}
 	}
+	// 底层网络切换（Wi-Fi ↔ 热点/蜂窝）后，旧网络解析出来的节点 IP 可能已经
+	// 不可达，继续用缓存会让整组节点在几十秒内持续超时，这里必须整体作废。
+	netx.ClearResolveCache()
 	lastErr = ""
 }
 
@@ -231,6 +248,7 @@ func ResetNetwork() error {
 		setLastErr(err.Error())
 		return err
 	}
+	netx.ClearResolveCache() // 换了底层网络，节点域名解析结果全部作废
 	cur.ResetNetwork()
 	setLastErr("")
 	return nil
@@ -246,6 +264,7 @@ func Stop() {
 	if cur != nil {
 		_ = cur.Close()
 	}
+	netx.ClearResolveCache()
 	// 内核对象虽然都释放了，但 Go 运行时只会让后台 scavenger 慢慢把空闲页还回去，
 	// 实测断开后 Native Heap 还挂着 50MB 上下。这里隔半秒主动 GC + 归还（等残余
 	// 协程收尾）；期间如果用户又点了连接，就不插手新实例的堆。
@@ -303,6 +322,7 @@ func ReloadConfig() error {
 		setLastErr(err.Error())
 		return err
 	}
+	netx.ClearResolveCache()
 	setLastErr("")
 	return nil
 }
@@ -403,6 +423,23 @@ func ConfigSummary(cfgPath string) string {
 		"warnings": cfg.Stats.Warnings,
 		"fakeIp":   fakeIP,
 	})
+	return string(b)
+}
+
+// TunPackages 返回配置里 tun.include-package / exclude-package（Android 分应用代理）：
+// {"include":[...],"exclude":[...]}。解析失败返回空列表而不是报错，避免拖垮 VPN 建立。
+func TunPackages(cfgPath string) string {
+	res := map[string][]string{"include": {}, "exclude": {}}
+	cfg, err := sub.Load(context.Background(), cfgPath)
+	if err == nil && cfg != nil {
+		if cfg.TunIncludePackages != nil {
+			res["include"] = cfg.TunIncludePackages
+		}
+		if cfg.TunExcludePackages != nil {
+			res["exclude"] = cfg.TunExcludePackages
+		}
+	}
+	b, _ := json.Marshal(res)
 	return string(b)
 }
 
@@ -516,6 +553,191 @@ func SetMode(mode string) error {
 	return cur.SetMode(mode)
 }
 
+// ---- 手动测速的取消 / 与健康检查错峰 ----
+
+var (
+	speedMu      sync.Mutex
+	speedSeq     uint64
+	speedCancels = make(map[uint64]context.CancelFunc)
+)
+
+func registerSpeedCancel(cancel context.CancelFunc) uint64 {
+	speedMu.Lock()
+	speedSeq++
+	id := speedSeq
+	speedCancels[id] = cancel
+	speedMu.Unlock()
+	return id
+}
+
+func unregisterSpeedCancel(id uint64) {
+	speedMu.Lock()
+	delete(speedCancels, id)
+	speedMu.Unlock()
+}
+
+// BeginSpeedTest 由 UI 在一轮手动测速开始时调用：暂停周期健康检查，
+// 避免 16 路并发探测和测速抢手机上行（会把正常节点也挤成超时）。
+func BeginSpeedTest() {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur != nil && cur.Router() != nil {
+		cur.Router().PauseHealth()
+	}
+}
+
+// EndSpeedTest 与 BeginSpeedTest 成对调用，恢复健康检查。
+func EndSpeedTest() {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur != nil && cur.Router() != nil {
+		cur.Router().ResumeHealth()
+	}
+}
+
+// CancelSpeedTest 取消所有在飞的手动测速拨号（UI 点取消时调用）。
+// 注意：gomobile 的阻塞调用没法从 Kotlin 侧强行打断，只能由 Go 侧取消 ctx。
+func CancelSpeedTest() {
+	speedMu.Lock()
+	cs := make([]context.CancelFunc, 0, len(speedCancels))
+	for _, c := range speedCancels {
+		cs = append(cs, c)
+	}
+	speedCancels = make(map[uint64]context.CancelFunc)
+	speedMu.Unlock()
+	for _, c := range cs {
+		c()
+	}
+}
+
+// delayTarget 是解析后的测速目标。
+type delayTarget struct {
+	hostPort   string
+	hostHeader string
+	path       string
+	hostName   string
+	useTLS     bool
+}
+
+func parseDelayTarget(targetURL string) (delayTarget, bool) {
+	u, err := url.Parse(targetURL)
+	if err != nil || u.Hostname() == "" {
+		return delayTarget{}, false
+	}
+	port := u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	path := u.RequestURI()
+	if path == "" {
+		path = "/generate_204"
+	}
+	hostPort := net.JoinHostPort(u.Hostname(), port)
+	hostHeader := u.Hostname()
+	if (u.Scheme == "https" && port != "443") || (u.Scheme != "https" && port != "80") {
+		hostHeader = hostPort
+	}
+	return delayTarget{
+		hostPort:   hostPort,
+		hostHeader: hostHeader,
+		path:       path,
+		hostName:   u.Hostname(),
+		useTLS:     strings.EqualFold(u.Scheme, "https"),
+	}, true
+}
+
+// delayTargetFailed 表示节点本身已连上，但测速目标请求失败（读超时/重置/状态码异常）。
+// 与 -1（节点拨号/TLS 失败）区分开：只有这一种情况才值得换下一个测速目标重试，
+// 节点根本连不上时再换目标只是白白多吃一份超时。
+const delayTargetFailed int64 = -5
+
+// measureDelay 通过出站发一次最小 HTTP 请求并返回耗时（毫秒，失败 -1）。
+//
+//   - 整个探测共用一个 deadline：Dial 用剩下的预算，不再 Dial 完又新开一个 timeout（最坏翻倍）；
+//   - 标记 outbound.WithProbe：VLESS / Hysteria2 探测不再重试 + 退避；
+//   - 注册到 CancelSpeedTest，UI 取消时能立刻中断在飞的拨号/读取。
+func measureDelay(ob outbound.Outbound, t delayTarget, timeout time.Duration) int64 {
+	return measureDelayNamed(ob, "", t, timeout)
+}
+
+func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeout time.Duration) int64 {
+	// 测速前预解析节点域名：节点域名多为短 TTL 动态 DNS，首次查询在移动网络
+	// 上常要几百毫秒，算进延迟会让数值明显高于 v2rayNG/Clash；放在计时之外，
+	// 缓存命中后真正拨号即可复现真实握手+首包延迟。
+	if ap, ok := ob.(interface{ ServerAddr() string }); ok {
+		if host, _, err := net.SplitHostPort(ap.ServerAddr()); err == nil && net.ParseIP(host) == nil {
+			wctx, wcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			_, werr := netx.ResolveCached(wctx, host)
+			wcancel()
+			if werr != nil {
+				log.Printf("[测速] %s DNS 预解析 %s 失败: %v", label, host, werr)
+			}
+		}
+	}
+	deadline := time.Now().Add(timeout)
+	baseCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	id := registerSpeedCancel(cancel)
+	defer unregisterSpeedCancel(id)
+	ctx, cancel2 := context.WithDeadline(baseCtx, deadline)
+	defer cancel2()
+
+	start := time.Now()
+	tag := t.hostPort
+	if label != "" {
+		tag = label + " → " + t.hostPort
+	}
+	rawConn, err := ob.Dial(outbound.WithProbe(ctx), "tcp", t.hostPort)
+	if err != nil {
+		log.Printf("[测速] %s 拨号失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
+		return -1
+	}
+	var conn net.Conn = rawConn
+	defer conn.Close()
+	stopClose := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
+	defer stopClose()
+	_ = conn.SetDeadline(deadline)
+	if t.useTLS {
+		tlsConn := tls.Client(rawConn, &tls.Config{
+			ServerName: t.hostName,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			log.Printf("[测速] %s TLS 失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
+			return -1
+		}
+		conn = tlsConn
+	}
+	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Delay\r\nConnection: close\r\n\r\n", t.path, t.hostHeader)
+	if _, err := conn.Write([]byte(req)); err != nil {
+		log.Printf("[测速] %s 写入失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
+		return delayTargetFailed
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
+	if err != nil {
+		log.Printf("[测速] %s 读取失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
+		return delayTargetFailed
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+		log.Printf("[测速] %s 状态异常(%s): %d", tag, time.Since(start).Round(time.Millisecond), resp.StatusCode)
+		_ = resp.Body.Close()
+		return delayTargetFailed
+	}
+	_ = resp.Body.Close()
+	ms := time.Since(start).Milliseconds()
+	if ms <= 0 {
+		ms = 1
+	}
+	log.Printf("[测速] %s 成功 %dms", tag, ms)
+	return ms
+}
+
 // TestGroupDelay 并发测速指定分组内的节点，返回 JSON map {节点名: 延迟ms(-1表示失败)}。
 func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 	mu.Lock()
@@ -535,34 +757,16 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
 	}
-	u, err := url.Parse(targetURL)
-	if err != nil || u.Hostname() == "" {
+	tgt, ok := parseDelayTarget(targetURL)
+	if !ok {
 		return "{}"
 	}
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	path := u.RequestURI()
-	if path == "" {
-		path = "/generate_204"
-	}
-	hostPort := net.JoinHostPort(u.Hostname(), port)
-	hostHeader := u.Hostname()
-	if (u.Scheme == "https" && port != "443") || (u.Scheme != "https" && port != "80") {
-		hostHeader = hostPort
-	}
-	useTLS := strings.EqualFold(u.Scheme, "https")
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
 	results := make(map[string]int64, len(g.Members))
 	var rmu sync.Mutex
 	var wg sync.WaitGroup
-	sem := make(chan struct{}, 8)
+	sem := make(chan struct{}, 12)
 
 	for _, member := range g.Members {
 		if member == "DIRECT" || member == "REJECT" {
@@ -573,61 +777,20 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 			continue
 		}
 		wg.Add(1)
-		go func(name string, ls *outbound.Lease) {
+		go func(name string, ls *outbound.Lease, ob outbound.Outbound) {
 			defer wg.Done()
 			defer ls.Release()
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			ctx, cancel := context.WithTimeout(context.Background(), timeout)
-			defer cancel()
-
-			start := time.Now()
-			rawConn, err := ls.OB.Dial(ctx, "tcp", hostPort)
-			if err != nil {
-				rmu.Lock()
-				results[name] = -1
-				rmu.Unlock()
-				return
-			}
-			var conn net.Conn = rawConn
-			defer conn.Close()
-			_ = conn.SetDeadline(time.Now().Add(timeout))
-			if useTLS {
-				tlsConn := tls.Client(rawConn, &tls.Config{
-					ServerName: u.Hostname(),
-					MinVersion: tls.VersionTLS12,
-				})
-				if err := tlsConn.HandshakeContext(ctx); err != nil {
-					rmu.Lock()
-					results[name] = -1
-					rmu.Unlock()
-					return
-				}
-				conn = tlsConn
-			}
-			req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Delay\r\nConnection: close\r\n\r\n", path, hostHeader)
-			if _, err := conn.Write([]byte(req)); err != nil {
-				rmu.Lock()
-				results[name] = -1
-				rmu.Unlock()
-				return
-			}
-			resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-			if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 400 {
-				rmu.Lock()
-				results[name] = -1
-				rmu.Unlock()
-				return
-			}
-			ms := time.Since(start).Milliseconds()
+			ms := measureDelayNamed(ob, name, tgt, timeout)
 			if ms <= 0 {
-				ms = 1
+				ms = -1
 			}
 			rmu.Lock()
 			results[name] = ms
 			rmu.Unlock()
-		}(member, lease)
+		}(member, lease, lease.OB)
 	}
 	wg.Wait()
 
@@ -672,28 +835,10 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
 	}
-	u, err := url.Parse(targetURL)
-	if err != nil || u.Hostname() == "" {
+	tgt, ok := parseDelayTarget(targetURL)
+	if !ok {
 		return -2
 	}
-	port := u.Port()
-	if port == "" {
-		if u.Scheme == "https" {
-			port = "443"
-		} else {
-			port = "80"
-		}
-	}
-	path := u.RequestURI()
-	if path == "" {
-		path = "/generate_204"
-	}
-	hostPort := net.JoinHostPort(u.Hostname(), port)
-	hostHeader := u.Hostname()
-	if (u.Scheme == "https" && port != "443") || (u.Scheme != "https" && port != "80") {
-		hostHeader = hostPort
-	}
-	useTLS := strings.EqualFold(u.Scheme, "https")
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
 	lease := r.ResolveLease(member)
@@ -702,38 +847,13 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 	}
 	defer lease.Release()
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-
-	start := time.Now()
-	rawConn, err := lease.OB.Dial(ctx, "tcp", hostPort)
-	if err != nil {
-		return -1
-	}
-	var conn net.Conn = rawConn
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
-	if useTLS {
-		tlsConn := tls.Client(rawConn, &tls.Config{
-			ServerName: u.Hostname(),
-			MinVersion: tls.VersionTLS12,
-		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			return -1
-		}
-		conn = tlsConn
-	}
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Delay\r\nConnection: close\r\n\r\n", path, hostHeader)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		return -1
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-	if err != nil || resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return -1
-	}
-	ms := time.Since(start).Milliseconds()
+	ms := measureDelayNamed(lease.OB, member, tgt, timeout)
 	if ms <= 0 {
-		ms = 1
+		// 保留 -5（目标级失败），让 Kotlin 侧知道可以换备用测速目标重试
+		if ms == delayTargetFailed {
+			return delayTargetFailed
+		}
+		return -1
 	}
 	return ms
 }
@@ -810,7 +930,12 @@ func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader,
 		return "", err
 	}
 	defer raw.Close()
-	_ = raw.SetDeadline(time.Now().Add(timeout))
+	// 整个请求共用一个 deadline（与调用方的 ctx 对齐），避免 Dial 之后又新开一段超时。
+	if dl, ok := ctx.Deadline(); ok {
+		_ = raw.SetDeadline(dl)
+	} else {
+		_ = raw.SetDeadline(time.Now().Add(timeout))
+	}
 	req := fmt.Sprintf(
 		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Egress\r\nAccept: */*\r\nConnection: close\r\n\r\n",
 		path, hostHeader,
