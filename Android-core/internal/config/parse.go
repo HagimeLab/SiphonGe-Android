@@ -210,6 +210,35 @@ func parseProxy(m map[string]any) (Proxy, error) {
 
 	if ws, ok := m["ws-opts"].(map[string]any); ok {
 		p.WS = &WSOpts{Path: str(ws, "path"), Headers: strMap(ws["headers"])}
+		// mihomo 用 network: ws + ws-opts.v2ray-http-upgrade: true 表示 HTTPUpgrade；
+		// 归一成 network: httpupgrade，出站层只需要认一种写法。
+		if boolean(ws, "v2ray-http-upgrade") || boolean(ws, "v2ray-http-upgrade-fast-open") {
+			if p.Network == "ws" || p.Network == "tcp" {
+				p.Network = "httpupgrade"
+			}
+		}
+	}
+	// Xray / sing-box 的写法：httpupgrade-opts（mihomo）或 httpupgradeSettings（Xray JSON 转换）。
+	// 统一折叠进 p.WS（path + headers），host 放进 headers["Host"]。
+	for _, key := range []string{"httpupgrade-opts", "httpupgradeSettings"} {
+		u, ok := m[key].(map[string]any)
+		if !ok {
+			continue
+		}
+		hdr := strMap(u["headers"])
+		if h := str(u, "host"); h != "" {
+			if hdr == nil {
+				hdr = map[string]string{}
+			}
+			if _, exists := hdr["Host"]; !exists {
+				hdr["Host"] = h
+			}
+		}
+		p.WS = &WSOpts{Path: str(u, "path"), Headers: hdr}
+		if p.Network == "tcp" || p.Network == "ws" {
+			p.Network = "httpupgrade"
+		}
+		break
 	}
 	if r, ok := m["reality-opts"].(map[string]any); ok {
 		p.Reality = &RealityOpts{

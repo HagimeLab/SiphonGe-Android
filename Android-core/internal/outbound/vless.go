@@ -39,6 +39,7 @@ type VLESS struct {
 	reality    *realityOpts
 	wsPath     string
 	wsHost     string
+	wsHdr      http.Header // ws-opts.headers（httpupgrade 用；ws 仍走默认 UA 头）
 	grpcName   string
 	grpcUA     string
 	h2Host     []string
@@ -83,10 +84,10 @@ func NewVLESS(p config.Proxy) (*VLESS, error) {
 	if v.network == "" {
 		v.network = "tcp"
 	}
-	if v.network != "tcp" && v.network != "ws" && v.network != "grpc" && v.network != "h2" && v.network != "xhttp" {
-		return nil, fmt.Errorf("%s: 传输 %q 未实现（当前支持 tcp / ws / grpc / h2 / xhttp）", p.Name, p.Network)
+	if v.network != "tcp" && v.network != "ws" && v.network != "httpupgrade" && v.network != "grpc" && v.network != "h2" && v.network != "xhttp" {
+		return nil, fmt.Errorf("%s: 传输 %q 未实现（当前支持 tcp / ws / httpupgrade / grpc / h2 / xhttp）", p.Name, p.Network)
 	}
-	if (v.network == "grpc" || v.network == "h2" || v.network == "xhttp") && v.flow != "" {
+	if (v.network == "grpc" || v.network == "h2" || v.network == "xhttp" || v.network == "httpupgrade") && v.flow != "" {
 		// Vision 依赖在裸 TLS 上切流，套一层 HTTP/2 之后没有 splice 的落点
 		return nil, fmt.Errorf("%s: %s 传输不能与 flow=%s 同时使用", p.Name, v.network, p.Flow)
 	}
@@ -111,17 +112,14 @@ func NewVLESS(p config.Proxy) (*VLESS, error) {
 		}
 		v.tls = true
 	}
-	if v.network == "ws" {
+	if v.network == "ws" || v.network == "httpupgrade" {
 		v.wsPath = "/"
 		if p.WS != nil {
 			if p.WS.Path != "" {
 				v.wsPath = p.WS.Path
 			}
-			for k, val := range p.WS.Headers {
-				if strings.EqualFold(k, "host") {
-					v.wsHost = val
-				}
-			}
+			v.wsHost = wsHostOf(p.WS.Headers)
+			v.wsHdr = wsExtraHeaders(p.WS.Headers)
 		}
 	}
 	if v.network == "grpc" && p.Grpc != nil {
@@ -328,6 +326,18 @@ func (v *VLESS) dialTransport(ctx context.Context) (raw net.Conn, stream net.Con
 			return nil, nil, dbgErr("WS 升级", err)
 		}
 		dbg("%s: WS 升级完成 path=%s host=%s", v.tag, v.wsPath, v.wsHost)
+	}
+	if v.network == "httpupgrade" {
+		host := v.wsHost
+		if host == "" {
+			host = v.sni
+		}
+		stream, err = dialHTTPUpgrade(ctx, stream, host, v.wsPath, v.wsHdr)
+		if err != nil {
+			raw.Close()
+			return nil, nil, dbgErr("HTTPUpgrade 升级", err)
+		}
+		dbg("%s: HTTPUpgrade 升级完成 path=%s host=%s", v.tag, v.wsPath, host)
 	}
 	return raw, stream, nil
 }

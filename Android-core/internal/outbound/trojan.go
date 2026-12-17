@@ -35,6 +35,11 @@ type Trojan struct {
 	skipVerify bool
 	wsPath     string
 	wsHost     string
+	wsHdr      http.Header
+	grpcName   string
+	grpcUA     string
+	h2Host     []string
+	h2Path     string
 	alpn       []string
 	dialer     net.Dialer
 	dialOverride
@@ -62,16 +67,35 @@ func NewTrojan(p config.Proxy) (*Trojan, error) {
 	if t.network == "" {
 		t.network = "tcp"
 	}
-	if t.network != "tcp" && t.network != "ws" {
-		return nil, fmt.Errorf("%s: trojan 传输 %q 未实现（当前支持 tcp / ws）", p.Name, p.Network)
+	switch t.network {
+	case "tcp", "ws", "httpupgrade", "grpc", "h2":
+	default:
+		return nil, fmt.Errorf("%s: trojan 传输 %q 未实现（当前支持 tcp / ws / httpupgrade / grpc / h2）", p.Name, p.Network)
 	}
 	if t.sni == "" {
 		t.sni = p.Server
 	}
-	if p.WS != nil {
-		t.wsPath = p.WS.Path
-		if h, ok := p.WS.Headers["Host"]; ok {
-			t.wsHost = h
+	if t.network == "ws" || t.network == "httpupgrade" {
+		if p.WS != nil {
+			t.wsPath = p.WS.Path
+			t.wsHost = wsHostOf(p.WS.Headers)
+			t.wsHdr = wsExtraHeaders(p.WS.Headers)
+		}
+	}
+	if t.network == "grpc" && p.Grpc != nil {
+		t.grpcName = p.Grpc.ServiceName
+		t.grpcUA = p.Grpc.UserAgent
+	}
+	if t.network == "h2" {
+		t.h2Path = "/"
+		if p.H2 != nil {
+			if p.H2.Path != "" {
+				t.h2Path = p.H2.Path
+			}
+			t.h2Host = p.H2.Host
+		}
+		if len(t.h2Host) == 0 {
+			t.h2Host = []string{t.sni}
 		}
 	}
 	return t, nil
@@ -105,23 +129,59 @@ func (t *Trojan) Dial(ctx context.Context, network, addr string) (net.Conn, erro
 	return &trojanConn{Conn: stream, raw: raw, tag: t.tag}, nil
 }
 
-// dialStream 建立到服务端的传输流（TCP → TLS → 可选 WS），TCP 与 UDP 共用。
+// dialStream 建立到服务端的传输流（TCP → TLS → ws / httpupgrade / grpc / h2），TCP 与 UDP 共用。
 func (t *Trojan) dialStream(ctx context.Context) (stream net.Conn, raw net.Conn, err error) {
 	raw, err = t.dial(ctx, &t.dialer, "tcp", t.server)
 	if err != nil {
 		return nil, nil, fmt.Errorf("%s: 连接 %s 失败: %w", t.tag, t.server, err)
 	}
-	stream, err = handshakeTLSALPN(ctx, raw, t.sni, t.fp, t.skipVerify, alpnOr(t.alpn, []string{"http/1.1"}))
+	// grpc / h2 必须把 ALPN 谈成 h2；其余（裸 TCP / ws / httpupgrade）走 http/1.1
+	defALPN := []string{"http/1.1"}
+	if t.network == "grpc" || t.network == "h2" {
+		defALPN = []string{"h2"}
+	}
+	stream, err = handshakeTLSALPN(ctx, raw, t.sni, t.fp, t.skipVerify, alpnOr(t.alpn, defALPN))
 	if err != nil {
 		raw.Close()
 		return nil, nil, fmt.Errorf("%s: TLS 握手失败: %w", t.tag, err)
 	}
-	if t.network == "ws" {
-		stream, err = dialWSOver(ctx, stream, t.wsHost, t.sni, t.wsPath)
+	switch t.network {
+	case "ws":
+		stream, err = dialWSOverHeaders(ctx, stream, t.wsHost, t.sni, t.wsPath, t.wsHdr)
 		if err != nil {
 			raw.Close()
 			return nil, nil, fmt.Errorf("%s: %w", t.tag, err)
 		}
+	case "httpupgrade":
+		host := t.wsHost
+		if host == "" {
+			host = t.sni
+		}
+		stream, err = dialHTTPUpgrade(ctx, stream, host, t.wsPath, t.wsHdr)
+		if err != nil {
+			raw.Close()
+			return nil, nil, fmt.Errorf("%s: %w", t.tag, err)
+		}
+	case "grpc":
+		stream, err = dialGRPCStream(ctx, stream, t.sni, t.grpcName, t.grpcUA)
+		if err != nil {
+			raw.Close()
+			return nil, nil, fmt.Errorf("%s: %w", t.tag, err)
+		}
+	case "h2":
+		host := t.h2Host[randIntn(len(t.h2Host))]
+		stream, err = dialH2Stream(ctx, stream, http.MethodPut, host, t.h2Path, http.Header{
+			"Accept-Encoding": []string{"identity"},
+		})
+		if err != nil {
+			raw.Close()
+			return nil, nil, fmt.Errorf("%s: %w", t.tag, err)
+		}
+	}
+	// gRPC / h2 的流自己持有底层连接：把 raw 指向流本身，
+	// 后续错误路径（写请求头失败）与 Close 都只关它，HTTP/2 传输层和请求体管道才不漏。
+	if t.network == "grpc" || t.network == "h2" {
+		raw = stream
 	}
 	return stream, raw, nil
 }

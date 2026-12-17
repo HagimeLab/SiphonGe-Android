@@ -54,6 +54,7 @@ type VMess struct {
 	network    string
 	wsPath     string
 	wsHost     string
+	wsHdr      http.Header
 	grpcName   string
 	grpcUA     string
 	h2Host     []string
@@ -106,15 +107,18 @@ func NewVMess(p config.Proxy) (*VMess, error) {
 	if v.network == "" {
 		v.network = "tcp"
 	}
-	if v.network != "tcp" && v.network != "ws" && v.network != "grpc" && v.network != "h2" && v.network != "xhttp" {
-		return nil, fmt.Errorf("%s: vmess 传输 %q 未实现（当前支持 tcp / ws / grpc / h2 / xhttp）", p.Name, p.Network)
+	if v.network != "tcp" && v.network != "ws" && v.network != "httpupgrade" && v.network != "grpc" && v.network != "h2" && v.network != "xhttp" {
+		return nil, fmt.Errorf("%s: vmess 传输 %q 未实现（当前支持 tcp / ws / httpupgrade / grpc / h2 / xhttp）", p.Name, p.Network)
 	}
 	if v.sni == "" {
 		v.sni = p.Server
 	}
-	if p.WS != nil {
-		v.wsPath = p.WS.Path
-		v.wsHost = p.WS.Headers["Host"]
+	if v.network == "ws" || v.network == "httpupgrade" {
+		if p.WS != nil {
+			v.wsPath = p.WS.Path
+			v.wsHost = wsHostOf(p.WS.Headers)
+			v.wsHdr = wsExtraHeaders(p.WS.Headers)
+		}
 	}
 	if v.network == "grpc" && p.Grpc != nil {
 		v.grpcName = p.Grpc.ServiceName
@@ -220,6 +224,16 @@ func (v *VMess) dialStream(ctx context.Context) (raw net.Conn, stream net.Conn, 
 	switch v.network {
 	case "ws":
 		stream, err = dialWSOver(ctx, stream, v.wsHost, v.sni, v.wsPath)
+		if err != nil {
+			raw.Close()
+			return nil, nil, fmt.Errorf("%s: %w", v.tag, err)
+		}
+	case "httpupgrade":
+		host := v.wsHost
+		if host == "" {
+			host = v.sni
+		}
+		stream, err = dialHTTPUpgrade(ctx, stream, host, v.wsPath, v.wsHdr)
 		if err != nil {
 			raw.Close()
 			return nil, nil, fmt.Errorf("%s: %w", v.tag, err)

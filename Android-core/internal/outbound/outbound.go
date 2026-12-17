@@ -151,6 +151,13 @@ func New(p config.Proxy) (Outbound, error) {
 		}
 		return w, nil
 
+	case "ssh":
+		s, err := NewSSH(p)
+		if err != nil {
+			return &Unsupported{tag: p.Name, reason: err.Error()}, nil
+		}
+		return s, nil
+
 	default:
 		return &Unsupported{tag: p.Name, reason: "类型 " + p.Type + " 未实现"}, ErrUnknownType
 	}
