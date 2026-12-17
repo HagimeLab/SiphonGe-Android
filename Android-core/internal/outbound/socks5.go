@@ -76,6 +76,7 @@ func NewSOCKS5(p config.Proxy) (*SOCKS5, error) {
 
 func (s *SOCKS5) Tag() string  { return s.tag }
 func (s *SOCKS5) Kind() string { return "socks5" }
+func (s *SOCKS5) ServerAddr() string { return s.addr }
 func (s *SOCKS5) Close() error { return nil }
 
 func (s *SOCKS5) Dial(ctx context.Context, network, addr string) (net.Conn, error) {

@@ -102,6 +102,7 @@ func NewSSH(p config.Proxy) (*SSH, error) {
 
 func (s *SSH) Tag() string  { return s.tag }
 func (s *SSH) Kind() string { return "ssh" }
+func (s *SSH) ServerAddr() string { return s.server }
 
 // Close 关闭复用的 SSH 连接。热重载时旧快照不再需要它，必须主动收掉，
 // 否则旧 SSH 连接会一直挂到服务端超时。

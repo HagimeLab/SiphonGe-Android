@@ -61,6 +61,7 @@ func NewHTTP(p config.Proxy) (*HTTP, error) {
 
 func (h *HTTP) Tag() string  { return h.tag }
 func (h *HTTP) Kind() string { return "http" }
+func (h *HTTP) ServerAddr() string { return h.addr }
 func (h *HTTP) Close() error { return nil }
 
 func (h *HTTP) Dial(ctx context.Context, network, addr string) (net.Conn, error) {

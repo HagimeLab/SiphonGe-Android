@@ -111,6 +111,7 @@ func sha224Hex(s string) string {
 
 func (t *Trojan) Tag() string  { return t.tag }
 func (t *Trojan) Kind() string { return "trojan" }
+func (t *Trojan) ServerAddr() string { return t.server }
 func (t *Trojan) Close() error { return nil }
 
 func (t *Trojan) Dial(ctx context.Context, network, addr string) (net.Conn, error) {

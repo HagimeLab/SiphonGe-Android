@@ -88,11 +88,12 @@ type hy2Dial struct {
 type portRange struct{ lo, hi int }
 
 type hy2Session struct {
-	conn *quic.Conn
-	tr   *quic.Transport
-	udp  net.PacketConn
-	h3   *http3.Transport
-	port int
+	conn      *quic.Conn
+	tr        *quic.Transport
+	udp       net.PacketConn
+	h3        *http3.Transport
+	port      int
+	closeOnce sync.Once
 }
 
 // NewHysteria2 按配置构建出站。
@@ -425,18 +426,20 @@ func (h *Hysteria2) pickPort() int {
 }
 
 func (s *hy2Session) close() error {
-	if s.h3 != nil {
-		_ = s.h3.Close()
-	}
-	if s.conn != nil {
-		_ = s.conn.CloseWithError(0, "")
-	}
-	if s.tr != nil {
-		_ = s.tr.Close()
-	}
-	if s.udp != nil {
-		_ = s.udp.Close()
-	}
+	s.closeOnce.Do(func() {
+		if s.h3 != nil {
+			_ = s.h3.Close()
+		}
+		if s.conn != nil {
+			_ = s.conn.CloseWithError(0, "")
+		}
+		if s.tr != nil {
+			_ = s.tr.Close()
+		}
+		if s.udp != nil {
+			_ = s.udp.Close()
+		}
+	})
 	return nil
 }
 

@@ -34,6 +34,16 @@ func (p *peelConn) Peeled() bool { return p.peeled.Load() }
 
 func (p *peelConn) Read(b []byte) (int, error) {
 	if p.peeled.Load() {
+		// 切裸前若还有同一条外层 TLS 记录里没交付完的字节，必须先交给调用方，
+		// 直接读 raw TCP 会把它们跳过。
+		p.mu.Lock()
+		if len(p.buf) > 0 {
+			n := copy(b, p.buf)
+			p.buf = p.buf[n:]
+			p.mu.Unlock()
+			return n, nil
+		}
+		p.mu.Unlock()
 		p.raw.Store(true)
 		return p.Conn.Read(b)
 	}

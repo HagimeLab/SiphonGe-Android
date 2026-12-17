@@ -182,6 +182,7 @@ func NewVMess(p config.Proxy) (*VMess, error) {
 
 func (v *VMess) Tag() string  { return v.tag }
 func (v *VMess) Kind() string { return "vmess" }
+func (v *VMess) ServerAddr() string { return v.server }
 func (v *VMess) Close() error {
 	if v.mux != nil {
 		v.mux.closeAll()

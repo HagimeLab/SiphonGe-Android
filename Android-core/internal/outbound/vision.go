@@ -3,6 +3,7 @@ package outbound
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -87,7 +88,7 @@ type visionWriter struct {
 	prefix      []byte // VLESS 头，必须和首块一起发出
 	phase       int    // 0=首块 1=padding 中 2=裸流
 	sawTLS      bool
-	peelUp      bool // 本连接已发 Direct，此后写侧改裸 TCP
+	peelUp      atomic.Bool // 本连接已发 Direct，此后写侧改裸 TCP（Close 也会跨 goroutine 读）
 	appSeen     int  // 已发出的完整应用数据记录数：TLS1.3 第一块是 Finished，第二块才是真正的请求
 	padBlocks   int
 	id          int
@@ -148,6 +149,8 @@ func newVisionWriter(w io.Writer, uuid []byte) *visionWriter {
 	return vw
 }
 
+func (v *visionWriter) peeledUp() bool { return v.peelUp.Load() }
+
 func (v *visionWriter) Write(p []byte) (int, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
@@ -207,7 +210,7 @@ func (v *visionWriter) writeBlock(p []byte) error {
 	}
 	if v.phase == 2 {
 		w := v.w
-		if v.peelUp && v.raw != nil {
+		if v.peelUp.Load() && v.raw != nil {
 			// 发了 Direct 之后立刻改裸写，跟 Xray / mihomo 一致：
 			// 请求本身就在 Direct 那一块里已送达，对端一定已经见过终结点，不存在抢跑。
 			w = v.raw
@@ -216,11 +219,15 @@ func (v *visionWriter) writeBlock(p []byte) error {
 			v.traced++
 			vTrace("up-raw", "id=%d %d 字节 data=%x", v.id, len(p), head6(p))
 		}
-		_, err := w.Write(p)
+		n, err := w.Write(p)
+		if err == nil && n < len(p) {
+			err = io.ErrShortWrite
+		}
 		return err
 	}
 
 	first := v.phase == 0
+	wasTLS := v.sawTLS
 	if isTLSRecordStart(p) {
 		v.sawTLS = true
 	}
@@ -243,16 +250,15 @@ func (v *visionWriter) writeBlock(p []byte) error {
 	switch {
 	case terminal && !forceEnd && (v.allowDirect == nil || v.allowDirect()):
 		cmd = vCmdDirect
-		v.peelUp = true
 		longPad = false
 	case terminal:
 		// 强制 End：服务端不 peel，两端继续走外层 TLS，最保守也最兼容
 		cmd = vCmdEnd
 		longPad = false
-	case appData && !first && !v.sawTLS:
+	case appData && !first && !wasTLS:
 		cmd = vCmdEnd
 		longPad = false
-	case !first && !v.sawTLS:
+	case !first && !wasTLS:
 		// 明文流量（HTTP）：第二块就收尾
 		cmd = vCmdEnd
 		longPad = true
@@ -268,7 +274,6 @@ func (v *visionWriter) writeBlock(p []byte) error {
 		// 两端状态错位，连接必断（实测 VLESS+TLS+Vision 上传 0.5s 就断）。
 		if v.splice && v.raw != nil && (v.allowDirect == nil || v.allowDirect()) {
 			cmd = vCmdDirect
-			v.peelUp = true
 		} else {
 			cmd = vCmdEnd
 		}
@@ -316,14 +321,23 @@ func (v *visionWriter) writeBlock(p []byte) error {
 		}
 		vTrace("up", "id=%d 帧 cmd=0x%02x clen=%d plen=%d first=%v phase=%d data=%x wire=%x", v.id, cmd, len(p), pad, first, v.phase, head6(p), wire)
 	}
-	if _, err := v.w.Write(buf); err != nil {
+	nw, err := v.w.Write(buf)
+	if err != nil {
 		return err
+	}
+	if nw < len(buf) {
+		return io.ErrShortWrite
 	}
 	if first {
 		v.phase = 1
 	}
 	if cmd != vCmdContinue {
 		v.phase = 2
+		if cmd == vCmdDirect {
+			// 只有 Direct 帧确实写出去了，后续 Write 才能改裸 TCP；
+			// 提前置位会让失败连接/并发 Close 误以为已切换。
+			v.peelUp.Store(true)
+		}
 	}
 	return nil
 }
@@ -338,26 +352,37 @@ const (
 
 // visionReader 负责下行解封装，同时兼容服务端不发 framing 的裸流。
 type visionReader struct {
-	br         *bufio.Reader
-	uuid       []byte
-	phase      int
-	remain     int
-	padRemain  int
-	stopAfter  bool      // 当前块处理完转裸流
-	direct     bool      // 对端发过 Direct：它已 peel 外层 TLS，此后要读裸 TCP
-	raw        io.Reader // 外层 TLS 之下的裸 TCP（REALITY 才有）
-	onDirect   func()    // 第一次看到 Direct 时回调，用来通知写侧可以改裸 TCP
-	traced     int
-	tracedData int
-	id         int
+	br             *bufio.Reader
+	src            *bufio.Reader // br 之下的缓冲（vlessConn.br）：切裸流前必须一起排空
+	uuid           []byte
+	phase          int
+	remain         int
+	padRemain      int
+	stopAfter      bool      // 当前块处理完转裸流
+	direct         bool      // 对端发过 Direct：它已 peel 外层 TLS，此后要读裸 TCP
+	peeledNotified bool      // 已通知写侧/peelConn 切裸；必须等 Direct 帧内容+padding 全消费完
+	raw            io.Reader // 外层 TLS 之下的裸 TCP（REALITY 才有）
+	onDirect       func()    // 第一次看到 Direct 时回调，用来通知写侧可以改裸 TCP
+	traced         int
+	tracedData     int
+	id             int
 }
 
 func newVisionReader(r io.Reader, uuid []byte) *visionReader {
 	vr := &visionReader{br: bufio.NewReaderSize(r, 32<<10), uuid: uuid, phase: vPhaseDetect, id: int(vSeq.Add(1))}
+	if b, ok := r.(*bufio.Reader); ok {
+		vr.src = b
+	}
 	if visionTrace {
 		log.Printf("[vision] 新建 reader id=%d", vr.id)
 	}
 	return vr
+}
+
+// hasBuffered 判断 Vision 帧之外是否还有已经解出来的明文
+// （r.br 或下层 c.br 的预读）。切裸 TCP 前必须先把它们吐完，否则会漏字节。
+func (r *visionReader) hasBuffered() bool {
+	return r.br.Buffered() > 0 || (r.src != nil && r.src.Buffered() > 0)
 }
 
 func (r *visionReader) Read(p []byte) (int, error) {
@@ -369,6 +394,12 @@ func (r *visionReader) Read(p []byte) (int, error) {
 		case vPhaseDetect:
 			head, err := r.br.Peek(vUUIDLen)
 			if err != nil {
+				if errors.Is(err, io.EOF) && r.br.Buffered() > 0 {
+					// 非 Vision 服务端的短响应（<16 字节）不能因为 Peek 失败就丢掉
+					vTrace("down", "id=%d 首块不足 16 字节，按裸流处理 n=%d", r.id, r.br.Buffered())
+					r.phase = vPhaseRaw
+					continue
+				}
 				return 0, err
 			}
 			if bytes.Equal(head, r.uuid) {
@@ -397,9 +428,10 @@ func (r *visionReader) Read(p []byte) (int, error) {
 			r.remain = cl
 			r.padRemain = pl
 			r.stopAfter = cmd != vCmdContinue
-			if cmd == vCmdDirect && !r.direct && r.onDirect != nil {
-				r.onDirect()
-			}
+			// 注意：这里只记状态，不能立刻 onDirect/SetPeeled。
+			// Direct 帧的 content 往往是一整段内层 TLS ServerHello/Certificate，
+			// 帧本身可能跨多条外层 TLS 记录；提前把 peelConn 切裸会让 tls.Conn
+			// 的 readFromUntil 预读到帧后的裸字节并留在 rawInput，切流时整段丢失。
 			r.direct = cmd == vCmdDirect
 			r.phase = vPhaseContent
 
@@ -438,9 +470,22 @@ func (r *visionReader) Read(p []byte) (int, error) {
 				continue
 			}
 			if r.stopAfter {
+				if r.direct && !r.peeledNotified {
+					r.peeledNotified = true
+					// Direct 帧的 content+padding 已全部消费完，外层 TLS 记录边界干净，
+					// 此时再切裸 TCP 才安全。
+					if r.onDirect != nil {
+						r.onDirect()
+					}
+				}
 				if r.tracedData < 12 {
 					r.tracedData++
-					vTrace("down", "id=%d 转裸流，缓冲剩余 %d", r.id, r.br.Buffered())
+					vTrace("down", "id=%d 转裸流，缓冲剩余 %d/%d", r.id, r.br.Buffered(), func() int {
+						if r.src != nil {
+							return r.src.Buffered()
+						}
+						return 0
+					}())
 				}
 				r.phase = vPhaseRaw
 			} else {
@@ -449,8 +494,9 @@ func (r *visionReader) Read(p []byte) (int, error) {
 
 		case vPhaseRaw:
 			if r.direct && r.raw != nil && peelMode != "none" && peelMode != "up" {
-				// 先把 TLS 层已经解出来的明文吐干净，再切到裸 TCP
-				if r.br.Buffered() == 0 {
+				// 先把两层 bufio 里已经解出来的明文吐干净，再切到裸 TCP；
+				// 只检查 r.br 会漏掉下层 c.br 的预读（VLESS 响应头和帧头共用一个外层 TLS 记录时必现）。
+				if !r.hasBuffered() {
 					n, err := r.raw.Read(p)
 					if n > 0 && r.traced < traceLimit {
 						r.traced++

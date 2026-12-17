@@ -445,6 +445,8 @@ type vlessConn struct {
 	hdrDone   bool
 	hdrErr    error
 	pending   []byte // 尚未发出的 VLESS 头
+	sniffBuf  []byte // 增量收集下行开头，等待完整 ServerHello，避免 Read 分片时漏判 TLS1.3
+	sniffDone bool   // 已确认/排除内层 TLS1.3，不再嗅探
 }
 
 // readResponseHeader 读服务端响应：版本 1B + addonsLen 1B + addons。
@@ -491,8 +493,10 @@ func (c *vlessConn) Read(p []byte) (int, error) {
 					c.peeled.Store(true)
 					c.peelOnce.Do(func() { close(c.peelCh) })
 					// 下行切裸流：闸门从此直接透传 TCP，Vision 层再读就是明文
-					if pc, ok := c.Conn.(*peelConn); ok {
-						pc.SetPeeled()
+					if peelMode != "none" && peelMode != "up" {
+						if pc, ok := c.Conn.(*peelConn); ok {
+							pc.SetPeeled()
+						}
 					}
 				}
 			}
@@ -503,18 +507,106 @@ func (c *vlessConn) Read(p []byte) (int, error) {
 	}
 	if c.vr != nil {
 		n, err := c.vr.Read(p)
-		if c.splice && n >= 45 && !c.tls13.Load() && p[0] == 0x16 && p[1] == 0x03 && p[5] == 0x02 {
-			// ServerHello：sessionID 长度在 43，cipher suite 紧跟其后
-			if sid := int(p[43]); 44+sid+2 <= n {
-				cipher := uint16(p[44+sid])<<8 | uint16(p[44+sid+1])
-				if cipher>>8 == 0x13 { // TLS1.3 套件一律 0x13xx
-					c.tls13.Store(true)
-				}
-			}
+		if c.splice && n > 0 && !c.tls13.Load() && !c.sniffDone {
+			c.observeServerHello(p[:n])
 		}
 		return n, err
 	}
 	return c.br.Read(p)
+}
+
+// observeServerHello 增量嗅探下行最前面的内层 TLS ServerHello。
+// 旧实现假设单次 Read 一定拿到完整 ServerHello（n>=45），但适配层/TUN
+// 的读缓冲可能很小或记录被切分，一旦漏判就永远不会 splice，只能退化到 End。
+func (c *vlessConn) observeServerHello(data []byte) {
+	// 只需要前 4KB；超过还没解析出来说明不是正常 ServerHello
+	if len(c.sniffBuf)+len(data) > 4096 {
+		remain := 4096 - len(c.sniffBuf)
+		if remain > 0 {
+			c.sniffBuf = append(c.sniffBuf, data[:remain]...)
+		}
+	} else {
+		c.sniffBuf = append(c.sniffBuf, data...)
+	}
+	for {
+		b := c.sniffBuf
+		if len(b) == 0 {
+			return
+		}
+		// 兼容 TLS1.3 中间盒兼容模式：ServerHello 前可能有一个哑 ChangeCipherSpec
+		if b[0] == tlsChangeCipherSpec {
+			if len(b) < 5 {
+				return
+			}
+			if b[1] != 0x03 {
+				c.sniffDone = true
+				c.sniffBuf = nil
+				return
+			}
+			recLen := int(b[3])<<8 | int(b[4])
+			if recLen > 256 {
+				c.sniffDone = true
+				c.sniffBuf = nil
+				return
+			}
+			if len(b) < 5+recLen {
+				return
+			}
+			c.sniffBuf = b[5+recLen:]
+			continue
+		}
+		if b[0] != tlsHandshake {
+			c.sniffDone = true
+			c.sniffBuf = nil
+			return
+		}
+		if len(b) < 5 {
+			return
+		}
+		if b[1] != 0x03 || b[2] > 0x04 {
+			c.sniffDone = true
+			c.sniffBuf = nil
+			return
+		}
+		recLen := int(b[3])<<8 | int(b[4])
+		if recLen < 4 || recLen > 16384 {
+			c.sniffDone = true
+			c.sniffBuf = nil
+			return
+		}
+		if len(b) < 5+recLen {
+			if len(b) >= 4096 {
+				c.sniffDone = true
+				c.sniffBuf = nil
+			}
+			return
+		}
+		if b[5] != 0x02 { // HandshakeType=ServerHello
+			c.sniffDone = true
+			c.sniffBuf = nil
+			return
+		}
+		rec := b[:5+recLen]
+		if len(rec) < 46 { // 5 rec + 4 hs + 2 ver + 32 random + 1 sidLen + 2 cipher
+			c.sniffDone = true
+			c.sniffBuf = nil
+			return
+		}
+		sid := int(rec[43])
+		if 44+sid+2 > len(rec) {
+			c.sniffDone = true
+			c.sniffBuf = nil
+			return
+		}
+		cipher := uint16(rec[44+sid])<<8 | uint16(rec[45+sid])
+		// TLS1.3 套件 0x13xx；TLS_AES_128_CCM_8_SHA256 (0x1305) Xray 不支持 splice
+		if cipher>>8 == 0x13 && cipher != 0x1305 {
+			c.tls13.Store(true)
+		}
+		c.sniffDone = true
+		c.sniffBuf = nil
+		return
+	}
 }
 
 func (c *vlessConn) Write(p []byte) (int, error) {
@@ -540,8 +632,13 @@ func (c *vlessConn) Write(p []byte) (int, error) {
 }
 
 func (c *vlessConn) Close() error {
-	if c.stream != nil {
-		if ws, ok := c.stream.(interface{ Close() error }); ok && c.stream != c.Conn {
+	// 一旦任一侧已切到裸 TCP，外层 TLS/REALITY 连接不再是线上的协议层；
+	// 再调用它的 Close() 会把外层 close_notify 密文写进裸 TCP，服务端会当成
+	// 内层 TLS 的垃圾记录（BAD_RECORD_MAC）。Xray 的 SuppressOuterCloseNotify
+	// 就是处理这个问题，这里直接跳过外层，只关底层 raw TCP。
+	spliced := c.splice && (c.peeled.Load() || (c.vw != nil && c.vw.peeledUp()))
+	if !spliced && c.stream != nil && c.stream != c.Conn {
+		if ws, ok := c.stream.(interface{ Close() error }); ok {
 			_ = ws.Close()
 		}
 	}

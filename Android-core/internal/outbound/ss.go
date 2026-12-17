@@ -128,6 +128,7 @@ func NewSSPlugin(tag, server, cipherName, password, plugin string, opts, headers
 
 func (s *SS) Tag() string  { return s.tag }
 func (s *SS) Kind() string { return "ss" }
+func (s *SS) ServerAddr() string { return s.server }
 func (s *SS) Close() error { return nil }
 
 func (s *SS) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
