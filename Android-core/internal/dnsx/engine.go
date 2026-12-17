@@ -129,6 +129,11 @@ type Engine struct {
 
 	warnOnce sync.Once
 
+	// failMu 保护失败负缓存与失败日志限频：查不到时短时间内不要反复等满上游超时。
+	failMu      sync.Mutex
+	failUntil   map[string]time.Time
+	lastFailLog map[string]time.Time
+
 	q, cacheHit, hostHits, upOK, fbUsed, fails int64
 }
 
@@ -155,7 +160,8 @@ func New(cfg Config, deps Deps) *Engine {
 	if !cfg.RespectRules {
 		deps.RuleDial = nil
 	}
-	e := &Engine{cfg: cfg, deps: deps, cache: newCache(cfg.CacheMax), geoSet: make(map[string]geoCache)}
+	e := &Engine{cfg: cfg, deps: deps, cache: newCache(cfg.CacheMax), geoSet: make(map[string]geoCache),
+		failUntil: make(map[string]time.Time), lastFailLog: make(map[string]time.Time)}
 	e.prim = e.buildUps(cfg.Nameservers)
 	e.fb = e.buildUps(cfg.Fallback)
 	e.boot = e.buildUps(cfg.DefaultNameservers)
@@ -373,15 +379,82 @@ func (e *Engine) Resolve(ctx context.Context, q []byte, dst netip.AddrPort) ([]b
 		if !leader {
 			return nil, SourceFail
 		}
+		// 失败负缓存：刚刚彻底失败的域名，短时间内直接给出失败，避免每个重试都等满超时。
+		if e.inFailCooldown(key) {
+			e.cache.finish(key, nil, 0)
+			atomic.AddInt64(&e.fails, 1)
+			return nil, SourceFail
+		}
 	}
 
 	resp, src := e.resolveReal(ctx, q, dst)
 	e.cache.finish(key, resp, e.ttl(resp))
 	if resp == nil {
+		e.markFailCooldown(key, 2*time.Second)
 		atomic.AddInt64(&e.fails, 1)
 		return nil, SourceFail
 	}
+	e.clearFailCooldown(key)
 	return resp, src
+}
+
+func (e *Engine) inFailCooldown(key string) bool {
+	e.failMu.Lock()
+	defer e.failMu.Unlock()
+	until, ok := e.failUntil[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(until) {
+		delete(e.failUntil, key)
+		return false
+	}
+	return true
+}
+
+func (e *Engine) markFailCooldown(key string, d time.Duration) {
+	e.failMu.Lock()
+	// 简单限容，避免异常域名把 map 撑大
+	if len(e.failUntil) > 4096 {
+		now := time.Now()
+		for k, t := range e.failUntil {
+			if now.After(t) {
+				delete(e.failUntil, k)
+			}
+		}
+	}
+	e.failUntil[key] = time.Now().Add(d)
+	e.failMu.Unlock()
+}
+
+func (e *Engine) clearFailCooldown(key string) {
+	e.failMu.Lock()
+	delete(e.failUntil, key)
+	e.failMu.Unlock()
+}
+
+// logFailThrottled 同一域名 60 秒内只记录一次「解析失败」，避免后台域名超时刷屏。
+func (e *Engine) logFailThrottled(domain string, triedFallback bool) {
+	e.failMu.Lock()
+	now := time.Now()
+	if last, ok := e.lastFailLog[domain]; ok && now.Sub(last) < 60*time.Second {
+		e.failMu.Unlock()
+		return
+	}
+	if len(e.lastFailLog) > 2048 {
+		for k, t := range e.lastFailLog {
+			if now.Sub(t) > 5*time.Minute {
+				delete(e.lastFailLog, k)
+			}
+		}
+	}
+	e.lastFailLog[domain] = now
+	e.failMu.Unlock()
+	if triedFallback {
+		e.logf("[DNS] %s 解析失败（上游与兜底都不可用）", domain)
+	} else {
+		e.logf("[DNS] %s 解析失败（上游均不可用）", domain)
+	}
 }
 
 func (e *Engine) ttl(resp []byte) time.Duration {
@@ -452,7 +525,7 @@ func (e *Engine) resolveReal(ctx context.Context, q []byte, dst netip.AddrPort) 
 			return d, SourceDirect
 		}
 	}
-	e.logf("[DNS] %s 解析失败（上游与兜底都不可用）", questionName(q))
+	e.logFailThrottled(questionName(q), len(e.fb) > 0 || e.cfg.DirectFallback)
 	return nil, SourceFail
 }
 
@@ -646,7 +719,7 @@ func (e *Engine) direct(ctx context.Context, q []byte, dst netip.AddrPort) []byt
 	u := &upstream{spec: Spec{Scheme: "udp", Host: dst.Addr().String(), Port: int(dst.Port())}, addrs: []netip.Addr{dst.Addr()}}
 	ctx, cancel := context.WithTimeout(ctx, e.cfg.DirectTimeout)
 	defer cancel()
-	return u.exchangeUDP(ctx, q)
+	return u.exchangeUDP(ctx, q, &e.deps)
 }
 
 // Query 是面板/接口用的同步解析：给名字和类型，返回解析出来的记录。

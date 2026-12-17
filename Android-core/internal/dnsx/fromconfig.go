@@ -137,7 +137,7 @@ func (e *Engine) bootstrap(ctx context.Context, host string) ([]netip.Addr, erro
 			return nil, errBadName
 		}
 		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		resp := u.exchangeUDP(ctx, q)
+		resp := u.exchangeUDP(ctx, q, nil)
 		cancel()
 		if resp == nil {
 			continue

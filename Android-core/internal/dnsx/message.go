@@ -29,6 +29,8 @@ const (
 	TypeA     uint16 = 1
 	TypeCNAME uint16 = 5
 	TypeAAAA  uint16 = 28
+	TypeSVCB  uint16 = 64
+	TypeHTTPS uint16 = 65
 )
 
 // ParseQuestion 解析查询里的第一个 question。

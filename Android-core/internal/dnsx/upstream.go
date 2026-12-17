@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
@@ -38,6 +39,8 @@ const (
 	// DoQ 用 853/UDP（RFC 9250），与 DoT 同端口号不同协议
 	defaultQUICPort = 853
 	upstreamTimeout = 3 * time.Second
+	// udpTCPFallbackTimeout 是 UDP 上游超时后、同地址 TCP 53 重试的额外预算。
+	udpTCPFallbackTimeout = 1500 * time.Millisecond
 	// DoT 连接池：不做单连接多路复用（并发读写会串包），改成"借还"。
 	poolPerUpstream = 4
 )
@@ -153,13 +156,16 @@ type upstream struct {
 	http  *http.Client
 	// bootstrap 只在第一次真正发查询时用：DoH/DoT 的主机名要先解析成 IP。
 	bootstrapped bool
+	// failLogAt 上次打印失败日志的 UnixNano，用于限频：多上游竞速时落败方被取消属于正常现象，
+	// 真失败也不能每个查询刷一行日志（会形成刷屏风暴）。
+	failLogAt atomic.Int64
 }
 
 // exchange 发一条查询、收一条应答。返回 nil 表示这次不可用（调用方换下一条）。
 func (u *upstream) exchange(ctx context.Context, q []byte, dst netip.AddrPort, d *Deps) []byte {
 	switch u.spec.Scheme {
 	case "udp":
-		return u.exchangeUDP(ctx, q)
+		return u.exchangeUDP(ctx, q, d)
 	case "tcp":
 		return u.exchangeStream(ctx, q, false, d)
 	case "tls":
@@ -208,7 +214,7 @@ func dialUpstream(ctx context.Context, d *Deps, network, addr string) (net.Conn,
 	return nd.DialContext(ctx, network, addr)
 }
 
-func (u *upstream) exchangeUDP(ctx context.Context, q []byte) []byte {
+func (u *upstream) exchangeUDP(ctx context.Context, q []byte, d *Deps) []byte {
 	c, err := netx.ListenUDP()
 	if err != nil {
 		return nil
@@ -226,16 +232,47 @@ func (u *upstream) exchangeUDP(ctx context.Context, q []byte) []byte {
 	defer stop()
 	ua := &net.UDPAddr{IP: net.IP(u.addrs[0].AsSlice()), Port: u.spec.Port}
 	if _, err := c.WriteToUDP(q, ua); err != nil {
-		log.Printf("[DNS] udp 发往 %s 失败: %v", ua.String(), err)
+		if ctx.Err() == nil {
+			u.logFailThrottled("[DNS] udp 发往 %s 失败: %v", ua.String(), err)
+		}
 		return nil
 	}
 	buf := make([]byte, 4096)
 	n, _, err := c.ReadFromUDP(buf)
 	if err != nil || n < 12 {
-		log.Printf("[DNS] udp 等待 %s 应答失败(n=%d): %v", ua.String(), n, err)
+		// 竞速场景：另一条上游先答出来后会 cancel 本查询，cancelOnDone 顺势把 deadline
+		// 拨到现在，使 ReadFromUDP 返回 i/o timeout。这是「正常落败」不是上游故障，
+		// 静默丢弃，绝不能当成超时打日志（旧实现因此每个查询都刷一条假超时）。
+		if ctx.Err() != nil {
+			return nil
+		}
+		// 不少校园网/公共 Wi-Fi 会丢弃发往外部 53 端口的 UDP，但 TCP 53 仍放行。
+		// UDP 超时后在同一上游上短促重试一次 TCP（DoT/DoH 不走这里），成功则正常返回，
+		// 不输出失败日志；只有 UDP 与 TCP 都不可用才记一条限频错误。
+		if err != nil {
+			fbCtx, cancel := context.WithTimeout(ctx, udpTCPFallbackTimeout)
+			resp := u.exchangeStream(fbCtx, q, false, d)
+			cancel()
+			if resp != nil {
+				return resp
+			}
+		}
+		u.logFailThrottled("[DNS] udp 等待 %s 应答失败(n=%d): %v", ua.String(), n, err)
 		return nil
 	}
 	return append([]byte(nil), buf[:n]...)
+}
+
+// logFailThrottled 同一上游 30 秒内最多打印一条失败日志。
+func (u *upstream) logFailThrottled(format string, args ...any) {
+	now := time.Now().UnixNano()
+	last := u.failLogAt.Load()
+	if last != 0 && now-last < int64(30*time.Second) {
+		return
+	}
+	if u.failLogAt.CompareAndSwap(last, now) {
+		log.Printf(format, args...)
+	}
 }
 
 // exchangeStream 处理 tcp:// 与 tls://：同一套 2 字节长度前缀帧。
