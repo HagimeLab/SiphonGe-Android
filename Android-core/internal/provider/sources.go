@@ -15,6 +15,8 @@ type Sources struct {
 	GeoPath string       // geosite.dat 路径，空表示不可用
 	Rules   *RuleManager // rule-providers，nil 表示没有
 	Logf    func(string, ...any)
+	// SubRulesMap 对应配置里的 sub-rules:（SUB-RULE 规则引用），可为空
+	SubRulesMap map[string][]string
 
 	mu  sync.Mutex
 	geo *rule.GeoSite // 懒加载结果，nil 表示尚未加载或加载失败
@@ -147,6 +149,14 @@ func (s *Sources) Release() {
 	if g != nil {
 		g.Release()
 	}
+}
+
+// SubRules 满足 rule.SubRuleSource：把配置里的 sub-rules 交给规则引擎编译 SUB-RULE。
+func (s *Sources) SubRules() map[string][]string {
+	if s == nil {
+		return nil
+	}
+	return s.SubRulesMap
 }
 
 // 编译期断言：包装类必须满足 rule.Releaser，否则编译结束不会释放 geosite。
