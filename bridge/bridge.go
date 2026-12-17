@@ -57,10 +57,31 @@ var (
 	protect Protector
 	dnsAddr string
 	lastErr string
+	// runCfgPath 是当前运行内核实际加载的配置文件绝对路径。
+	// ImportConfig 只有在写入路径与它一致时才允许热重载——校验/探测用的临时文件
+	// （cacheDir/sub_probe_*.yaml）绝不能把正在运行的配置顶掉。
+	runCfgPath string
 
-	rtTuned  sync.Once
-	rtMemMB  int64 // tuneRuntime 定下的 GOMEMLIMIT（MB），仅用于日志
+	rtTuned sync.Once
+	rtMemMB int64 // tuneRuntime 定下的 GOMEMLIMIT（MB），仅用于日志
 )
+
+// samePath 判断两个路径是否指向同一个文件（尽量做绝对化 + 符号链接解析）。
+func samePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	abs := func(p string) string {
+		if q, err := filepath.Abs(p); err == nil {
+			p = q
+		}
+		if r, err := filepath.EvalSymlinks(p); err == nil {
+			p = r
+		}
+		return filepath.Clean(p)
+	}
+	return abs(a) == abs(b)
+}
 
 // tuneRuntime 一次性设置 Go 运行时的内存策略（移动端内存优先）。
 //
@@ -98,7 +119,7 @@ func tuneRuntime() {
 }
 
 // Version 供 UI 显示桥接层版本。
-func Version() string { return "0.4.0-core" }
+func Version() string { return "0.6.0-core" }
 
 // Init 注册 fd 保护回调与上游 DNS。可重复调用（换网后 DNS 会变）。
 func Init(p Protector, dnsUpstream string) {
@@ -146,6 +167,7 @@ func Start(cfgPath string, fd int32) error {
 	if inst != nil {
 		_ = inst.Close()
 		inst = nil
+		runCfgPath = ""
 	}
 
 	// 首次启动时设定 Go 运行时的内存策略（GOGC / 软内存上限）。
@@ -166,9 +188,15 @@ func Start(cfgPath string, fd int32) error {
 	started, err := core.Start(context.Background(), opts)
 	if err != nil {
 		lastErr = err.Error()
+		runCfgPath = ""
 		return err
 	}
 	inst = started
+	if p, aerr := filepath.Abs(cfgPath); aerr == nil {
+		runCfgPath = filepath.Clean(p)
+	} else {
+		runCfgPath = filepath.Clean(cfgPath)
+	}
 	lastErr = ""
 	// core.Start 已经把 log 接到 logbuf 了，这行会出现在 App 的「日志」页里，便于确认策略生效。
 	log.Printf("[内存] Go 运行时策略：GOGC=50，软上限=%dMB", rtMemMB)
@@ -213,6 +241,7 @@ func Stop() {
 	mu.Lock()
 	cur := inst
 	inst = nil
+	runCfgPath = ""
 	mu.Unlock()
 	if cur != nil {
 		_ = cur.Close()
@@ -279,7 +308,8 @@ func ReloadConfig() error {
 }
 
 // ImportConfig 导入配置或订阅（支持 http/https 订阅链接、Clash YAML、分享链接或 Base64 订阅文本），
-// 校验通过后原子写入 outPath；若内核正在运行则立即热重载。
+// 校验通过后原子写入 outPath；只有当 outPath 正是当前运行内核加载的配置文件时才热重载。
+// 探测/校验用的临时文件（如 cacheDir/sub_probe_*.yaml）只落盘、不触碰运行中的内核。
 func ImportConfig(raw string, outPath string) error {
 	text := strings.TrimSpace(raw)
 	if text == "" {
@@ -342,11 +372,14 @@ func ImportConfig(raw string, outPath string) error {
 
 	mu.Lock()
 	cur := inst
+	runningPath := runCfgPath
 	mu.Unlock()
-	if cur != nil {
+	if cur != nil && samePath(runningPath, outPath) {
 		if err := cur.Reload(outPath, true); err != nil {
 			return fmt.Errorf("配置已保存，但热重载失败: %w", err)
 		}
+	} else if cur != nil {
+		log.Printf("[配置] 已写入 %s（非运行配置，跳过热重载）", filepath.Base(outPath))
 	}
 	return nil
 }
