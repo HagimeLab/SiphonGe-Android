@@ -102,9 +102,12 @@ class SiphonVpnService : VpnService() {
         const val ACTION_START = "com.hagimelab.siphon.START"
         const val ACTION_STOP = "com.hagimelab.siphon.STOP"
         const val ACTION_RESET = "com.hagimelab.siphon.RESET"
+        /** 配置已热重载：让服务核对分应用代理是否变化并重置探活状态。 */
+        const val ACTION_RELOAD = "com.hagimelab.siphon.RELOAD"
         const val PREFS = "siphon_prefs"
         const val KEY_MODE = "route_mode"
         const val MSG_UNHEALTHY = "节点不可用 · 代理无响应，请检查节点或网络"
+        const val MSG_UNAUTHORIZED = "未授权 VPN，点开关重试"
 
         @Volatile
         var running: Boolean = false
@@ -113,6 +116,10 @@ class SiphonVpnService : VpnService() {
         @Volatile
         var lastError: String = ""
             private set
+
+        /** 手动测速进行中：壳层健康探活与 100ms 流量轮询暂让路，避免和测速抢上行。 */
+        @Volatile
+        var speedTestActive: Boolean = false
 
         fun configFile(filesDir: File): File = File(filesDir, "config.yaml")
 
@@ -150,6 +157,8 @@ rules:
     private var statsTask: ScheduledFuture<*>? = null
     @Volatile
     private var healthTask: ScheduledFuture<*>? = null
+    @Volatile
+    private var netSwitchTask: ScheduledFuture<*>? = null
     private var lastIfName: String? = null
     private var lastNetwork: Network? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
@@ -170,8 +179,12 @@ rules:
 
     private val reconcileQueued = AtomicBoolean(false)
 
-    /** 健康探活连续失败次数（仅 healthExec 线程读写）。 */
+    /** 健康探活连续失败次数（仅 healthExec 线程读写；重载/重启时重置）。 */
     private var healthFailures = 0
+
+    /** 当前 TUN 建立时应用的分应用代理签名（Bridge.tunPackages 原始 JSON），用于热重载后判断是否需要重建 TUN。 */
+    @Volatile
+    private var appliedPerAppSig = ""
 
     @Volatile
     private var unhealthy = false
@@ -246,6 +259,12 @@ rules:
                 scheduleReconcile()
             }
             ACTION_RESET -> runCatching { worker.execute { resetNetwork() } }
+            ACTION_RELOAD -> {
+                if (running && desired && !destroyed) {
+                    runCatching { worker.execute { handleConfigReload() } }
+                        .onFailure { Log.w(TAG, "reload schedule failed: ${it.message}") }
+                }
+            }
             else -> {
                 // 系统重启后 intent 可能为空；没有可恢复的运行态，直接收摊
                 desired = false
@@ -295,7 +314,7 @@ rules:
         }
         val pfd = establish()
         if (pfd == null) {
-            fail("establish() 返回 null（VPN 授权被撤销或系统拒绝）")
+            fail(MSG_UNAUTHORIZED)
             return
         }
         val fd = pfd.detachFd()
@@ -321,6 +340,7 @@ rules:
         }
 
         applySavedMode()
+        appliedPerAppSig = runCatching { Bridge.tunPackages(cfg.absolutePath) }.getOrDefault("")
 
         runGen++
         running = true
@@ -377,6 +397,7 @@ rules:
         lastError = ""
         unhealthy = false
         healthFailures = 0
+        appliedPerAppSig = ""
         lastIfName = null
         lastNetwork = null
         statWindow.clear()
@@ -448,10 +469,99 @@ rules:
                 running = false,
                 connecting = false,
                 desiredRunning = false,
-                message = "启动失败",
+                message = if (msg.startsWith("未授权")) "未授权 VPN" else "启动失败",
                 lastError = msg,
             )
         }
+    }
+
+    // ---------------- 配置热重载后的分应用代理核对（BUG-02） ----------------
+
+    /**
+     * 配置切换（订阅/设置）后由 UI 通过 ACTION_RELOAD 触发：
+     *  - 分应用代理名单发生变化：旧 VpnService.Builder 的 AllowedUids 会一直残留在系统 VPN 网络上，
+     *    只热重载内核配置不会更新系统的 UID 规则；必须关旧 TUN、按新配置重新 establish 并重启内核。
+     *  - 名单未变：热重载成功，重置健康探活状态（失败计数不跨订阅延续，并尽快重探）。
+     */
+    private fun handleConfigReload() {
+        if (!running || !desired || destroyed) return
+        val cfg = configFile(filesDir)
+        val nowSig = runCatching { Bridge.tunPackages(cfg.absolutePath) }.getOrDefault("")
+        if (nowSig != appliedPerAppSig) {
+            Log.i(TAG, "reload: per-app changed -> rebuild TUN")
+            rebuildTunnel()
+        } else {
+            runGen++
+            unhealthy = false
+            healthFailures = 0
+            VpnStateHolder.update { s ->
+                if (s.message == "节点不可用" || s.lastError == MSG_UNHEALTHY) s.copy(lastError = "", message = "运行中") else s
+            }
+            startHealthMonitor()
+            Log.i(TAG, "reload: config applied, health monitor reset")
+        }
+    }
+
+    /** 分应用代理变化时重建 TUN：关闭旧内核/fd → 用新 UID 名单重新 establish → 重启内核。 */
+    private fun rebuildTunnel() {
+        Log.i(TAG, "rebuildTunnel: begin")
+        stopHealthMonitor()
+        stopStatsPolling()
+        unwatchNetwork()
+        VpnStateHolder.update { it.copy(connecting = true, message = "正在应用分应用代理设置…") }
+        runCatching { startForeground(NOTI_ID, notification("正在应用分应用代理设置…")) }
+        runCatching { Bridge.stop() }
+        running = false
+        if (destroyed || !desired) return
+        val cfg = configFile(filesDir)
+        val pfd = establish()
+        if (pfd == null) {
+            fail(MSG_UNAUTHORIZED)
+            return
+        }
+        val fd = pfd.detachFd()
+        if (destroyed || !desired) {
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            return
+        }
+        val err = runCatching { Bridge.start(cfg.absolutePath, fd) }.exceptionOrNull()
+        if (err != null) {
+            fail("内核启动失败：${friendlyError(err)}")
+            return
+        }
+        applySavedMode()
+        appliedPerAppSig = runCatching { Bridge.tunPackages(cfg.absolutePath) }.getOrDefault("")
+        runGen++
+        running = true
+        lastError = ""
+        unhealthy = false
+        healthFailures = 0
+        statWindow.clear()
+        fastTick = 0L
+        notiTick = 0
+        lastNotiText = ""
+        statTick = 0L
+        VpnStateHolder.resetRates()
+        VpnStateHolder.update {
+            it.copy(
+                running = true,
+                connecting = false,
+                desiredRunning = true,
+                message = "运行中",
+                lastError = "",
+                upBytes = 0L,
+                downBytes = 0L,
+                activeConns = 0L,
+                downRate = 0L,
+                upRate = 0L,
+                tick = 0L,
+            )
+        }
+        runCatching { startForeground(NOTI_ID, notification("内核运行中")) }
+        startStatsPolling()
+        runCatching { watchNetwork() }
+        startHealthMonitor()
+        Log.i(TAG, "rebuildTunnel: done")
     }
 
     override fun onRevoke() {
@@ -475,6 +585,7 @@ rules:
         runCatching { worker.awaitTermination(4, TimeUnit.SECONDS) }
         healthExec.shutdownNow()
         statExec.shutdownNow()
+        speedTestActive = false
         runCatching { Bridge.stop() }
         running = false
         VpnStateHolder.resetRates()
@@ -571,8 +682,25 @@ private fun applyPerApp(builder: Builder) {
 
     private fun currentNetworkInfo(): Pair<Network?, String?> {
         val cm = getSystemService(ConnectivityManager::class.java)
-        val net = cm.activeNetwork ?: return null to null
-        return net to cm.getLinkProperties(net)?.interfaceName
+        fun info(net: Network?): Pair<Network?, String?> {
+            if (net == null) return null to null
+            return net to cm.getLinkProperties(net)?.interfaceName
+        }
+        val active = cm.activeNetwork
+        if (active != null) {
+            val caps = cm.getNetworkCapabilities(active)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) != true) {
+                return info(active)
+            }
+            // VPN 起来后 activeNetwork 会变成自己的 tun0；从全部网络中挑一个
+            // 非 VPN 的物理网络，否则 lastIfName 被记成 "tun0"，系统回调一到就误判换网。
+        }
+        val physical = cm.allNetworks.firstOrNull { n ->
+            val c = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
+            c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                !c.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+        }
+        return info(physical)
     }
 
     private fun watchNetwork() {
@@ -581,8 +709,12 @@ private fun applyPerApp(builder: Builder) {
         lastIfName = ifName
 
         val cm = getSystemService(ConnectivityManager::class.java)
+        // 对齐 v2rayNG：只用 requestNetwork 监听一个非受限物理网络，避免
+        // registerNetworkCallback 把 Wi-Fi 与蜂窝副网络同时上报，导致副网络
+        // onAvailable 误触发换 fd/清 DNS、把正在用的连接打断。
         val req = NetworkRequest.Builder()
             .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED)
             .build()
 
         var ignoreInitial = true
@@ -601,18 +733,19 @@ private fun applyPerApp(builder: Builder) {
                 lastIfName = name
                 // 底层网卡变了立刻同步给系统（回调线程直接调即可，不必排到 worker）
                 applyUnderlying(network)
-                runCatching {
-                    worker.execute {
-                        if (!running || !desired || destroyed) return@execute
-                        // 网卡切换时更新内核上游 DNS
-                        Bridge.init(protector, upstreamDns())
-                        if (name == null || name == oldIfName) {
-                            resetNetwork()
-                        } else {
-                            replaceFd(name)
-                        }
+                // 蜂窝↔Wi-Fi 是先连后断的交接，回调可能在 1 秒内连续触发两次；
+                // 与 v2rayNG 一样做 1s 去抖，只执行最后一次且仍然有效的换网动作。
+                netSwitchTask?.cancel(false)
+                netSwitchTask = worker.schedule({
+                    if (!running || !desired || destroyed) return@schedule
+                    if (network != lastNetwork) return@schedule
+                    Bridge.init(protector, upstreamDns())
+                    if (name == null || name == oldIfName) {
+                        resetNetwork()
+                    } else {
+                        replaceFd(name)
                     }
-                }
+                }, 1000L, TimeUnit.MILLISECONDS)
             }
 
             override fun onLost(network: Network) {
@@ -627,10 +760,15 @@ private fun applyPerApp(builder: Builder) {
             }
         }
         netCallback = cb
-        cm.registerNetworkCallback(req, cb)
+        runCatching { cm.requestNetwork(req, cb) }.onFailure { e ->
+            Log.w(TAG, "requestNetwork failed, fallback to registerNetworkCallback", e)
+            runCatching { cm.registerNetworkCallback(req, cb) }
+        }
     }
 
     private fun unwatchNetwork() {
+        netSwitchTask?.cancel(false)
+        netSwitchTask = null
         netCallback?.let {
             runCatching { getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(it) }
         }
@@ -666,34 +804,57 @@ private fun applyPerApp(builder: Builder) {
     }
 
     // ---------------- 健康探活（P1-1：不再静默假连接） ----------------
+    // 调度策略（BUG-04）：首探 2s；健康时 15s 一次（省电）；
+    // 第一次失败后 2s 内立刻复探确认（死节点 ~4~6s 内变「节点不可用」，不再等 30s 周期）；
+    // 连续第二次失败触发真实出口 failover，之后每 5s 复探便于快速恢复（切回可用订阅后 ≤5s 恢复）。
 
     private fun startHealthMonitor() {
         stopHealthMonitor()
         val gen = runGen
-        healthTask = healthExec.scheduleWithFixedDelay({
-            if (!running || !desired || destroyed || gen != runGen) return@scheduleWithFixedDelay
-            val ok = probeHealth()
-            if (!running || !desired || destroyed || gen != runGen) return@scheduleWithFixedDelay
+        healthFailures = 0
+        scheduleHealthProbe(gen, 2000L)
+    }
+
+    private fun scheduleHealthProbe(gen: Long, delayMs: Long) {
+        healthTask = healthExec.schedule({
+            if (!running || !desired || destroyed || gen != runGen) return@schedule
+            // 手动测速期间不抢上行：0.5s 后再查，测速结束立刻恢复常规节奏
+            if (speedTestActive) {
+                scheduleHealthProbe(gen, 500L)
+                return@schedule
+            }
+            val (ok, group) = probeHealth()
+            if (!running || !desired || destroyed || gen != runGen) return@schedule
+            var nextDelay = 15000L
             if (ok) {
                 if (healthFailures > 0 || unhealthy) Log.i(TAG, "health recovered")
                 healthFailures = 0
                 if (unhealthy) {
                     unhealthy = false
                     VpnStateHolder.update { s ->
-                        if (s.message == "节点不可用") s.copy(lastError = "", message = "运行中") else s
+                        if (s.lastError == MSG_UNHEALTHY || s.message == "节点不可用") s.copy(lastError = "", message = "运行中") else s
                     }
                 }
             } else {
                 healthFailures++
-                Log.w(TAG, "health probe failed ($healthFailures)")
+                Log.w(TAG, "health probe failed ($healthFailures) group=$group")
+                if (healthFailures == 2 && group.isNotBlank()) {
+                    val moved = runCatching { Bridge.failoverGroup(group) }.getOrDefault("")
+                    if (moved.isNotBlank()) {
+                        Log.i(TAG, "health failover: $group -> $moved")
+                        lastNotiText = ""
+                    }
+                }
                 if (healthFailures >= 2 && !unhealthy) {
                     unhealthy = true
                     VpnStateHolder.update { it.copy(lastError = MSG_UNHEALTHY, message = "节点不可用") }
                     updateNotification(MSG_UNHEALTHY)
                     lastNotiText = MSG_UNHEALTHY
                 }
+                nextDelay = if (healthFailures < 2) 2000L else 5000L
             }
-        }, 5, 30, TimeUnit.SECONDS)
+            scheduleHealthProbe(gen, nextDelay)
+        }, delayMs, TimeUnit.MILLISECONDS)
     }
 
     private fun stopHealthMonitor() {
@@ -701,14 +862,16 @@ private fun applyPerApp(builder: Builder) {
         healthTask = null
     }
 
-    /** 走当前策略组的第一组做一次真实出口探测；返回 true 表示代理链路可用。 */
-    private fun probeHealth(): Boolean {
-        val group = runCatching {
-            val arr = JSONArray(Bridge.proxiesJSON())
-            if (arr.length() > 0) arr.getJSONObject(0).optString("name") else ""
-        }.getOrDefault("")
-        val raw = runCatching { Bridge.egressJSON(group, 6000) }.getOrNull() ?: return false
-        return runCatching { !JSONObject(raw).has("error") }.getOrDefault(false)
+    private fun currentGroupName(): String = runCatching {
+        val arr = JSONArray(Bridge.proxiesJSON())
+        if (arr.length() > 0) arr.getJSONObject(0).optString("name") else ""
+    }.getOrDefault("")
+
+    /** 走当前策略组做一次真实 HTTPS 204 探测；返回 (是否可用, 分组名)。 */
+    private fun probeHealth(): Pair<Boolean, String> {
+        val group = currentGroupName()
+        val ok = runCatching { Bridge.probeHealth(group, 6000) }.getOrDefault(false)
+        return ok to group
     }
 
     // ---------------- 流量轮询 ----------------
@@ -720,6 +883,11 @@ private fun applyPerApp(builder: Builder) {
         // 否则 28 个采样点只能覆盖 2.8 秒，曲线会挤成一团。
         statsTask = statExec.scheduleAtFixedRate({
             if (!running || destroyed) return@scheduleAtFixedRate
+            // 测速期间暂停流量轮询（JNI 调用 + 统计），把 CPU/上行让给测速
+            if (speedTestActive) {
+                statWindow.clear()
+                return@scheduleAtFixedRate
+            }
             runCatching {
                 val obj = JSONObject(Bridge.trafficJSON())
                 val up = obj.optLong("up", 0L)

@@ -71,7 +71,7 @@ object SubscriptionStore {
     private const val DIR = "subscriptions"
     private const val INDEX = "index.json"
     private const val KEY_ACTIVE = "active_subscription"
-    private const val DEFAULT_UA = "SiphonGe/0.6.0 (Android)"
+    private const val DEFAULT_UA = "SiphonGe/0.6.2 (Android)"
 
     private fun dir(ctx: Context): File = File(ctx.filesDir, DIR).apply { if (!exists()) mkdirs() }
 

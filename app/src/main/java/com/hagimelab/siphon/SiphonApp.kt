@@ -203,15 +203,15 @@ data class ProxyGroupUi(
 private data class SpeedReport(val total: Int, val ok: Int, val best: Long)
 
 /**
- * 节点测速的探测目标（按顺序回退）：URL 与超时。
+ * 节点测速的探测目标（按顺序回退）：URL 与超时，与 v2rayNG 的 DELAY_TEST_URL 对齐。
  *
- * 首选全球可达的 gstatic 204：海外节点不用再绕回国内，测出的延迟更接近真实值；
- * 失败再回退到国内可达的 miui 204，避免屏蔽 gstatic 的线路被统一误判成超时。
- * 注意旧版用 cp.cloudflare.com 有过直连/部分线路不通的问题，不再使用。
+ * 统一用 HTTPS 443：此前用明文 80 端口，校园网/部分节点会劫持、RST 或丢弃 80，
+ * 正常节点也会被误判超时；TLS 443 与 v2rayNG 一致，可用性和数值都更可信。
+ * 首选 gstatic 204（v2rayNG 默认），失败再回退 Google 204。
  */
 private val SPEED_TARGET_URLS = listOf(
-    "http://www.gstatic.com/generate_204" to 3500,
-    "http://connect.rom.miui.com/generate_204" to 2000,
+    "https://www.gstatic.com/generate_204" to 5000,
+    "https://www.google.com/generate_204" to 3500,
 )
 
 /** 直连/拒绝这类成员不参与测速，不能被算进「待测」，否则会一直停在「测速中」。 */
@@ -570,6 +570,7 @@ fun SiphonApp(
                         }
                         if (stateRef.value.running) {
                             withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() } }
+                            notifyServiceReload(context)
                         }
                         refreshSummary()
                         groups = withContext(Dispatchers.IO) {
@@ -644,6 +645,7 @@ fun SiphonApp(
         speedToken++
         // 先让 Go 侧取消在飞拨号的 ctx：阻塞的 native 调用本身没法被 Job.cancel 打断
         runCatching { Bridge.cancelSpeedTest() }
+        SiphonVpnService.speedTestActive = false
         speedJob?.cancel()
         speedJob = null
         testing = null
@@ -666,15 +668,15 @@ fun SiphonApp(
         val token = speedToken + 1
         speedToken = token
         speedJob = scope.launch {
-            // 测速期间暂停内核周期健康检查：16 路并发健康探测 + 测速会把手机上行打满，
+            // 测速期间暂停内核周期健康检查与壳层健康/流量轮询：后台探测会抢手机上行，
             // 正常节点也会被挤成超时（Go 侧计数式暂停，结束时必须恢复）
+            SiphonVpnService.speedTestActive = true
             runCatching { Bridge.beginSpeedTest() }
             try {
-                // 每个节点单独超时（Go 侧整个探测共用一个 deadline），并发 12 路：
-                // 死节点最多占 ~5 秒（gstatic 2.8s + miui 2.2s），不再 5s Dial + 5s 读。
-                // 并发 6 路（对齐 v2rayNG 的测试节奏）：12/16 路并发 TLS 握手在手机热点/蜂窝网上
-                // 会把上行小包队列打满，正常节点也会被测成 1~3s 甚至超时；6 路既够快又不会互相挤。
-                val sem = java.util.concurrent.Semaphore(6)
+                // 每个节点单独超时（Go 侧整个探测共用一个 deadline）。
+                // 并发 16 路对齐 v2rayNG 默认值：Go 侧已加 1s TCP 预检，死节点不再占满超时，
+                // 16 路在保证测速总时长的同时不会像旧版那样被死节点拖到几十秒。
+                val sem = java.util.concurrent.Semaphore(16)
                 val results = coroutineScope {
                     targets.map { m ->
                         async(Dispatchers.IO) {
@@ -722,6 +724,7 @@ fun SiphonApp(
                 refreshGroups()
             } finally {
                 runCatching { Bridge.endSpeedTest() }
+                SiphonVpnService.speedTestActive = false
                 if (speedToken == token) {
                     testing = null
                     speedJob = null
@@ -766,6 +769,7 @@ fun SiphonApp(
                     reloadErr = withContext(Dispatchers.IO) {
                         runCatching { Bridge.reloadConfig() }.exceptionOrNull()
                     }
+                    if (reloadErr == null) notifyServiceReload(context)
                     groups = withContext(Dispatchers.IO) {
                         runCatching { parseGroups(Bridge.proxiesJSON()) }.getOrDefault(emptyList())
                     }
@@ -865,6 +869,10 @@ fun SiphonApp(
                                 importSeed = ""
                                 importKind = SubscriptionStore.KIND_LOCAL
                             },
+                            onImportText = {
+                                importSeed = ""
+                                importKind = IMPORT_KIND_TEXT
+                            },
                             onImportQr = { qrOpen = true },
                             onOpenNodes = { nodeSheetOpen = true },
                             onSelectMember = { member ->
@@ -888,7 +896,10 @@ fun SiphonApp(
                                 scope.launch {
                                     val err = withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() }.exceptionOrNull() }
                                     toast = if (err == null) "配置已热重载" else "重载失败：${friendlyError(err)}"
-                                    if (err == null) { refreshSummary(); refreshGroups() }
+                                    if (err == null) {
+                                        notifyServiceReload(context)
+                                        refreshSummary(); refreshGroups()
+                                    }
                                 }
                             },
                             onRequestDisconnect = {
@@ -960,6 +971,7 @@ fun SiphonApp(
                         } else {
                             val reloadErr = if (state.running) {
                                 withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() }.exceptionOrNull() }
+                                    .also { if (it == null) notifyServiceReload(context) }
                             } else null
                             toast = when {
                                 !state.running -> "已切换到 ${sub.name}，连接后生效"
@@ -1487,6 +1499,7 @@ private fun OverviewScreen(
     onOpenSubs: () -> Unit,
     onImportRemote: () -> Unit,
     onImportLocal: () -> Unit,
+    onImportText: () -> Unit,
     onImportQr: () -> Unit,
     onOpenNodes: () -> Unit,
     onSelectMember: (ProxyMemberUi) -> Unit,
@@ -1519,6 +1532,7 @@ private fun OverviewScreen(
                     subtitle = "${counts.proxies} 节点 · ${modeLabels.getOrNull(modeIndex) ?: "规则"}模式",
                     onImportRemote = onImportRemote,
                     onImportLocal = onImportLocal,
+                    onImportText = onImportText,
                     onImportQr = onImportQr,
                 )
             }
@@ -1535,6 +1549,11 @@ private fun OverviewScreen(
                         egressLoading = egressLoading,
                         onRetryEgress = onRetryEgress,
                         onToggle = onToggle,
+                        directMode = state.running && (
+                            activeNode.equals("DIRECT", ignoreCase = true) ||
+                                activeNode == "直连" ||
+                                activeMember?.type?.lowercase(Locale.US) == "direct"
+                            ),
                     )
                 }
             }
@@ -1572,6 +1591,7 @@ private fun OverviewTopBar(
     subtitle: String,
     onImportRemote: () -> Unit,
     onImportLocal: () -> Unit,
+    onImportText: () -> Unit,
     onImportQr: () -> Unit,
 ) {
     var menuOpen by remember { mutableStateOf(false) }
@@ -1640,6 +1660,10 @@ private fun OverviewTopBar(
                         menuOpen = false
                         onImportLocal()
                     }
+                    ImportMenuItem(IconKind.Copy, "粘贴文本", "YAML / 分享链接 / Base64") {
+                        menuOpen = false
+                        onImportText()
+                    }
                     ImportMenuItem(IconKind.QrCode, "扫码导入", "扫订阅二维码") {
                         menuOpen = false
                         onImportQr()
@@ -1691,14 +1715,17 @@ private fun HeroCard(
     egressLoading: Boolean,
     onRetryEgress: () -> Unit,
     onToggle: () -> Unit,
+    directMode: Boolean = false,
 ) {
     val connected = state.running
     val connecting = state.connecting
     val stopping = connected && !state.desiredRunning && !connecting
     // 开关跟随「用户意图」：点下断开立刻回弹，不再等内核慢吞吞吐完最后一口气
     val switchOn = state.desiredRunning || connecting
+    val unauthorized = !connected && !connecting && state.lastError.startsWith("未授权")
     val statusText = when {
         connecting -> "连接中"
+        unauthorized -> "未授权 VPN"
         connected && state.lastError.isNotBlank() -> "连接异常"
         stopping -> "正在断开"
         connected -> "已连接"
@@ -1821,8 +1848,12 @@ private fun HeroCard(
                     if (!connected && !connecting) {
                         Spacer(Modifier.height(2.dp))
                         Text(
-                            if (state.lastError.isNotBlank()) "隧道未建立" else "流量直连中 · 点开关接管",
-                            style = metaStyle(Text3),
+                            when {
+                                unauthorized -> "点开关重试并允许 VPN 授权"
+                                state.lastError.isNotBlank() -> "隧道未建立"
+                                else -> "流量直连中 · 点开关接管"
+                            },
+                            style = metaStyle(if (unauthorized) Amber else Text3),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -1934,7 +1965,7 @@ private fun HeroCard(
                 exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = EaseOut)),
             ) {
                 Column {
-                    EgressBlock(egress, egressLoading, onRetryEgress)
+                    EgressBlock(egress, egressLoading, onRetryEgress, directMode)
                     Spacer(Modifier.height(16.dp))
                 }
             }
@@ -2011,7 +2042,7 @@ private fun RateRow(connected: Boolean) {
 }
 
 @Composable
-private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit) {
+private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit, directMode: Boolean = false) {
     val purity = info?.purity ?: 0
     val purityColor = when {
         info == null -> Text3
@@ -2056,12 +2087,12 @@ private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit
                     maxLines = 1,
                 )
             } else if (!loading) {
-                Text("点此重试", style = metaStyle(Text3))
+                Text(if (directMode) "直连模式" else "点此重试", style = metaStyle(Text3))
             }
         }
         Spacer(Modifier.height(7.dp))
         Text(
-            info?.ip ?: if (loading) "正在查询出口地址…" else "查询失败 · 出口未响应",
+            info?.ip ?: if (loading) "正在查询出口地址…" else if (directMode) "直连（未检测）" else "查询失败 · 出口未响应",
             style = dataStyle(19, if (info == null) Text3 else TextMain, FontWeight.Medium),
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
@@ -3456,16 +3487,27 @@ private fun PrivacyOverlay(onDismiss: () -> Unit) {
                 Spacer(Modifier.height(10.dp))
                 Column(
                     Modifier
-                        .heightIn(max = 360.dp)
+                        .heightIn(max = 430.dp)
                         .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("SiphonGe 是一款本地代理客户端，不设账号体系，也不向开发者或任何第三方上传浏览记录、流量内容或设备标识。", style = bodyStyle(Text2))
-                    Text("1. 本地存储：订阅配置、订阅链接与节点凭据使用 Android Keystore 生成的 AES-256-GCM 密钥加密后保存在应用私有目录；网关配置仅在隧道运行期间解密给内核读取，断开即清理。卸载应用会同时删除这些数据。", style = bodyStyle(Text2))
-                    Text("2. 网络访问：仅在你主动添加/刷新订阅时访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔执行。", style = bodyStyle(Text2))
-                    Text("3. 第三方 SDK：\n· AndroidX / Jetpack Compose（界面）\n· HttpURLConnection / 系统网络栈（订阅拉取）\n· Google ML Kit / ZXing（仅扫描二维码时调用相机，本地识别，不上传图片）\n· Go 内核（仓库内自研代码，随 APK 打包，无统计上报）", style = bodyStyle(Text2))
-                    Text("4. 权限说明：网络与 VPN 权限用于建立隧道；相机权限仅用于扫码导入；通知权限仅用于常驻运行状态展示。", style = bodyStyle(Text2))
-                    Text("5. 截屏保护：应用窗口启用了 FLAG_SECURE，系统截屏与最近任务预览不会显示节点与订阅信息。", style = bodyStyle(Text2))
+                    Text("生效版本：v0.6.2（2026-12-17）", style = metaStyle(Text3))
+                    Text("SiphonGe 是一款本地运行的个人代理客户端。我们不设账号体系，不收集、不上传、不共享你的浏览记录、代理流量内容、通讯录、位置或设备标识。", style = bodyStyle(Text2))
+
+                    Text("1. 本地存储与加密", style = bodyMedium(TextMain))
+                    Text("· 订阅配置、节点凭据、订阅链接与自定义 UA 均保存在应用私有目录；自 v0.5.1 起订阅文件与索引中的订阅链接使用 Android Keystore 生成的 AES-256-GCM 密钥加密落盘（密文格式 SPG1），密钥不可导出，卸载应用即销毁。\n· 内核读取的网关配置 config.yaml 仅在隧道运行期间由加密保险库解密生成，断开或销毁服务时立即删除；校验订阅的临时文件同样加密暂存并在完成后清理。\n· 应用已关闭系统备份（allowBackup=false），并启用 FLAG_SECURE 防止截屏与最近任务缩略图泄露节点信息。\n· 诊断日志不记录订阅链接、节点凭据或 UA 原文：导入日志仅输出脱敏后的 scheme://host 与长度。", style = bodyStyle(Text2))
+
+                    Text("2. 网络访问", style = bodyMedium(TextMain))
+                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。", style = bodyStyle(Text2))
+
+                    Text("3. 权限说明", style = bodyMedium(TextMain))
+                    Text("· INTERNET / ACCESS_NETWORK_STATE：建立代理连接、读取订阅、监听网络切换\n· FOREGROUND_SERVICE / FOREGROUND_SERVICE_SPECIAL_USE：保持 VPN 隧道运行并展示常驻通知\n· POST_NOTIFICATIONS：展示运行状态与速率通知\n· CAMERA：仅在你主动使用「扫码导入」时打开相机，二维码在本地识别，不上传图片\n· BIND_VPN_SERVICE：Android 系统 VPN 服务声明\n应用未申请位置、通讯录、短信、通话记录、存储读取等与功能无关的权限。", style = bodyStyle(Text2))
+
+                    Text("4. 第三方组件清单", style = bodyMedium(TextMain))
+                    Text("· AndroidX / Jetpack Compose / Material3：界面渲染（本地库，无统计上报）\n· HttpURLConnection / Android 系统网络栈：订阅拉取与 HTTP 请求（未引入 OkHttp 等第三方网络库）\n· Google ML Kit Barcode Scanning / ZXing：二维码识别（仅扫码时在本地运行；ML Kit 以打包模型方式随 APK 分发，不向 Google 上传图像）\n· CameraX：相机预览与帧分析（仅扫码时启用）\n· Go 内核（SiphonGe Android-core）：仓库内自研代码，随 APK 打包，不包含任何统计、崩溃上报或广告 SDK", style = bodyStyle(Text2))
+
+                    Text("5. 你的权利与变更", style = bodyMedium(TextMain))
+                    Text("· 所有订阅与配置可在应用内「订阅」面板逐条删除；卸载应用会清除全部本地数据。删除订阅后对应的加密文件与索引记录会被立即移除；如删除的是当前激活订阅，运行中的隧道在断开后不再保留任何明文配置。\n· 隐私政策如有实质变更，会随版本更新在本文件及应用内「设置 → 关于 → 隐私政策」中公示。", style = bodyStyle(Text2))
                 }
                 Spacer(Modifier.height(16.dp))
                 Box(
@@ -4073,7 +4115,6 @@ private fun NodePickerSheet(
         }
     }
     val isTesting = group != null && testing == group.name
-    val canSearch = (group?.members?.size ?: 0) > 6
     val dragY = remember { mutableFloatStateOf(0f) }
     var sheetH by remember { mutableFloatStateOf(1f) }
 
@@ -4162,15 +4203,11 @@ private fun NodePickerSheet(
                 }
                 }
 
-                if (canSearch) {
-                    Box(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
-                        SearchField(query) { query = it }
-                    }
-                } else {
-                    Spacer(Modifier.height(12.dp))
+                Box(Modifier.padding(horizontal = 20.dp, vertical = 12.dp)) {
+                    SearchField(query) { query = it }
                 }
 
-                if (groups.size > 1) {
+                if (groups.isNotEmpty()) {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 20.dp),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -4379,14 +4416,48 @@ private fun SubRow(
     }
 }
 
-private val YAML_MIMES = arrayOf(
-    "application/octet-stream",
-    "text/plain",
-    "application/x-yaml",
-    "application/yaml",
-    "text/yaml",
-    "text/x-yaml",
-)
+private const val IMPORT_KIND_TEXT = "text"
+
+/** 选择器放宽到 * / *：部分 Android 11 设备上 .yaml 没有映射到已知 MIME，按 yaml 列表过滤会导致
+ *  Downloads 里的 local_sample.yaml 显示「无任何文件」；内容仍由 probeText 校验。 */
+private val YAML_MIMES = arrayOf("*/*")
+
+private fun isHttpUrl(raw: String): Boolean {
+    val t = raw.trim()
+    return t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)
+}
+
+/** 判断一段文本是不是 Clash YAML / 分享链接 / Base64 订阅文本（用于导入入口与剪贴板识别）。 */
+private fun looksLikeSubText(raw: String): Boolean {
+    val t = raw.trim()
+    if (t.isEmpty()) return false
+    if (t.contains("proxies:") || t.contains("proxy-groups:")) return true
+    val lower = t.lowercase(Locale.US)
+    if (listOf("vless://", "vmess://", "trojan://", "ss://", "hysteria2://", "hy2://").any { lower.startsWith(it) }) return true
+    // Base64 订阅文本：允许换行/空白，解码后应能看出分享链接或 Clash 关键字
+    val compact = t.filter { it.isLetterOrDigit() || it == '+' || it == '/' || it == '=' || it == '-' || it == '_' }
+    if (compact.length >= 16 && compact.length * 10 >= t.length * 8) {
+        val decoded = runCatching {
+            val norm = compact.replace('-', '+').replace('_', '/')
+            val pad = (4 - norm.length % 4) % 4
+            String(android.util.Base64.decode(norm + "=".repeat(pad), 0), Charsets.UTF_8)
+        }.getOrNull()
+        if (decoded != null) {
+            val d = decoded.lowercase(Locale.US)
+            if (d.contains("://") || d.contains("proxies:") || d.contains("proxy-groups:")) return true
+        }
+    }
+    return false
+}
+
+/** 配置热重载后通知 VpnService：核对分应用代理是否变化（变化则重建 TUN）、重置健康探活。 */
+private fun notifyServiceReload(context: Context) {
+    runCatching {
+        context.startService(
+            Intent(context, SiphonVpnService::class.java).setAction(SiphonVpnService.ACTION_RELOAD)
+        )
+    }.onFailure { Log.w("SiphonReload", "notify service reload failed: ${it.message}") }
+}
 
 @Composable
 private fun ImportSheet(
@@ -4402,10 +4473,15 @@ private fun ImportSheet(
 
     var kind by remember {
         mutableStateOf(
-            if (initialKind == SubscriptionStore.KIND_LOCAL) SubscriptionStore.KIND_LOCAL
-            else SubscriptionStore.KIND_REMOTE
+            when (initialKind) {
+                SubscriptionStore.KIND_LOCAL -> SubscriptionStore.KIND_LOCAL
+                IMPORT_KIND_TEXT -> IMPORT_KIND_TEXT
+                else -> SubscriptionStore.KIND_REMOTE
+            }
         )
     }
+    var textImport by remember { mutableStateOf(if (initialKind == IMPORT_KIND_TEXT) seedUrl else "") }
+    var pendingSwitch by remember { mutableStateOf<Subscription?>(null) }
     var name by remember { mutableStateOf(if (seedUrl.isNotBlank()) SubscriptionStore.nameOfUrl(seedUrl, 1) else "") }
     var desc by remember { mutableStateOf("") }
     var url by remember { mutableStateOf(seedUrl) }
@@ -4456,25 +4532,57 @@ private fun ImportSheet(
         }
         val mins = interval.trim().toIntOrNull()
         if (mins == null) return fail("更新间隔要填数字（分钟）")
-        if (kind == SubscriptionStore.KIND_REMOTE) {
-            if (url.isBlank()) return fail("请填写订阅链接")
-            if (!url.trim().startsWith("http://") && !url.trim().startsWith("https://")) {
-                return fail("链接需要以 http:// 或 https:// 开头")
+        when (kind) {
+            SubscriptionStore.KIND_REMOTE -> {
+                val raw = url.trim()
+                if (raw.isBlank()) return fail("请填写订阅链接，或切到「粘贴文本」粘贴 YAML / 分享链接 / Base64")
+                if (!isHttpUrl(raw) && !looksLikeSubText(raw)) {
+                    return fail("链接需要以 http:// 或 https:// 开头；分享链接 / Base64 请用「粘贴文本」导入")
+                }
             }
-        } else if (pickedUri == null) {
-            return fail("请选择 .yaml 文件")
+            IMPORT_KIND_TEXT -> {
+                if (textImport.isBlank()) return fail("请粘贴 Clash YAML、分享链接（vless:// 等）或 Base64 订阅文本")
+            }
+            else -> if (pickedUri == null) return fail("请选择 .yaml 文件")
         }
         return true
     }
 
-    fun finish() {
+    fun finish(message: String? = null) {
         scope.launch {
-            if (running) withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() } }
             status = ""
             statusError = false
             done = true
+            pendingSwitch = null
             delay(780)
-            onDone(if (running) "已导入并热重载" else "已保存，连接后生效")
+            onDone(message ?: if (running) "已导入并切换生效" else "已导入到订阅库，连接后生效")
+        }
+    }
+
+    fun switchPending(sub: Subscription) {
+        busy = true
+        status = "正在切换订阅并热重载…"
+        statusError = false
+        scope.launch {
+            val err = withContext(Dispatchers.IO) {
+                runCatching {
+                    if (!SubscriptionStore.activate(context, sub, configFile, materialize = true)) {
+                        throw IllegalStateException("订阅文件缺失或无法解密")
+                    }
+                    if (running) {
+                        Bridge.reloadConfig()
+                        notifyServiceReload(context)
+                    }
+                }.exceptionOrNull()
+            }
+            busy = false
+            if (err != null) {
+                Log.w("SiphonImport", "switch pending failed: ${err.javaClass.simpleName}")
+                status = friendlyError(err)
+                statusError = true
+            } else {
+                finish("已切换到「${sub.name}」并热重载")
+            }
         }
     }
 
@@ -4488,24 +4596,47 @@ private fun ImportSheet(
         if (!validate()) return
         busy = true
         statusError = false
-        status = if (kind == SubscriptionStore.KIND_REMOTE) "正在拉取订阅…" else "正在解析文件…"
+        status = when (kind) {
+            SubscriptionStore.KIND_REMOTE -> if (isHttpUrl(url)) "正在拉取订阅…" else "正在解析粘贴内容…"
+            IMPORT_KIND_TEXT -> "正在解析粘贴内容…"
+            else -> "正在解析文件…"
+        }
         scope.launch {
+            var imported: Subscription? = null
+            var needsConfirm = false
+            var activatedNow = false
             val err = withContext(Dispatchers.IO) {
                 runCatching {
+                    val hadActive = SubscriptionStore.activeId(context).isNotBlank()
+                    val rawUrl = url.trim()
+                    val remoteHttp = kind == SubscriptionStore.KIND_REMOTE && isHttpUrl(rawUrl)
+                    val pastedText = when {
+                        kind == IMPORT_KIND_TEXT -> textImport.trim()
+                        kind == SubscriptionStore.KIND_REMOTE && !remoteHttp -> rawUrl
+                        else -> ""
+                    }
+                    val sourceKind = if (remoteHttp) SubscriptionStore.KIND_REMOTE else SubscriptionStore.KIND_LOCAL
                     // 名称/描述留空时给出合理默认值（P2-3）
                     val finalName = name.trim().ifBlank {
-                        if (kind == SubscriptionStore.KIND_REMOTE) SubscriptionStore.nameOfUrl(url, 1)
-                        else pickedName.substringBeforeLast('.').ifBlank { "本地配置" }
+                        when {
+                            remoteHttp -> SubscriptionStore.nameOfUrl(rawUrl, 1)
+                            kind == SubscriptionStore.KIND_REMOTE || kind == IMPORT_KIND_TEXT -> "粘贴订阅"
+                            else -> pickedName.substringBeforeLast('.').ifBlank { "本地配置" }
+                        }
                     }
                     val finalDesc = desc.trim().ifBlank {
-                        if (kind == SubscriptionStore.KIND_REMOTE) "订阅配置" else "本地配置"
+                        if (remoteHttp) "订阅配置" else "本地/粘贴配置"
                     }
-                    val probe = if (kind == SubscriptionStore.KIND_REMOTE) {
-                        SubscriptionStore.probeRemote(context, url.trim(), ua.trim())
+                    val probe = if (remoteHttp) {
+                        SubscriptionStore.probeRemote(context, rawUrl, ua.trim())
                     } else {
-                        val text = context.contentResolver.openInputStream(pickedUri!!)
-                            ?.bufferedReader()?.use { it.readText() }
-                            ?: throw IllegalStateException("读不到这个文件")
+                        val text = if (pastedText.isNotEmpty()) {
+                            pastedText
+                        } else {
+                            context.contentResolver.openInputStream(pickedUri!!)
+                                ?.bufferedReader()?.use { it.readText() }
+                                ?: throw IllegalStateException("读不到这个文件")
+                        }
                         SubscriptionStore.probeText(context, text)
                     }
                     val sub = SubscriptionStore.commit(
@@ -4514,17 +4645,28 @@ private fun ImportSheet(
                         SubMeta(
                             name = finalName,
                             desc = finalDesc,
-                            kind = if (kind == SubscriptionStore.KIND_REMOTE) {
-                                SubscriptionStore.KIND_REMOTE
-                            } else {
-                                SubscriptionStore.KIND_LOCAL
-                            },
-                            url = if (kind == SubscriptionStore.KIND_REMOTE) url.trim() else "",
-                            ua = if (kind == SubscriptionStore.KIND_REMOTE) ua.trim() else "",
+                            kind = sourceKind,
+                            url = if (remoteHttp) rawUrl else "",
+                            ua = if (remoteHttp) ua.trim() else "",
                             intervalMin = interval.trim().toIntOrNull() ?: 0,
                         ),
                     )
-                    SubscriptionStore.activate(context, sub, configFile, materialize = running)
+                    imported = sub
+                    // BUG-01：已有激活订阅且隧道运行中时，新导入只写保险库并询问是否切换，
+                    // 绝不自动 activate / 热重载，避免打断当前代理流量。
+                    if (running && hadActive) {
+                        needsConfirm = true
+                    } else {
+                        if (!SubscriptionStore.activate(context, sub, configFile, materialize = running)) {
+                            throw IllegalStateException("订阅文件缺失或无法解密")
+                        }
+                        if (running) {
+                            Bridge.reloadConfig()
+                            notifyServiceReload(context)
+                            activatedNow = true
+                        }
+                    }
+                    sub
                 }.exceptionOrNull()
             }
             busy = false
@@ -4532,24 +4674,73 @@ private fun ImportSheet(
                 Log.w("SiphonImport", "import failed: ${err.javaClass.simpleName}")
                 status = friendlyError(err)
                 statusError = true
+            } else if (needsConfirm) {
+                val sub = imported
+                pendingSwitch = sub
+                status = "已导入到订阅库，是否切换到这份订阅？"
+                statusError = false
+                Log.i("SiphonImport", "import while running: saved only, waiting for switch confirmation")
             } else {
-                finish()
+                val nm = imported?.name ?: ""
+                finish(
+                    when {
+                        activatedNow -> "已导入并切换到「$nm」"
+                        else -> "已导入到订阅库，连接后生效"
+                    }
+                )
             }
         }
     }
 
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
+    // BUG-07：粘贴文本入口自动识别剪贴板里的订阅链接 / YAML / 分享链接 / Base64
+    LaunchedEffect(Unit) {
+        if (initialKind == IMPORT_KIND_TEXT && textImport.isBlank()) {
+            val clip = runCatching {
+                val cm = context.getSystemService(ClipboardManager::class.java)
+                if (cm != null && cm.hasPrimaryClip()) {
+                    val c = cm.primaryClip
+                    if (c != null && c.itemCount > 0) c.getItemAt(0).coerceToText(context).toString() else ""
+                } else ""
+            }.getOrDefault("").trim()
+            if (clip.isNotEmpty()) {
+                when {
+                    isHttpUrl(clip) -> {
+                        url = clip
+                        kind = SubscriptionStore.KIND_REMOTE
+                        if (name.isBlank()) name = SubscriptionStore.nameOfUrl(clip, 1)
+                        status = "已从剪贴板识别到订阅链接"
+                        statusError = false
+                    }
+                    looksLikeSubText(clip) -> {
+                        textImport = clip
+                        status = "已从剪贴板识别到订阅内容（YAML / 分享链接 / Base64）"
+                        statusError = false
+                    }
+                    else -> {
+                        status = "剪贴板没有可识别的订阅内容，可手动粘贴"
+                        statusError = false
+                    }
+                }
+            }
+        }
+    }
     val close = {
-        scope.launch {
-            shown = false
-            delay(180)
-            onDismiss()
+        if (!busy && !done && pendingSwitch == null) {
+            scope.launch {
+                shown = false
+                delay(180)
+                onDismiss()
+            }
         }
         Unit
     }
-    BackHandler(enabled = shown && !busy && !done) { close() }
+    BackHandler(enabled = shown && !busy && !done && pendingSwitch == null) { close() }
     val scroll = rememberScrollState()
+    // BUG-09：导入浮层支持下拉关闭（拖拽手柄 + 整块下拉；以前三次下拉都没反应）
+    val dragY = remember { mutableFloatStateOf(0f) }
+    var sheetH by remember { mutableFloatStateOf(1f) }
 
     Box(Modifier.fillMaxSize()) {
         Box(
@@ -4576,6 +4767,8 @@ private fun ImportSheet(
                     .widthIn(max = 440.dp)
                     .fillMaxWidth(0.94f)
                     .heightIn(max = 660.dp)
+                    .graphicsLayer { translationY = dragY.floatValue }
+                    .onSizeChanged { sheetH = it.height.toFloat().coerceAtLeast(1f) }
                     .stickerPopup(28.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
@@ -4583,14 +4776,34 @@ private fun ImportSheet(
                     ) { /* 吞掉空白区点击，别穿透到遮罩把弹窗关掉 */ }
                     .imePadding(),
             ) {
+                // 拖拽手柄：按住往下拉超过 18% 高度即关闭（导入浮层 BUG-09）
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .sheetDrag(dragY, { sheetH }, scope) {
+                            if (!busy && !done && pendingSwitch == null) {
+                                shown = false
+                                onDismiss()
+                            }
+                        },
+                ) {
+                    Box(
+                        Modifier
+                            .padding(top = 8.dp)
+                            .width(38.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Text3.copy(alpha = 0.35f))
+                            .align(Alignment.CenterHorizontally),
+                    )
                 Row(
-                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 16.dp, bottom = 10.dp),
+                    Modifier.fillMaxWidth().padding(start = 18.dp, end = 12.dp, top = 6.dp, bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Column(Modifier.weight(1f)) {
                         Text("导入订阅", style = dialogStyle())
                         Spacer(Modifier.height(3.dp))
-                        Text("填好导入设置，直接选订阅来源", style = metaStyle(Text3))
+                        Text("订阅链接 / 粘贴文本 / 本地文件 / 扫码", style = metaStyle(Text3))
                     }
                     val xSrc = remember { MutableInteractionSource() }
                     Box(
@@ -4606,6 +4819,7 @@ private fun ImportSheet(
                             ) { close() },
                         contentAlignment = Alignment.Center,
                     ) { AppIcon(IconKind.Close, Text2, 14.dp) }
+                }
                 }
 
                 Column(
@@ -4647,9 +4861,9 @@ private fun ImportSheet(
                     Spacer(Modifier.height(12.dp))
                     if (kind == SubscriptionStore.KIND_REMOTE) {
                         FormField(
-                            label = "订阅链接",
+                            label = "订阅链接 / 分享链接",
                             value = url,
-                            placeholder = "https://example.com/api/v1/client/subscribe",
+                            placeholder = "https://… 或直接粘贴 vless://、Base64 文本",
                             required = true,
                             enabled = !busy && !done,
                             keyboardType = KeyboardType.Uri,
@@ -4659,10 +4873,21 @@ private fun ImportSheet(
                         FormField(
                             label = "User Agent",
                             value = ua,
-                            placeholder = "选填，默认 SiphonGe/0.51 (Android)",
+                            placeholder = "选填，默认 SiphonGe/0.6.2 (Android)",
                             required = false,
                             enabled = !busy && !done,
                             onValueChange = { ua = it },
+                        )
+                    } else if (kind == IMPORT_KIND_TEXT) {
+                        FormField(
+                            label = "订阅内容",
+                            value = textImport,
+                            placeholder = "粘贴 Clash YAML、分享链接（vless:// 等）或 Base64 订阅文本",
+                            required = true,
+                            enabled = !busy && !done,
+                            multiline = true,
+                            minHeight = 132,
+                            onValueChange = { textImport = it; if (statusError) { status = ""; statusError = false } },
                         )
                     } else {
                         Column(Modifier.fillMaxWidth()) {
@@ -4745,7 +4970,55 @@ private fun ImportSheet(
                         modifier = Modifier.padding(start = 18.dp, end = 18.dp, bottom = 6.dp),
                     )
                 }
-                Box(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 16.dp)) {
+                // BUG-01：运行中导入新订阅只入库，不打断当前连接；由用户决定是否立即切换
+                if (pendingSwitch != null) {
+                    Column(
+                        Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 16.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            val keepSrc = remember { MutableInteractionSource() }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .pressScale(keepSrc, if (!busy) 0.98f else 1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(Surface2)
+                                    .border(1.dp, Hairline, RoundedCornerShape(14.dp))
+                                    .clickable(interactionSource = keepSrc, indication = null, enabled = !busy) {
+                                        finish("已导入到订阅库，当前连接未受影响")
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("保持当前", color = TextMain, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                            }
+                            val swSrc = remember { MutableInteractionSource() }
+                            Box(
+                                Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .pressScale(swSrc, if (!busy) 0.98f else 1f)
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(if (busy) Surface3 else Accent)
+                                    .clickable(interactionSource = swSrc, indication = null, enabled = !busy) {
+                                        pendingSwitch?.let { switchPending(it) }
+                                    },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                if (busy) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Spinner(15.dp, Text2)
+                                        Spacer(Modifier.width(8.dp))
+                                        Text("切换中", color = Text2, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                                    }
+                                } else {
+                                    Text("立即切换", color = OnInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                } else Box(Modifier.fillMaxWidth().padding(start = 18.dp, end = 18.dp, top = 4.dp, bottom = 16.dp)) {
                     val ctaEnabled = !busy && !done
                     val ctaSrc = remember { MutableInteractionSource() }
                     Box(
@@ -4789,6 +5062,8 @@ private fun FormField(
     enabled: Boolean,
     keyboardType: KeyboardType = KeyboardType.Text,
     suffix: String? = null,
+    multiline: Boolean = false,
+    minHeight: Int = 50,
     onValueChange: (String) -> Unit,
 ) {
     val focus = remember { FocusRequester() }
@@ -4805,7 +5080,7 @@ private fun FormField(
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(50.dp)
+                .then(if (multiline) Modifier.heightIn(min = minHeight.dp) else Modifier.height(50.dp))
                 .clip(RoundedCornerShape(14.dp))
                 .background(Surface2)
                 .border(1.dp, if (focused) AccentLine else Hairline, RoundedCornerShape(14.dp))
@@ -4815,15 +5090,15 @@ private fun FormField(
                     enabled = enabled,
                 ) { focus.requestFocus() }
                 .padding(horizontal = 13.dp),
-            contentAlignment = Alignment.CenterStart,
+            contentAlignment = if (multiline) Alignment.TopStart else Alignment.CenterStart,
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = if (multiline) Alignment.Top else Alignment.CenterVertically) {
                 Box(Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
                     if (value.isEmpty()) {
                         Text(
                             placeholder,
                             style = dataStyle(12, Text3.copy(alpha = 0.62f), FontWeight.Normal),
-                            maxLines = 1,
+                            maxLines = if (multiline) 3 else 1,
                             overflow = TextOverflow.Ellipsis,
                         )
                     }
@@ -4831,12 +5106,14 @@ private fun FormField(
                         value = value,
                         onValueChange = { if (enabled) onValueChange(it) },
                         enabled = enabled,
-                        singleLine = true,
+                        singleLine = !multiline,
+                        minLines = if (multiline) 5 else 1,
+                        maxLines = if (multiline) 12 else 1,
                         textStyle = TextStyle(color = TextMain, fontSize = 13.sp),
                         cursorBrush = SolidColor(Ink),
                         keyboardOptions = KeyboardOptions(
-                            keyboardType = keyboardType,
-                            imeAction = ImeAction.Next,
+                            keyboardType = if (multiline) KeyboardType.Text else keyboardType,
+                            imeAction = if (multiline) ImeAction.Default else ImeAction.Next,
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
@@ -4875,6 +5152,7 @@ private fun IntervalChip(text: String, active: Boolean, enabled: Boolean, onClic
 private fun KindTabs(kind: String, enabled: Boolean, onSelect: (String) -> Unit) {
     val labels = listOf(
         SubscriptionStore.KIND_REMOTE to "订阅链接",
+        IMPORT_KIND_TEXT to "粘贴文本",
         SubscriptionStore.KIND_LOCAL to "本地文件",
     )
     BoxWithConstraints(
@@ -4885,7 +5163,11 @@ private fun KindTabs(kind: String, enabled: Boolean, onSelect: (String) -> Unit)
             .background(Surface2)
             .padding(3.dp),
     ) {
-        val idx = if (kind == SubscriptionStore.KIND_LOCAL) 1 else 0
+        val idx = when (kind) {
+            SubscriptionStore.KIND_LOCAL -> 2
+            IMPORT_KIND_TEXT -> 1
+            else -> 0
+        }
         val segW = maxWidth / labels.size
         val x by animateDpAsState(
             targetValue = segW * idx,

@@ -23,7 +23,12 @@ class MainActivity : ComponentActivity() {
             send(SiphonVpnService.ACTION_START)
         } else {
             VpnStateHolder.update {
-                it.copy(desiredRunning = false, connecting = false, message = "未授权 VPN", lastError = "")
+                it.copy(
+                    desiredRunning = false,
+                    connecting = false,
+                    message = "未授权 VPN",
+                    lastError = SiphonVpnService.MSG_UNAUTHORIZED,
+                )
             }
         }
     }

@@ -12,8 +12,8 @@ android {
         applicationId = "com.hagimelab.siphon"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
-        versionName = "0.6.0"
+        versionCode = 11
+        versionName = "0.6.2"
     }
 
     buildFeatures { compose = true }
