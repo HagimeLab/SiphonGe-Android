@@ -596,6 +596,7 @@ private fun applyPerApp(builder: Builder) {
                         return
                     }
                 }
+                val oldIfName = lastIfName
                 lastNetwork = network
                 lastIfName = name
                 // 底层网卡变了立刻同步给系统（回调线程直接调即可，不必排到 worker）
@@ -605,7 +606,7 @@ private fun applyPerApp(builder: Builder) {
                         if (!running || !desired || destroyed) return@execute
                         // 网卡切换时更新内核上游 DNS
                         Bridge.init(protector, upstreamDns())
-                        if (name == null || name == lastIfName) {
+                        if (name == null || name == oldIfName) {
                             resetNetwork()
                         } else {
                             replaceFd(name)

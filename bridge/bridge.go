@@ -930,6 +930,9 @@ func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader,
 		return "", err
 	}
 	defer raw.Close()
+	// ctx 取消时立刻关闭连接，避免阻塞在读响应上等死整个 deadline。
+	stopCancel := context.AfterFunc(ctx, func() { _ = raw.Close() })
+	defer stopCancel()
 	// 整个请求共用一个 deadline（与调用方的 ctx 对齐），避免 Dial 之后又新开一段超时。
 	if dl, ok := ctx.Deadline(); ok {
 		_ = raw.SetDeadline(dl)

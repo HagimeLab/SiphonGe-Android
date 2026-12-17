@@ -9,6 +9,15 @@
     <uses-permission android:name="android.permission.CAMERA" />
     <uses-feature android:name="android.hardware.camera.any" android:required="false" />
 
+    <!-- Android 11+ 分应用代理（addAllowedApplication）需要能看见目标应用；
+         桌面 Launcher 入口可见即可覆盖常见可代理应用，无需申请 QUERY_ALL_PACKAGES。 -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:label="SiphonGe"
         android:icon="@mipmap/ic_launcher"
