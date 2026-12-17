@@ -58,3 +58,48 @@
 - 截图见 `test-evidence/2026-12-17_ui_v4/`：概览未连接/已连接、设置、订阅弹窗、节点浮层、下拉关闭回退、加号菜单、导入弹窗。
 - 已验证交互：节点浮层下拉关闭、模式切换、订阅弹窗、加号菜单、导入弹窗入场与表单布局。
 - 遗留 / 说明：`03_overview_connected` 为真实连接后截图；`DoneBurstBadge` 与 `SwipeConfirm` 速度提交逻辑以真机短暂交互确认，未做慢动作逐帧录制。
+
+## 7. v5 动效重设计 + 开关卡顿治理（2026-12-17 同日续）
+
+### 7.1 动效（参考 `mobile-advanced-interaction`）
+
+- **IosSwitch → Drag Stretch + 手动状态机**：`awaitEachGesture` 自管手势——点按即切换；横向拖动跟手（`dragPos` 直写状态、无过渡），速度驱动拉伸（`|v|×0.00022`，上限 ±0.18，纵向压扁 0.45）；松手按 **行程 ≥45% 或速度 ≥500px/s（OR）** 提交，否则弹簧（0.56 / 340）弹回。`checked` 上升沿在拇指内描勾（`AnimatedCheck`）+ `PinkDeep` 波纹环（`drawBehind`）扩散；`pending` 时琥珀轨道 + 呼吸脉冲。
+  - 手势协程用 `rememberUpdatedState(checked/onToggle)` 读最新值，避免 `pointerInput(Unit)` 捕获首次组合的旧状态。
+- **HeroCard**：状态文字 `AnimatedContent` 纵向滑入；连接成功吉祥物摇摆（-11°→8°→-4°→0）+ 缩放弹跳，卡片 pop 1→1.016→1（断开 0.986→1）；`connecting` 时卡片内一条琥珀扫光条（`AnimatedVisibility` + 无限平移）。
+- **ModeSegmented / DockTabBar**：指示块与底栏胶囊改 `graphicsLayer translationX`，切页时 `stretch` 压扁回弹（0.22 / 0.2）；底栏选中图标 0.9+0.15×lift 过冲。
+- **浮层**：`sheetDrag` 拖过 30% 高度进入 0.4 系数橡皮筋；NodePicker / SwipeDisconnect 遮罩随 `dragY/sheetH` 渐隐（`drawBehind`，不再整层闪烁重建）；`SwipeConfirm` 拇指 `graphicsLayer translationX` + 拉伸胶囊，文案阈值与提交阈值对齐 0.85。
+- **BreathingDot**：状态变化时呼吸 3 拍（480ms×2×3）后静息——不再用无限动画。
+
+### 7.2 开关卡顿治理（真机 720×1600 / Android 10 / 60Hz）
+
+根因与修复：
+
+| 现象 | 根因 | 修复 |
+| --- | --- | --- |
+| 整树每秒重组 10 次 | 服务统计线程每 100ms 推主 state | 拆出 `VpnRates` 独立 5Hz 流（`VpnStateHolder.rates`），主 state 只在秒边界更新；`RateRow` 叶子节点单独订阅 |
+| 首次点开卡在 UI 线程 | `SiphonVpnService.onCreate` 主线程直调 `Bridge.init`（加载 Go .so） | 排进 worker 线程 |
+| 组合期跨 JNI | Overview/Settings `remember{ Bridge.upstreamDNS() }`、`Bridge.version()` | `produceState + withContext(IO)` |
+| 开关动画每帧重测布局 | `offset/size` 动画 | 全面改 `graphicsLayer` / `drawBehind`，拖拽期零测量 |
+| 静止时也 60fps 重绘 | `IosSwitch` 内 `rememberInfiniteTransition` 常驻组合；`BreathingDot` 无限呼吸 | 条件组合（仅 pending 时挂）+ 呼吸改为有限 3 拍 |
+| 速率数字被截断（「↓ 0 .」） | `RollingNumber` 高频下容器宽度补间未跑完 | `fast` 模式不做 `animateContentSize` |
+
+### 7.3 真机复测（gfxinfo，安装后热态）
+
+| 窗口 | 帧数 | p50 | p90 | p99 | Slow UI |
+| --- | --- | --- | --- | --- | --- |
+| 开启（0–6s，含入场动效） | 203 | 10ms | 36ms | 93ms | 14 |
+| 关闭（0–4s） | 114 | 18ms | 25ms | 89ms | 5 |
+| 连接稳态（4–8s，无流量） | 0 | — | — | — | 0 |
+
+对照基线：开启 160 帧 / 37.5% janky / p99 400ms / Slow UI 27；断开 68 帧 / p99 150ms。冷启动首次连接仍有一次性加载尖峰（.so 首次加载，p99 ~400ms），后续均为热态。
+
+### 7.4 真机交互验证（设备 16861882744789）
+
+截图见 `test-evidence/2026-12-17_ui_v5_motion/`：
+
+- `11_short_drag_cancel.png`：短滑（<45%）取消，保持未连接。
+- `12_drag_right_connected.png`：右拖开启 → 已连接，粉色开关 + 对勾，详情无残留。
+- `13_tap_disconnect.png` / `20_tap_off_1_5s.png`：点按断开 → 未连接。
+- `21_tap_on_1_5s.png` / `17_tap_on.png`：点按开启 → 1.5s 内已连接，速率数字完整不裁切。
+- `23_drag_left_off.png`：连接态左甩断开 → 未连接。
+- 收尾已恢复 `MainActivity` 的 `FLAG_SECURE` 并重新构建安装（截屏输出为空，防截屏生效）。
