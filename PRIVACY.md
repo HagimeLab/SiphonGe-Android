@@ -1,6 +1,6 @@
 # SiphonGe 隐私政策
 
-生效版本：v0.6.0（2026-12-17）
+生效版本：v0.6.2（2026-12-17）
 
 SiphonGe 是一款本地运行的个人代理客户端。我们**不设账号体系，不收集、不上传、不共享**你的浏览记录、代理流量内容、通讯录、位置或设备标识。
 
@@ -35,7 +35,7 @@ SiphonGe 是一款本地运行的个人代理客户端。我们**不设账号体
 
 - **AndroidX / Jetpack Compose / Material3**：界面渲染（本地库，无统计上报）。
 - **HttpURLConnection / Android 系统网络栈**：订阅拉取与 HTTP 请求（未引入 OkHttp 等第三方网络库）。
-- **Google ML Kit Barcode Scanning / ZXing**：二维码识别（仅扫码时在本地运行；ML Kit 以打包模型方式随 APK 分发，不向 Google 上传图像）。
+- **ZXing**：二维码识别（仅扫码时在本地解码，不上传图像）。
 - **CameraX**：相机预览与帧分析（仅扫码时启用）。
 - **Go 内核（SiphonGe Android-core）**：仓库内自研代码，随 APK 打包，不包含任何统计、崩溃上报或广告 SDK。
 

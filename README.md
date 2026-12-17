@@ -81,7 +81,7 @@ gradle wrapper --gradle-version 8.9
 - 内核壳：路由模式持久化（重启/重连后沿用）、前台通知实时显示上下行速率与连接数、自定义通知小图标、网络断开/切换状态回显到界面；桥接层测速支持 HTTPS 目标并走租约机制，新增配置热重载入口。
 - 设置页「断开连接」走 `SwipeConfirm` 滑动确认（阈值 85%）；测速可中途取消；订阅支持手动刷新与删除二次确认；导入表单名称/描述留空自动生成默认值。
 
-## 隐私与安全（v0.6.0）
+## 隐私与安全（v0.6.2）
 
 - 完整隐私政策与第三方 SDK 清单见 [PRIVACY.md](PRIVACY.md)，应用内「设置 → 关于 → 隐私政策」同步提供入口。
 - 订阅文件与订阅链接使用 Android Keystore AES-256-GCM 加密落盘（`SPG1` 密文），旧版明文数据首次启动自动加密迁移；运行时 `config.yaml` 仅在隧道存活期间存在，断开即删。
@@ -90,4 +90,24 @@ gradle wrapper --gradle-version 8.9
 - 连接后周期性出口探活，连续失败两次进入「节点不可用」错误态并更新通知栏；界面异常统一映射为中文提示，不再透出英文异常与内网地址端口。
 - 导入日志对订阅 URL 脱敏（仅输出 `scheme://host` 与长度），日志中不出现 path/query/userinfo 里的 token。
 - 日志标签：`SiphonVpn`（服务生命周期/启停/健康）、`SiphonSubs`（订阅拉取与迁移）、`SiphonVault`、`SiphonRuntimeCfg`，`adb logcat -s SiphonVpn SiphonSubs SiphonVault SiphonRuntimeCfg` 即可拿到关键链路诊断。
+
+## v0.6.1 修复摘要
+
+- 运行中经 UI 导入新订阅只写入订阅库，弹窗提示「是否切换」，由用户确认后再激活并热重载（不再打断当前连接）。
+- 配置热重载时若分应用代理名单变化，重建 TUN 并重新 `establish`，`dumpsys` 中的 `AllowedUids` 随之更新。
+- 流量统计改为连接/会话内实时增量累加，速率与通知单位量级自适应（B/s → KB/s → MB/s）。
+- 健康探活改为自调度快速重探：死节点约 4–6s 判「节点不可用」，恢复 ≤5s；失败计数随连接/订阅切换重置；连续两次失败触发 `FailoverGroup` 自动切换；热重载后优先选择存活/未知节点，不再落回死节点。
+- DNS 竞速落败方的取消不再记为超时；失败按上游 30s / 域名 60s 限频并加 2s 负缓存。
+- 热重载重新发现 `geoip.dat` / `geosite.dat` 并同步 `rule-providers`；未就绪的 provider 不再阻塞启动。
+- 导入浮层新增「粘贴文本」入口（自动识别剪贴板里的订阅链接 / YAML / 分享链接 / Base64），文件选择器放宽 MIME 到 `*/*`，支持拖拽把手/头部下拉关闭。
+- 拒绝 VPN 授权后概览显示「未授权 VPN / 点开关重试并允许 VPN 授权」。
+- 节点面板对小订阅同样展示搜索框与分组胶囊。
+- 应用内隐私政策补齐为与 `PRIVACY.md` 一致的完整内容。
+- Direct 直连模式出口位显示「直连（未检测）/ 直连模式」，不再误报「查询失败」。
+
+## v0.6.2 修复摘要
+
+- DNS（BUG-05）：支持 SVCB(64)/HTTPS(65) 记录解析；fake-ip 下对这两类记录直接回 NODATA 并按 TTL 缓存；UDP 53 超时后对同一上游自动做 1500ms 的 TCP 53 回退，成功不记失败日志；仅 UDP/TCP 均不可用时按上游限频输出错误；新增单测 `TestUDPTimeoutFallsBackToSameAddressTCP`。
+- 长会话内存与重建稳定性（BUG-11）：Android 桥接编译期注入 `-X=runtime.godebugDefault=madvdontneed=1`，让 Go 运行时归还的空闲页真正 `MADV_DONTNEED` 释放给系统（断开后 PSS 明显回落，`Unknown` 区域由数百 MB 降至约 10MB）；新增配置热重载/关闭互斥与连接、Hysteria2 会话的幂等关闭包装，快速切换订阅或重建 TUN 不再出现 `Bridge.stop()` 空指针崩溃；新增生命周期与幂等关闭单测。
+- 导入体验（BUG-07）：本地文件选择器选择 `.yaml` 后可解析、校验并落盘为新订阅；粘贴文本入口打开时自动识别剪贴板中的 HTTP(S) 订阅链接、YAML/分享链接/Base64 并预填；扫码导入支持相机与「从相册选二维码」，识别后自动回到导入表单预填订阅地址。
 
