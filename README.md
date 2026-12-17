@@ -16,10 +16,14 @@ SiphonGe-Android/
 │   └── src/main/
 │       ├── AndroidManifest.xml
 │       ├── java/com/hagimelab/siphon/
-│       │   ├── MainActivity.kt         VpnService 授权、通知权限与首屏装配
+│       │   ├── MainActivity.kt         VpnService 授权、通知权限、FLAG_SECURE 与首屏装配
 │       │   ├── SiphonApp.kt            四页控制台（概览 / 节点 / 日志 / 设置 + 浮动 TabBar）
 │       │   ├── Theme.kt                Apple 深色设计 token（OLED 黑 / 1C1C1E 卡 / 发丝线）
-│       │   └── SiphonVpnService.kt     VpnService 壳与切网热替换
+│       │   ├── SiphonVpnService.kt     VpnService 壳：意图驱动启停收敛、健康探活与切网热替换
+│       │   ├── SubscriptionStore.kt    多订阅档案（密文落盘、探测/激活/刷新）
+│       │   ├── Vault.kt                Android Keystore AES-256-GCM 订阅保险库
+│       │   ├── RuntimeConfig.kt        运行时明文 config.yaml 生命周期（运行期生成、断开即清理）
+│       │   └── FriendlyError.kt        底层异常 → 中文语义错误映射
 │       └── res/
 ├── build/
 │   ├── build-bridge.ps1         Windows 生成 app/libs/bridge.aar
@@ -75,4 +79,15 @@ gradle wrapper --gradle-version 8.9
 - 底部为停靠式 TabBar（非悬浮），选中项为滑动的墨色填充胶囊，内容区与导航互不遮挡。
 - 交互：页面横移 + 交叉淡入；浮层打开时底层页面缩小回退并压暗；导入浮层支持跟手下拉、距离或速度任一满足即关闭；断开确认采用「滑动断开」轨道（阈值 85%，未达回弹）；导入成功按钮变为完成态并触发对勾与粒子反馈；开关按下拇指拉长、按钮按下轻缩、数字与指标插值过渡、实时吞吐曲线平滑描画。
 - 内核壳：路由模式持久化（重启/重连后沿用）、前台通知实时显示上下行速率与连接数、自定义通知小图标、网络断开/切换状态回显到界面；桥接层测速支持 HTTPS 目标并走租约机制，新增配置热重载入口。
+- 设置页「断开连接」走 `SwipeConfirm` 滑动确认（阈值 85%）；测速可中途取消；订阅支持手动刷新与删除二次确认；导入表单名称/描述留空自动生成默认值。
+
+## 隐私与安全（v0.5.2）
+
+- 完整隐私政策与第三方 SDK 清单见 [PRIVACY.md](PRIVACY.md)，应用内「设置 → 关于 → 隐私政策」同步提供入口。
+- 订阅文件与订阅链接使用 Android Keystore AES-256-GCM 加密落盘（`SPG1` 密文），旧版明文数据首次启动自动加密迁移；运行时 `config.yaml` 仅在隧道存活期间存在，断开即删。
+- 桥接层 `ImportConfig` 仅当写入路径等于当前运行配置路径时才热重载，订阅校验的临时文件不再误替换正在运行的配置。
+- VPN 服务采用「用户意图 → 单 worker 收敛」模型：快速连点只收敛到最终意图，`onDestroy` 先等 worker 退出再兜底停内核，消除启停竞态与残留状态。
+- 连接后周期性出口探活，连续失败两次进入「节点不可用」错误态并更新通知栏；界面异常统一映射为中文提示，不再透出英文异常与内网地址端口。
+- 导入日志对订阅 URL 脱敏（仅输出 `scheme://host` 与长度），日志中不出现 path/query/userinfo 里的 token。
+- 日志标签：`SiphonVpn`（服务生命周期/启停/健康）、`SiphonSubs`（订阅拉取与迁移）、`SiphonVault`、`SiphonRuntimeCfg`，`adb logcat -s SiphonVpn SiphonSubs SiphonVault SiphonRuntimeCfg` 即可拿到关键链路诊断。
 
