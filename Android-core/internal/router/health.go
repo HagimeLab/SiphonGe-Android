@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	defaultProbeURL      = "http://www.gstatic.com/generate_204"
+	defaultProbeURL      = "https://www.gstatic.com/generate_204"
 	defaultProbeInterval = 300 * time.Second
 	defaultProbeTimeout  = 5 * time.Second
 	defaultTolerance     = 50 * time.Millisecond
@@ -120,6 +120,79 @@ func (r *Router) ClearPin(group string) bool {
 	delete(r.sel, group)
 	r.selMu.Unlock()
 	return true
+}
+
+// Failover 在「真实出口探测失败」时把指定分组切到另一个可用成员。
+// 背景：健康检查的探活目标（gstatic）被个别节点放行/劫持时，节点会被判活，
+// 但真实业务流量不通；此时必须由探测器把失败反馈回来，主动换到真正可用的节点，
+// 并保留用户手动钉住的分组语义（钉住时改钉住目标，自动分组则更新自动选择）。
+func (r *Router) Failover(group string) string {
+	s := r.cur.Load()
+	if s == nil {
+		return ""
+	}
+	g, ok := s.groups[group]
+	if !ok || len(g.Members) == 0 || g.Type == "select" || strings.EqualFold(g.Type, "relay") {
+		// select 组是用户手选节点，不能被后台探测擅自改选；relay 组则不是普通选路组。
+		return ""
+	}
+	cur := g.Pick()
+	if cur != "" && cur != "DIRECT" && cur != "REJECT" {
+		r.stat(cur).record(false, 0)
+		if g.probeKey != "" {
+			r.specStat(g.probeKey, cur).record(false, 0)
+		}
+	}
+	n := len(g.Members)
+	curIdx := -1
+	for i, m := range g.Members {
+		if m == cur {
+			curIdx = i
+			break
+		}
+	}
+	best, bestScore := "", -1
+	for k := 1; k <= n; k++ {
+		m := g.Members[(curIdx+k+n)%n]
+		if m == cur || m == "DIRECT" || m == "REJECT" {
+			continue
+		}
+		if _, isNode := s.nodes[m]; !isNode {
+			continue // 跳过子分组等非节点成员
+		}
+		score := 1 // 未探测过
+		if st := r.statFor(g, m); st != nil {
+			if st.ok.Load() {
+				score = 2
+			} else {
+				score = 0
+			}
+		}
+		if score > bestScore {
+			best, bestScore = m, score
+			if score == 2 {
+				break // 第一个已知存活节点即可
+			}
+		}
+	}
+	if best == "" {
+		return ""
+	}
+	if g.Type == "select" || g.Type == "relay" {
+		return ""
+	}
+	r.selMu.Lock()
+	_, pinned := r.sel[group]
+	if pinned {
+		g.set(best)
+		r.sel[group] = best
+	} else {
+		g.setAuto(best)
+		g.clearPin()
+	}
+	r.selMu.Unlock()
+	log.Printf("[故障切换] %s：%s → %s（真实出口不可用）", group, cur, best)
+	return best
 }
 
 // SetHealth 打开/关闭健康检查；打开时立即为当前快照起一轮。

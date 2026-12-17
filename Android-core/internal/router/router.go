@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/netip"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -360,6 +361,10 @@ type Router struct {
 
 	// src 提供 GEOSITE / RULE-SET 的集合数据（geosite.dat + rule-providers）。
 	src rule.Sources
+
+	// reloadHook 在 ReloadFromFile 编译新配置前调用：用于重新发现新出现的
+	// geoip.dat / geosite.dat 与 rule-provider 文件并同步索引。返回值非 nil 时替换 r.src。
+	reloadHook func(dir string, c *config.Config) rule.Sources
 
 	ret   *retiredReg
 	stats sync.Map // 节点名 → *nodeStat，跨重载保留（节点名是最稳定的键）
@@ -813,7 +818,8 @@ func (r *Router) Reload(c *config.Config, eng *rule.Engine, force bool) error {
 		return fmt.Errorf("新配置 %d 个节点全部构建失败，拒绝替换", len(c.Proxies))
 	}
 
-	// 继承选择状态：成员还在就沿用，不在就回落到第一个成员。
+	// 继承选择状态：用户钉住的成员还在就沿用；否则优先落到已知存活/未探测的节点，
+	// 不再机械写回 Members[0]（那会把默认选中死节点，并把自动分组误钉住）。
 	r.selMu.Lock()
 	for name, g := range ns.groups {
 		if want, ok := r.sel[name]; ok {
@@ -823,7 +829,13 @@ func (r *Router) Reload(c *config.Config, eng *rule.Engine, force bool) error {
 			}
 			delete(r.sel, name)
 		}
-		r.sel[name] = g.Pick()
+		if best := r.bestMember(g); best != "" {
+			if strings.EqualFold(g.Type, "url-test") || strings.EqualFold(g.Type, "fallback") {
+				g.setAuto(best)
+			} else {
+				g.set(best)
+			}
+		}
 	}
 	r.selMu.Unlock()
 
@@ -863,6 +875,50 @@ func (r *Router) GeoGen() uint64 { return r.geoGen.Load() }
 // SetGeoPath 记录 geoip.dat 路径（可为空）。热重载时按需重解析，避免常驻 14MB 原始字节。
 func (r *Router) SetGeoPath(p string) { r.geoPath = p }
 
+// SetReloadHook 注入热重载前钩子（同步 geo/rule-provider 数据源）。
+func (r *Router) SetReloadHook(fn func(dir string, c *config.Config) rule.Sources) {
+	r.reloadHook = fn
+}
+
+// bestMember 为热重载后的分组挑选初始成员：优先已知存活，其次未探测，最后才回落第一个成员。
+func (r *Router) bestMember(g *Group) string {
+	if g == nil || len(g.Members) == 0 {
+		return ""
+	}
+	var unknown, dead, firstNode string
+	for _, m := range g.Members {
+		if m == "DIRECT" || m == "REJECT" {
+			continue
+		}
+		if firstNode == "" {
+			firstNode = m
+		}
+		st := r.statFor(g, m)
+		if st == nil {
+			if unknown == "" {
+				unknown = m
+			}
+			continue
+		}
+		if st.ok.Load() {
+			return m
+		}
+		if dead == "" {
+			dead = m
+		}
+	}
+	if unknown != "" {
+		return unknown
+	}
+	if dead != "" {
+		return dead
+	}
+	if firstNode != "" {
+		return firstNode
+	}
+	return g.Members[0]
+}
+
 // Expander 把外部数据源（proxy-providers）注入一份配置。
 type Expander interface {
 	Apply(c *config.Config) int
@@ -882,6 +938,12 @@ func (r *Router) ReloadFromFile(path string, force bool) (*config.Config, error)
 	}
 	if r.prov != nil {
 		r.prov.Apply(c)
+	}
+	// 先同步数据源：新放入目录的 geoip.dat / geosite.dat / rule-provider 文件要赶上这次热重载。
+	if r.reloadHook != nil {
+		if ns := r.reloadHook(filepath.Dir(path), c); ns != nil {
+			r.src = ns
+		}
 	}
 	var g *rule.GeoIP
 	if r.geoPath != "" {
