@@ -74,7 +74,101 @@ func NewRules(specs map[string]config.RuleProvider, dir string, logf func(string
 	return m
 }
 
-func (m *RuleManager) Len() int { return len(m.order) }
+// Len 返回当前管理的 rule-provider 数量。
+func (m *RuleManager) Len() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.order)
+}
+
+func sameRuleSpec(a, b config.RuleProvider) bool {
+	return strings.EqualFold(a.Type, b.Type) &&
+		strings.EqualFold(a.Behavior, b.Behavior) &&
+		strings.EqualFold(a.Format, b.Format) &&
+		strings.TrimSpace(a.Path) == strings.TrimSpace(b.Path) &&
+		strings.TrimSpace(a.URL) == strings.TrimSpace(b.URL)
+}
+
+// Sync 让运行中的 RuleManager 跟随热重载后的配置：
+//   - 配置新增的 rule-provider 立即建项并从缓存/文件加载；
+//   - 配置删除的项移除；
+//   - 声明变化（type/path/url/behavior/format）的项丢弃旧集合并重新加载；
+//   - type=file 的项每次都重读文件，内容更新后新集合立即生效（旧实现只在启动时建表，
+//     热重载新增的 provider/文件永远不会被索引）。
+func (m *RuleManager) Sync(ctx context.Context, specs map[string]config.RuleProvider) (added, reloaded, removed int) {
+	if m == nil {
+		return 0, 0, 0
+	}
+	var todo []*RuleItem
+	m.mu.Lock()
+	for name := range m.items {
+		if _, ok := specs[name]; !ok {
+			delete(m.items, name)
+			removed++
+		}
+	}
+	order := make([]string, 0, len(specs))
+	for name, sp := range specs {
+		order = append(order, name)
+		it, ok := m.items[name]
+		if !ok {
+			it = &RuleItem{Name: name, Spec: sp}
+			m.items[name] = it
+			added++
+			todo = append(todo, it)
+			continue
+		}
+		changed := !sameRuleSpec(it.Spec, sp)
+		if changed {
+			it.Spec = sp
+			it.Set = nil
+			it.Err = ""
+			it.count = 0
+			it.Updated = time.Time{}
+			it.lastTry = time.Time{}
+			reloaded++
+			todo = append(todo, it)
+		} else if strings.EqualFold(sp.Type, "file") {
+			todo = append(todo, it)
+		}
+	}
+	sort.Strings(order)
+	m.order = order
+	m.mu.Unlock()
+
+	for _, it := range todo {
+		m.mu.Lock()
+		spec := it.Spec
+		name := it.Name
+		old := it.Set
+		m.mu.Unlock()
+		var ok bool
+		if strings.EqualFold(spec.Type, "file") {
+			ok = m.refresh(ctx, it)
+		} else {
+			ok = m.loadCache(it)
+			if !ok && strings.TrimSpace(spec.URL) == "" {
+				ok = m.refresh(ctx, it)
+			}
+		}
+		m.mu.Lock()
+		now := it.Set
+		cnt := it.count
+		m.mu.Unlock()
+		if ok {
+			if now != old {
+				m.logf("[rule-provider] %s 热重载已索引 %d 条", name, cnt)
+			}
+		} else if !strings.EqualFold(spec.Type, "file") && strings.TrimSpace(spec.URL) != "" {
+			// 新加的远端 provider 没有缓存：后台异步拉取，成功后按 tag 动态生效
+			go m.refresh(context.Background(), it)
+		}
+	}
+	return added, reloaded, removed
+}
 
 func (m *RuleManager) cachePath(it *RuleItem) string {
 	if p := strings.TrimSpace(it.Spec.Path); p != "" {
@@ -315,7 +409,7 @@ func (m *RuleManager) Status() map[string]any {
 }
 
 func (m *RuleManager) Run(ctx context.Context, onChange func()) {
-	if m == nil || len(m.order) == 0 {
+	if m == nil {
 		return
 	}
 	time.Sleep(3 * time.Second)
@@ -337,9 +431,16 @@ func (m *RuleManager) Run(ctx context.Context, onChange func()) {
 }
 
 func (m *RuleManager) refreshStale(ctx context.Context, onlyFailed bool) bool {
-	changed := false
+	m.mu.Lock()
+	items := make([]*RuleItem, 0, len(m.order))
 	for _, name := range m.order {
-		it := m.items[name]
+		if it := m.items[name]; it != nil {
+			items = append(items, it)
+		}
+	}
+	m.mu.Unlock()
+	changed := false
+	for _, it := range items {
 		m.mu.Lock()
 		interval := time.Duration(it.Spec.Interval) * time.Second
 		if interval <= 0 {
@@ -350,10 +451,11 @@ func (m *RuleManager) refreshStale(ctx context.Context, onlyFailed bool) bool {
 		}
 		due := it.lastTry.IsZero() || time.Since(it.lastTry) >= interval
 		lastErr := it.Err
+		empty := it.Set == nil || it.Set.Len() == 0
 		m.mu.Unlock()
 
 		if onlyFailed {
-			if lastErr == "" && it.Set.Len() > 0 {
+			if lastErr == "" && !empty {
 				continue
 			}
 		} else if !due && lastErr == "" {

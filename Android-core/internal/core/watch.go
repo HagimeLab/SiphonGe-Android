@@ -20,6 +20,8 @@ type watcher struct {
 	interval time.Duration
 
 	onReload func(*config.Config)
+	// guard 由 Instance 注入，保证重载与 Close 互斥（关闭后不再重载）。
+	guard func(func() error) error
 
 	mu     sync.Mutex
 	sum    uint32
@@ -102,6 +104,13 @@ func (w *watcher) remember(f fingerprint) {
 }
 
 func (w *watcher) reload(path string, force bool) error {
+	if w.guard != nil {
+		return w.guard(func() error { return w.reloadLocked(path, force) })
+	}
+	return w.reloadLocked(path, force)
+}
+
+func (w *watcher) reloadLocked(path string, force bool) error {
 	t0 := time.Now()
 	cfg, err := w.r.ReloadFromFile(path, force)
 	if err != nil {

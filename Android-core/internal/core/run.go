@@ -29,6 +29,7 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/router"
 	"github.com/HagimeLab/SiphonGe/internal/rule"
 	"github.com/HagimeLab/SiphonGe/internal/sub"
+	"github.com/HagimeLab/SiphonGe/internal/track"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
 
@@ -46,6 +47,20 @@ type Instance struct {
 	wt       *watcher
 	cfgPath  string
 	closeMu  sync.Once
+
+	// lifeMu 串行化热重载与 Close：Close 先封口再拆资源，避免文件监听/API
+	// 触发的热重载在实例关闭过程中继续改 DNS 引擎、换路由快照。
+	lifeMu sync.Mutex
+	closed bool
+}
+
+func (i *Instance) withReload(fn func() error) error {
+	i.lifeMu.Lock()
+	defer i.lifeMu.Unlock()
+	if i.closed {
+		return errors.New("内核实例已关闭")
+	}
+	return fn()
 }
 
 // Start 根据 opts 装配并启动完整的 SiphonGe 内核实例。
@@ -153,20 +168,17 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 		log.Printf("geosite.dat: %s（GEOSITE 规则出现时才加载）", gsPath)
 	}
 
-	var rm *provider.RuleManager
+	// 始终建 manager：启动时没有 rule-providers，热重载后新加进来的也要能被加载/索引。
+	rm := provider.NewRules(cfg.RuleProviders, filepath.Dir(opts.ConfigPath), log.Printf)
 	if len(cfg.RuleProviders) > 0 {
-		rm = provider.NewRules(cfg.RuleProviders, filepath.Dir(opts.ConfigPath), log.Printf)
 		rp := time.Now()
 		ok := rm.Bootstrap(ctx)
 		log.Printf("[rule-provider] %d 个 provider：%d 个已加载（%d ms）", rm.Len(), ok, time.Since(rp).Milliseconds())
 	}
 
-	var src rule.Sources
-	if gsPath != "" || rm != nil {
-		src = &provider.Sources{GeoPath: gsPath, Rules: rm, Logf: log.Printf, SubRulesMap: cfg.SubRules}
-	} else if len(cfg.SubRules) > 0 {
-		src = rule.WithSubRules(nil, cfg.SubRules)
-	}
+	// 同样始终持有 Sources 指针：热重载钩子通过它更新 geosite 路径/文件指纹与 sub-rules。
+	ps := &provider.Sources{GeoPath: gsPath, Rules: rm, Logf: log.Printf, SubRulesMap: cfg.SubRules}
+	src := rule.WithSubRules(ps, cfg.SubRules)
 
 	engine := rule.CompileWithSources(cfg.Rules, geo, src)
 	compileMS := time.Since(t1).Milliseconds()
@@ -199,9 +211,46 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	}()
 
 	r.SetGeoPath(geoPath)
-	if src != nil {
-		r.SetSources(src)
-	}
+	r.SetSources(src)
+	r.SetReloadHook(func(dir string, c *config.Config) rule.Sources {
+		// 新增的 geoip.dat / geosite.dat：启动时目录里没有、后来放进去的，热重载时重新发现。
+		if geoPath == "" {
+			for _, cand := range []string{filepath.Join(dir, "geoip.dat"), "geoip.dat"} {
+				if _, err := os.Stat(cand); err == nil {
+					geoPath = cand
+					r.SetGeoPath(cand)
+					log.Printf("[热重载] geoip.dat 已发现并索引: %s", cand)
+					break
+				}
+			}
+		}
+		if gsPath == "" {
+			for _, cand := range []string{filepath.Join(dir, "geosite.dat"), "geosite.dat"} {
+				if _, err := os.Stat(cand); err == nil {
+					gsPath = cand
+					break
+				}
+			}
+		}
+		if gsPath != "" {
+			before := ps.GeoPath
+			changed := ps.UpdateGeo(gsPath)
+			if before == "" && before != gsPath {
+				log.Printf("[热重载] geosite.dat 已发现并接上: %s", gsPath)
+			} else if changed {
+				log.Printf("[热重载] geosite.dat 已更新，重新索引: %s", gsPath)
+			}
+		}
+		if len(c.RuleProviders) > 0 || rm.Len() > 0 {
+			added, reloaded, removed := rm.Sync(context.Background(), c.RuleProviders)
+			if added+reloaded+removed > 0 {
+				log.Printf("[热重载] rule-providers 已同步：新增 %d / 变更 %d / 移除 %d（当前 %d 个）",
+					added, reloaded, removed, rm.Len())
+			}
+		}
+		ps.SubRulesMap = c.SubRules
+		return ps
+	})
 	if pm != nil {
 		r.SetProviders(pm)
 	}
@@ -247,14 +296,17 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 		CountryPrefixes:    r.CountryPrefixes,
 		CountryPrefixesGen: r.GeoGen,
 	}
-	if ps, ok := src.(*provider.Sources); ok {
-		if gs := ps.GeoSiteIndex(); gs != nil {
-			dnsDeps.GeoSiteMatch = gs.Match
+	if ps != nil {
+		// dnsx 通过方法动态读 Sources：热重载换 geosite.dat / 新增 rule-provider 后自动生效。
+		dnsDeps.GeoSiteMatch = ps.MatchGeoSite
+		if gsPath != "" {
 			log.Printf("[DNS] nameserver-policy 的 geosite: 已接上 geosite.dat")
 		}
 		dnsDeps.RuleSetMatch = ps.MatchRuleSet
 		dnsDeps.RuleSetKnown = ps.HasRuleSet
-		log.Printf("[DNS] nameserver-policy 的 rule-set: 已接上 rule-providers")
+		if len(cfg.RuleProviders) > 0 {
+			log.Printf("[DNS] nameserver-policy 的 rule-set: 已接上 rule-providers")
+		}
 	}
 
 	// 没写 dns: 段时的默认上游：隧道解析（落地侧看域名）+ 物理链路的系统 DNS +
@@ -431,9 +483,7 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	if pm != nil {
 		as.SetProviders(pm)
 	}
-	if rm != nil {
-		as.SetRuleProviders(rm)
-	}
+	as.SetRuleProviders(rm)
 
 	applySide := func(c *config.Config) {
 		dnsEng.Rebuild(c)
@@ -447,6 +497,7 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	if opts.Watch {
 		wt = newWatcher(opts.ConfigPath, r)
 		wt.onReload = applySide
+		wt.guard = inst.withReload
 		inst.wt = wt
 	}
 
@@ -458,11 +509,13 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 			}
 		}
 		if wt == nil {
-			c, err := r.ReloadFromFile(p, force)
-			if err == nil {
-				applySide(c)
-			}
-			return err
+			return inst.withReload(func() error {
+				c, err := r.ReloadFromFile(p, force)
+				if err == nil {
+					applySide(c)
+				}
+				return err
+			})
 		}
 		return wt.reload(p, force)
 	})
@@ -482,24 +535,25 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 
 	if pm != nil || rm != nil {
 		reloadNow := func(why string) {
-			p := opts.ConfigPath
-			if wt != nil {
-				p = wt.current()
-			}
-			c, err := r.ReloadFromFile(p, false)
-			if err != nil {
-				log.Printf("[%s] 刷新后重载失败，继续用旧配置: %v", why, err)
-				return
-			}
-			applySide(c)
-			log.Printf("[%s] 已刷新并热重载（节点 %d，规则 %d）", why, len(r.Nodes())-2, r.Engine().Len())
+			_ = inst.withReload(func() error {
+				p := opts.ConfigPath
+				if wt != nil {
+					p = wt.current()
+				}
+				c, err := r.ReloadFromFile(p, false)
+				if err != nil {
+					log.Printf("[%s] 刷新后重载失败，继续用旧配置: %v", why, err)
+					return err
+				}
+				applySide(c)
+				log.Printf("[%s] 已刷新并热重载（节点 %d，规则 %d）", why, len(r.Nodes())-2, r.Engine().Len())
+				return nil
+			})
 		}
 		if pm != nil {
 			go pm.Run(ctx, func() { reloadNow("provider") })
 		}
-		if rm != nil {
-			go rm.Run(ctx, func() { reloadNow("rule-provider") })
-		}
+		go rm.Run(ctx, func() { reloadNow("rule-provider") })
 	}
 
 	tc := &tunCtl{cfg: tunCfg, r: r, tm: tm, dns: dnsEng}
@@ -554,6 +608,13 @@ func (i *Instance) Close() error {
 		if i.cancel != nil {
 			i.cancel()
 		}
+		// 先封口热重载（会等在途的一次重载结束），再拆 DNS/路由资源。
+		i.lifeMu.Lock()
+		i.closed = true
+		i.lifeMu.Unlock()
+		// 先断开并清空全局连接追踪表：残留连接会持有远端 socket/旧快照引用，
+		// 不清掉的话 Stop 后的 FreeOSMemory 也回收不了。
+		track.Default().CloseAll()
 		if i.tc != nil {
 			i.tc.Close()
 		}
@@ -602,8 +663,10 @@ func (i *Instance) Reload(path string, force bool) error {
 	if i.r == nil {
 		return errors.New("路由未初始化")
 	}
-	_, err := i.r.ReloadFromFile(path, force)
-	return err
+	return i.withReload(func() error {
+		_, err := i.r.ReloadFromFile(path, force)
+		return err
+	})
 }
 
 // Mode 返回当前路由模式（rule | global | direct）。

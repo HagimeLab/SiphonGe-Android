@@ -1,6 +1,8 @@
 package provider
 
 import (
+	"fmt"
+	"os"
 	"sync"
 
 	"github.com/HagimeLab/SiphonGe/internal/rule"
@@ -18,8 +20,9 @@ type Sources struct {
 	// SubRulesMap 对应配置里的 sub-rules:（SUB-RULE 规则引用），可为空
 	SubRulesMap map[string][]string
 
-	mu  sync.Mutex
-	geo *rule.GeoSite // 懒加载结果，nil 表示尚未加载或加载失败
+	mu       sync.Mutex
+	geo      *rule.GeoSite // 懒加载结果，nil 表示尚未加载或加载失败
+	geoStamp string        // 上次索引时 geosite.dat 的 mtime+size，用于热重载发现文件变化
 
 	rsMu    sync.Mutex
 	rsCache map[string]*ruleSetMatcher // nameserver-policy 的 rule-set: 预编译缓存
@@ -129,9 +132,62 @@ func (s *Sources) GeoSiteIndex() *rule.GeoSite {
 	return s.geo
 }
 
+// UpdateGeo 在热重载时刷新 geosite.dat 路径/文件指纹。
+// 路径变化或文件被替换（mtime/size 变化）时丢弃旧的懒加载索引，下次查询按新文件重新索引。
+// 返回 true 表示索引已失效需要重新加载（由调用方打日志）。
+func (s *Sources) UpdateGeo(path string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if path == "" {
+		return false
+	}
+	if path != s.GeoPath {
+		// 首次发现文件（之前为空）只需记住路径；替换成另一份文件才丢弃旧索引
+		if s.geo != nil {
+			s.geo = nil
+		}
+		s.GeoPath = path
+		s.geoStamp = ""
+	}
+	st, err := os.Stat(path)
+	if err != nil {
+		return false
+	}
+	stamp := fmt.Sprintf("%d:%d", st.ModTime().UnixNano(), st.Size())
+	if s.geoStamp == "" {
+		s.geoStamp = stamp
+		return false
+	}
+	if stamp != s.geoStamp {
+		s.geoStamp = stamp
+		s.geo = nil
+		return true
+	}
+	return false
+}
+
+// MatchGeoSite 按当前 geosite.dat 索引动态匹配（DNS nameserver-policy 的 geosite: 用）。
+// 用方法而不是缓存 *GeoSite 指针：热重载换掉 geosite.dat 后调用方自动拿到新索引。
+func (s *Sources) MatchGeoSite(site, domain string) bool {
+	g := s.GeoSiteIndex()
+	if g == nil {
+		return false
+	}
+	return g.Match(site, domain)
+}
+
 // Ready 表示至少有一个数据源可用（否则引擎可以直接跳过集合类规则）。
 func (s *Sources) Ready() bool {
-	return s != nil && (s.GeoPath != "" || s.Rules != nil)
+	if s == nil {
+		return false
+	}
+	if s.GeoPath != "" {
+		return true
+	}
+	return s.Rules != nil && s.Rules.Len() > 0
 }
 
 // Release 把 geosite 的索引与解码缓存还给系统，保留 Sources.geo 指针，
