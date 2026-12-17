@@ -1,10 +1,22 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- 状态栏小图标：与启动图标同源的猫耳头 "> <" 线稿（单色白） -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
     android:width="24dp"
     android:height="24dp"
     android:viewportWidth="24"
     android:viewportHeight="24">
     <path
-        android:fillColor="#FFFFFFFF"
-        android:pathData="M12,2L4,5.5V11.2C4,16.1 7.4,20.5 12,22C16.6,20.5 20,16.1 20,11.2V5.5L12,2ZM13.2,7L8.8,12.7H11.4L10.8,17L15.2,11.3H12.6L13.2,7Z" />
+        android:pathData="M4.2,3.2 L4.6,13.6 C4.9,17.6 8,20.6 12,20.6 C16,20.6 19.1,17.6 19.4,13.6 L19.8,3.2 L15.2,6.4 C13.1,5.9 10.9,5.9 8.8,6.4 Z"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.7" />
+    <path
+        android:pathData="M8.6,11.2 L10.9,12.8 L8.6,14.4 M15.4,11.2 L13.1,12.8 L15.4,14.4"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="1.7" />
 </vector>
