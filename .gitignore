@@ -58,3 +58,6 @@ Android-core/old.out
 
 # 真机调试截图与临时抓包输出（.shots/v*/）
 .shots/
+
+# 测试证据目录：截图、二进制、测试私钥、含隐私数据的报告与备份，一律不入库、不推送
+test-evidence/
