@@ -95,6 +95,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableFloatState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -109,6 +110,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
@@ -131,10 +133,12 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -223,46 +227,167 @@ private const val TAB_SETTINGS = 2
 
 private val EaseOut = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
 
-/** 卡片：更亮的底 + 顶部一道高光 + 极淡描边，深色下也能「浮」起来。 */
+/** 弹窗标准入场曲线 cubic-bezier(0.16, 1, 0.3, 1)：起步快、尾巴收得干净。 */
+private val PopIn = CubicBezierEasing(0.16f, 1f, 0.3f, 1f)
+
+/** 回弹过冲曲线 cubic-bezier(0.34, 1.56, 0.64, 1)：Done Burst / 落位。 */
+private val BackOut = CubicBezierEasing(0.34f, 1.56f, 0.64f, 1f)
+
+/**
+ * 贴纸卡（猫耳贴纸风）：2dp 粗墨描边 + 下方 3dp 实心硬阴影。
+ * 阴影画在组件边界之外，父容器不裁剪就能露出底边厚度。
+ */
 private fun Modifier.surfaceCard(
-    radius: Dp = 20.dp,
+    radius: Dp = 22.dp,
     color: Color = Surface,
     bordered: Boolean = true,
     highlight: Boolean = true,
 ): Modifier {
     val shape = RoundedCornerShape(radius)
-    // 白纸上的卡片靠极淡投影浮起，不再画顶部高光（浅底上那道白线是看不见的）
-    var base = if (highlight) {
-        this.shadow(
-            elevation = 3.dp,
-            shape = shape,
-            clip = false,
-            ambientColor = Color.Black.copy(alpha = 0.55f),
-            spotColor = Color.Black.copy(alpha = 0.55f),
-        )
-    } else {
-        this
-    }
-    base = base.clip(shape).background(color)
-    if (bordered) base = base.border(1.dp, Hairline, shape)
-    return base
+    if (!bordered) return this.clip(shape).background(color)
+    return this
+        .drawBehind {
+            val o = 3.dp.toPx()
+            drawRoundRect(
+                color = Ink,
+                topLeft = Offset(0f, o),
+                size = size,
+                cornerRadius = CornerRadius(radius.toPx(), radius.toPx()),
+            )
+        }
+        .clip(shape)
+        .background(color)
+        .border(2.dp, Ink, shape)
 }
 
-/** 按下轻缩，松手用高阻尼弹簧回位；暗色界面不加涟漪。 */
+/** 贴纸弹窗：3dp 墨描边 + 6dp 硬阴影。 */
+private fun Modifier.stickerPopup(radius: Dp = 28.dp, color: Color = Surface): Modifier {
+    val shape = RoundedCornerShape(radius)
+    return this
+        .drawBehind {
+            val o = 6.dp.toPx()
+            drawRoundRect(
+                color = Ink,
+                topLeft = Offset(0f, o),
+                size = size,
+                cornerRadius = CornerRadius(radius.toPx(), radius.toPx()),
+            )
+        }
+        .clip(shape)
+        .background(color)
+        .border(3.dp, Ink, shape)
+}
+
+/** 底部浮层：顶部大圆角 + 2dp 墨描边。 */
+private fun Modifier.sheetSurface(radius: Dp = 30.dp, color: Color = Surface): Modifier {
+    val shape = RoundedCornerShape(topStart = radius, topEnd = radius)
+    return this.clip(shape).background(color).border(2.dp, Ink, shape)
+}
+
+/** 按下挤压（squash）：纵向比横向多收一点，松手用带回弹的弹簧弹回。 */
 @Composable
 private fun Modifier.pressScale(
     source: MutableInteractionSource,
-    pressedScale: Float = 0.97f,
+    pressedScale: Float = 0.96f,
 ): Modifier {
     val pressed by source.collectIsPressedAsState()
     val s by animateFloatAsState(
         targetValue = if (pressed) pressedScale else 1f,
-        animationSpec = spring(dampingRatio = 0.78f, stiffness = 520f),
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 520f),
         label = "pressScale",
     )
     return this.graphicsLayer {
         scaleX = s
-        scaleY = s
+        scaleY = 1f - (1f - s) * 1.35f
+    }
+}
+
+/**
+ * 底部浮层头部拖拽关闭（advanced-popup-design · Bottom Sheet / mobile-advanced-interaction · 通用状态机）：
+ * 拖动期 1:1 跟手（无过渡）；松手按「位移 ≥ 20% 浮层高 或 速度 ≥ 600px/s」提交，否则弹簧回弹。
+ * 只挂在头部/拖拽把手上，不跟内部 LazyColumn 抢手势。
+ */
+private fun Modifier.sheetDrag(
+    offsetY: MutableFloatState,
+    heightPx: () -> Float,
+    scope: kotlinx.coroutines.CoroutineScope,
+    onDismiss: () -> Unit,
+): Modifier = pointerInput(Unit) {
+    val tracker = VelocityTracker()
+    fun settle() {
+        scope.launch {
+            Animatable(offsetY.floatValue).animateTo(
+                targetValue = 0f,
+                animationSpec = spring(dampingRatio = 0.78f, stiffness = 420f),
+            ) { offsetY.floatValue = value }
+        }
+    }
+    detectVerticalDragGestures(
+        onDragStart = { tracker.resetTracking() },
+        onVerticalDrag = { change, dragAmount ->
+            change.consume()
+            tracker.addPosition(change.uptimeMillis, change.position)
+            offsetY.floatValue = (offsetY.floatValue + dragAmount).coerceAtLeast(0f)
+        },
+        onDragEnd = {
+            val v = tracker.calculateVelocity().y
+            val h = heightPx().coerceAtLeast(1f)
+            if (offsetY.floatValue >= h * 0.2f || v >= 600f) {
+                scope.launch {
+                    Animatable(offsetY.floatValue).animateTo(h, tween(180, easing = EaseOut)) {
+                        offsetY.floatValue = value
+                    }
+                    offsetY.floatValue = 0f
+                    onDismiss()
+                }
+                Unit
+            } else {
+                settle()
+            }
+        },
+        onDragCancel = { settle() },
+    )
+}
+
+/** 吉祥物头像：与应用图标同源，圆角方框 + 墨描边 + 2.5dp 硬阴影。 */
+@Composable
+private fun MascotAvatar(size: Dp = 42.dp, radius: Dp = 14.dp, modifier: Modifier = Modifier) {
+    val shape = RoundedCornerShape(radius)
+    Box(
+        modifier
+            .size(size)
+            .drawBehind {
+                val o = 2.5.dp.toPx()
+                drawRoundRect(
+                    color = Ink,
+                    topLeft = Offset(0f, o),
+                    size = this.size,
+                    cornerRadius = CornerRadius(radius.toPx(), radius.toPx()),
+                )
+            }
+            .clip(shape)
+            .border(2.dp, Ink, shape),
+    ) {
+        Image(
+            painter = painterResource(R.drawable.mascot_cat),
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    }
+}
+
+/** 小爪印：页面/空态里的贴纸点缀（四趾 + 掌垫），颜色默认淡紫灰。 */
+@Composable
+private fun PawPrint(size: Dp = 22.dp, color: Color = Color(0xFFB7BFD4), modifier: Modifier = Modifier) {
+    Canvas(modifier.size(size)) {
+        val w = this.size.width
+        val h = this.size.height
+        drawOval(color, Offset(w * 0.24f, h * 0.44f), Size(w * 0.52f, h * 0.44f))
+        drawOval(color, Offset(w * 0.04f, h * 0.30f), Size(w * 0.24f, h * 0.26f))
+        drawOval(color, Offset(w * 0.72f, h * 0.30f), Size(w * 0.24f, h * 0.26f))
+        drawOval(color, Offset(w * 0.22f, h * 0.04f), Size(w * 0.24f, h * 0.28f))
+        drawOval(color, Offset(w * 0.54f, h * 0.04f), Size(w * 0.24f, h * 0.28f))
     }
 }
 
@@ -294,11 +419,21 @@ fun SiphonApp(
     var subsSheetOpen by remember { mutableStateOf(false) }
     var nodeSheetOpen by remember { mutableStateOf(false) }
     var subs by remember { mutableStateOf<List<Subscription>>(emptyList()) }
+    // 激活订阅 id 作为可观察状态：切换/导入/删除后立刻刷新「当前订阅」卡片，
+    // 不能靠 remember(subs)——切换后订阅列表内容不变，列表结构相等不会触发重算
+    var activeIdState by remember { mutableStateOf(SubscriptionStore.activeId(context)) }
     var toast by remember { mutableStateOf<String?>(null) }
     // 出口 IP 画像（地址 / 机房属性 / 纯净度），连上之后查一次
     var egress by remember { mutableStateOf<EgressInfo?>(null) }
     var egressLoading by remember { mutableStateOf(false) }
     var egressTick by remember { mutableIntStateOf(0) }
+    // 测速可取消（P2-1）：持有协程 Job 与代次 token，取消后迟到的原生返回不再写 UI
+    var speedJob by remember { mutableStateOf<Job?>(null) }
+    var speedToken by remember { mutableIntStateOf(0) }
+    // 删除订阅二次确认（P2-1）
+    var pendingDelete by remember { mutableStateOf<Subscription?>(null) }
+    // 设置页「断开连接」走滑动确认（P2-2，SwipeConfirm 不再是死代码）
+    var disconnectConfirm by remember { mutableStateOf(false) }
 
     var modeIndex by remember { mutableIntStateOf(0) }
     val modes = listOf("rule", "global", "direct")
@@ -307,10 +442,7 @@ fun SiphonApp(
     val nowMap = remember(groups) { groups.associate { it.name to it.now } }
     val activeNode = remember(groups) { resolveName(groups.firstOrNull()?.now.orEmpty(), nowMap) }
     val activeMember = groups.firstOrNull()?.members?.firstOrNull { it.name == activeNode }
-    val activeSub = remember(subs) {
-        val id = SubscriptionStore.activeId(context)
-        subs.firstOrNull { it.id == id }
-    }
+    val activeSub = subs.firstOrNull { it.id == activeIdState }
 
     LaunchedEffect(Unit) {
         val saved = prefs.getString(SiphonVpnService.KEY_MODE, "rule") ?: "rule"
@@ -338,12 +470,9 @@ fun SiphonApp(
     }
 
     suspend fun refreshSummary() {
-        val json = withContext(Dispatchers.IO) {
-            runCatching {
-                if (!configFile.exists()) null
-                else JSONObject(Bridge.configSummary(configFile.absolutePath))
-            }.getOrNull()
-        }
+        // 有运行时明文配置时直读内核；已断开时回退到激活订阅的元数据（不解密整份配置）
+        val raw = withContext(Dispatchers.IO) { runCatching { RuntimeConfig.summary(context) }.getOrDefault("") }
+        val json = runCatching { if (raw.isBlank()) null else JSONObject(raw) }.getOrNull()
         counts = if (json == null || json.has("error")) ConfigCounts(0, 0, 0) else ConfigCounts(
             json.optInt("proxies"), json.optInt("groups"), json.optInt("rules"),
             json.optString("fakeIp", "198.19.0.0/16"),
@@ -369,7 +498,7 @@ fun SiphonApp(
             }
             val kind = member.type.lowercase(Locale.US)
             toast = when {
-                err != null -> "切换失败：${err.message}"
+                err != null -> "切换失败：${friendlyError(err)}"
                 kind != "direct" && kind != "reject" && !member.ok && member.delayMs <= 0L ->
                     "已切换到 ${stripEmoji(member.name)}，该节点未通过健康检查"
                 else -> "已切换到 ${stripEmoji(member.name)}"
@@ -380,14 +509,20 @@ fun SiphonApp(
         }
     }
 
+    val stateRef = rememberUpdatedState(state)
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { runCatching { SubscriptionStore.ensureMigrated(context, configFile) } }
+        // 升级迁移：旧版明文订阅/索引就地加密；断开状态下清掉遗留的运行时明文 config.yaml
+        withContext(Dispatchers.IO) {
+            runCatching { SubscriptionStore.migrate(context) }
+            runCatching { SubscriptionStore.ensureMigrated(context, configFile) }
+            if (!stateRef.value.running) runCatching { RuntimeConfig.cleanup(context, context.filesDir) }
+        }
         subs = withContext(Dispatchers.IO) { runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList()) }
+        activeIdState = SubscriptionStore.activeId(context)
         refreshSummary()
     }
     // 订阅自动刷新：按每份订阅自己设的间隔重拉，到点就换。
     // 失败的压一小时再试，免得每轮都去撞同一个坏链接。
-    val stateRef = rememberUpdatedState(state)
     val refreshCooldown = remember { mutableMapOf<String, Long>() }
     LaunchedEffect(Unit) {
         while (true) {
@@ -416,8 +551,10 @@ fun SiphonApp(
                     val activeId = SubscriptionStore.activeId(context)
                     val cur = subs.firstOrNull { it.id == activeId }
                     if (cur != null && okIds.contains(activeId)) {
+                        // 只有激活订阅更新成功才生效；非激活订阅的刷新已在前面落盘，
+                        // 不会再触碰运行中的内核（桥接层 ImportConfig 仅对运行配置路径热重载）
                         withContext(Dispatchers.IO) {
-                            runCatching { SubscriptionStore.activate(context, cur, configFile) }
+                            runCatching { SubscriptionStore.activate(context, cur, configFile, materialize = stateRef.value.running) }
                         }
                         if (stateRef.value.running) {
                             withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() } }
@@ -449,7 +586,7 @@ fun SiphonApp(
         }
     }
     LaunchedEffect(toast) {
-        if (toast != null) { delay(2200); toast = null }
+        if (toast != null) { delay(2500); toast = null }
     }
     // 出口 IP：连上后等隧道稳定再查，避免查到切换前的旧出口；断开就清空。
     // 分组名进 key：配置刚加载完那会儿 groups 还是空的，等它到齐再查一次，
@@ -463,23 +600,39 @@ fun SiphonApp(
             egressLoading = false
             return@LaunchedEffect
         }
-        egress = null
-        egressLoading = true
-        delay(1200)
-        // 刚连上那几秒，健康检查还没把活节点提上来，自动选择的当前出站还停在列表第一个
-        // （多半是死节点），一次查询很容易撞死节点报「出口未响应」，手动点重试立马就好。
-        // 这里失败后自己接着重试（内核侧 EgressJSON 内部也会换着租约重试），不把失败态甩给用户。
-        var info: EgressInfo? = null
-        for (attempt in 0 until 2) {
-            if (attempt > 0) delay(600)
-            info = withContext(Dispatchers.IO) { probeEgress(primaryGroup) }
-            if (info != null) break
+        while (true) {
+            if (egress == null) {
+                egressLoading = true
+                delay(1200)
+            }
+            // 刚连上那几秒，健康检查还没把活节点提上来，自动选择的当前出站还停在列表第一个
+            // （多半是死节点），一次查询很容易撞死节点报「出口未响应」，手动点重试立马就好。
+            // 这里失败后自己接着重试（内核侧 EgressJSON 内部也会换着租约重试），不把失败态甩给用户。
+            var info: EgressInfo? = null
+            for (attempt in 0 until 2) {
+                if (attempt > 0) delay(600)
+                info = withContext(Dispatchers.IO) { probeEgress(primaryGroup) }
+                if (info != null) break
+            }
+            egress = info
+            egressLoading = false
+            // P3-1：出口画像 / 归属地定期刷新，长时间停留不再展示过期数据
+            delay(60_000)
         }
-        egress = info
-        egressLoading = false
     }
     LaunchedEffect(speedReport) {
         if (speedReport != null) { delay(6500); speedReport = null }
+    }
+
+    fun cancelSpeedTest() {
+        if (testing == null) return
+        speedToken++
+        speedJob?.cancel()
+        speedJob = null
+        testing = null
+        speedFailed = emptySet()
+        toast = "已取消测速"
+        scope.launch { refreshGroups() }
     }
 
     fun runSpeedTest(group: ProxyGroupUi) {
@@ -493,48 +646,106 @@ fun SiphonApp(
         testing = group.name
         speedReport = null
         speedFailed = emptySet()
-        scope.launch {
-            // 探测目标用国内可达的 204 端点：cp.cloudflare.com 在直连/部分线路上不通，
-            // 会把「节点其实正常」误判成 -1。
-            val sem = java.util.concurrent.Semaphore(6)
-            val results = coroutineScope {
-                targets.map { m ->
-                    async(Dispatchers.IO) {
-                        sem.acquire()
-                        val ms = try {
-                            runCatching {
-                                Bridge.testNodeDelay(group.name, m.name, SPEED_TARGET_URL, 5000)
-                            }.getOrDefault(-9L)
-                        } finally {
-                            sem.release()
+        val token = speedToken + 1
+        speedToken = token
+        speedJob = scope.launch {
+            try {
+                // 探测目标用国内可达的 204 端点：cp.cloudflare.com 在直连/部分线路上不通，
+                // 会把「节点其实正常」误判成 -1。
+                val sem = java.util.concurrent.Semaphore(6)
+                val results = coroutineScope {
+                    targets.map { m ->
+                        async(Dispatchers.IO) {
+                            sem.acquire()
+                            try {
+                                // 取消后排队中的任务直接放弃，不再发起新的原生测速（P2-1）
+                                if (speedToken != token) return@async -2L
+                                val ms = try {
+                                    runCatching {
+                                        Bridge.testNodeDelay(group.name, m.name, SPEED_TARGET_URL, 5000)
+                                    }.getOrDefault(-9L)
+                                } catch (e: Throwable) { -9L }
+                                // 每测完一个就推给 UI：成功写延迟，失败立刻标「超时」
+                                withContext(Dispatchers.Main) {
+                                    if (speedToken == token) {
+                                        if (ms > 0) delays = delays + (m.name to ms) else speedFailed = speedFailed + m.name
+                                    }
+                                }
+                                ms
+                            } finally {
+                                sem.release()
+                            }
                         }
-                        // 每测完一个就推给 UI：成功写延迟，失败立刻标「超时」
-                        withContext(Dispatchers.Main) {
-                            if (ms > 0) delays = delays + (m.name to ms) else speedFailed = speedFailed + m.name
-                        }
-                        ms
-                    }
-                }.awaitAll()
+                    }.awaitAll()
+                }
+                if (speedToken != token) return@launch
+                val okList = results.filter { it > 0 }
+                testing = null
+                speedJob = null
+                speedReport = SpeedReport(
+                    total = targets.size,
+                    ok = okList.size,
+                    best = okList.minOrNull() ?: 0L,
+                )
+                refreshGroups()
+            } finally {
+                if (speedToken == token) {
+                    testing = null
+                    speedJob = null
+                }
             }
-            val okList = results.filter { it > 0 }
-            testing = null
-            speedReport = SpeedReport(
-                total = targets.size,
-                ok = okList.size,
-                best = okList.minOrNull() ?: 0L,
-            )
-            refreshGroups()
         }
     }
 
     fun toggleVpn() {
+        // 以「用户意图」为准而不是滞后的 running：连按/连点快速切换时，
+        // 每次点击都按当前意图取反，不会再出现「点断开反而连上」。
         when {
-            state.running -> {
-                onDisconnect()
-                toast = "正在断开"
-            }
-            state.connecting -> onDisconnect()
+            state.desiredRunning || state.connecting -> onDisconnect()
             else -> onConnect()
+        }
+    }
+
+    fun refreshSub(sub: Subscription) {
+        if (sub.kind != SubscriptionStore.KIND_REMOTE || sub.url.isBlank()) {
+            toast = "本地配置无需刷新"; return
+        }
+        scope.launch {
+            toast = "正在刷新 ${sub.name}…"
+            val err = withContext(Dispatchers.IO) {
+                runCatching { SubscriptionStore.refresh(context, sub) }.exceptionOrNull()
+            }
+            subs = withContext(Dispatchers.IO) {
+                runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+            }
+            if (err != null) {
+                toast = "刷新失败：${friendlyError(err)}"
+                return@launch
+            }
+            val cur = subs.firstOrNull { it.id == sub.id }
+            val activeId = SubscriptionStore.activeId(context)
+            var reloadErr: Throwable? = null
+            if (cur != null && cur.id == activeId) {
+                withContext(Dispatchers.IO) {
+                    SubscriptionStore.activate(context, cur, configFile, materialize = stateRef.value.running)
+                }
+                if (stateRef.value.running) {
+                    reloadErr = withContext(Dispatchers.IO) {
+                        runCatching { Bridge.reloadConfig() }.exceptionOrNull()
+                    }
+                    groups = withContext(Dispatchers.IO) {
+                        runCatching { parseGroups(Bridge.proxiesJSON()) }.getOrDefault(emptyList())
+                    }
+                    egressTick++
+                }
+                refreshSummary()
+                refreshGroups()
+            }
+            toast = when {
+                reloadErr != null -> "已刷新 ${sub.name}，但热重载失败：${friendlyError(reloadErr)}"
+                cur != null && cur.id == activeId -> "已刷新并生效：${sub.name}（${cur.proxies} 节点）"
+                else -> "已刷新 ${sub.name}（${cur?.proxies ?: sub.proxies} 节点）"
+            }
         }
     }
 
@@ -545,7 +756,18 @@ fun SiphonApp(
         label = "recede",
     )
 
-    Box(Modifier.fillMaxSize().background(Bg)) {
+    // 背景：奶油纸 → 纸白 → 淡蓝灰，和图标背景同一套纵向渐变
+    Box(
+        Modifier
+            .fillMaxSize()
+            .background(
+                Brush.verticalGradient(
+                    0f to Color(0xFFFBF7EE),
+                    0.55f to Bg,
+                    1f to Color(0xFFEDEFF4),
+                ),
+            ),
+    ) {
         Column(
             Modifier
                 .fillMaxSize()
@@ -596,7 +818,7 @@ fun SiphonApp(
                                     val err = withContext(Dispatchers.IO) {
                                         runCatching { Bridge.setMode(modes[idx]) }.exceptionOrNull()
                                     }
-                                    toast = if (err == null) "路由模式：${modeLabels[idx]}" else "切换失败：${err.message}"
+                                    toast = if (err == null) "路由模式：${modeLabels[idx]}" else "切换失败：${friendlyError(err)}"
                                 }
                             },
                             onToggle = { toggleVpn() },
@@ -626,28 +848,26 @@ fun SiphonApp(
                             onResetNetwork = {
                                 scope.launch {
                                     val err = withContext(Dispatchers.IO) { runCatching { Bridge.resetNetwork() }.exceptionOrNull() }
-                                    toast = if (err == null) "已重绑网络" else "重绑失败：${err.message}"
+                                    toast = if (err == null) "已重绑网络" else "重绑失败：${friendlyError(err)}"
                                 }
                             },
                             onReloadConfig = {
                                 scope.launch {
                                     val err = withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() }.exceptionOrNull() }
-                                    toast = if (err == null) "配置已热重载" else "重载失败：${err.message}"
+                                    toast = if (err == null) "配置已热重载" else "重载失败：${friendlyError(err)}"
                                     if (err == null) { refreshSummary(); refreshGroups() }
                                 }
                             },
                             onRequestDisconnect = {
-                                if (state.running) {
-                                    onDisconnect()
-                                    toast = "正在断开"
-                                }
+                                // 走滑动确认（P2-2），避免误触把隧道断掉
+                                if (state.running && state.desiredRunning) disconnectConfirm = true
                             },
                             onToast = { toast = it },
                         )
                     }
                 }
 
-                ToastHost(toast, Modifier.align(Alignment.BottomCenter))
+                ToastHost(toast, Modifier.align(Alignment.TopCenter))
                 SpeedReportHost(
                     report = speedReport,
                     onDismiss = { speedReport = null },
@@ -677,6 +897,7 @@ fun SiphonApp(
                         subs = withContext(Dispatchers.IO) {
                             runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
                         }
+                        activeIdState = SubscriptionStore.activeId(context)
                         refreshSummary()
                         refreshGroups()
                     }
@@ -687,7 +908,7 @@ fun SiphonApp(
         if (subsSheetOpen) {
             SubscriptionSheet(
                 subs = subs,
-                activeId = SubscriptionStore.activeId(context),
+                activeId = activeIdState,
                 onDismiss = { subsSheetOpen = false },
                 onImport = {
                     subsSheetOpen = false
@@ -697,10 +918,12 @@ fun SiphonApp(
                 onSwitchSub = { sub ->
                     scope.launch {
                         val ok = withContext(Dispatchers.IO) {
-                            runCatching { SubscriptionStore.activate(context, sub, configFile) }.getOrDefault(false)
+                            runCatching {
+                                SubscriptionStore.activate(context, sub, configFile, materialize = state.running)
+                            }.getOrDefault(false)
                         }
                         if (!ok) {
-                            toast = "切换失败：订阅文件缺失"
+                            toast = "切换失败：订阅文件缺失或无法解密"
                         } else {
                             val reloadErr = if (state.running) {
                                 withContext(Dispatchers.IO) { runCatching { Bridge.reloadConfig() }.exceptionOrNull() }
@@ -708,26 +931,20 @@ fun SiphonApp(
                             toast = when {
                                 !state.running -> "已切换到 ${sub.name}，连接后生效"
                                 reloadErr == null -> "已切换到 ${sub.name}"
-                                else -> "已切换，重载失败：${reloadErr.message}"
+                                else -> "已切换，重载失败：${friendlyError(reloadErr)}"
                             }
                             subs = withContext(Dispatchers.IO) {
                                 runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
                             }
+                            activeIdState = SubscriptionStore.activeId(context)
                             refreshSummary()
                             refreshGroups()
                             // 切完订阅留在面板里，方便接着挑节点
                         }
                     }
                 },
-                onDeleteSub = { sub ->
-                    scope.launch {
-                        withContext(Dispatchers.IO) { SubscriptionStore.remove(context, sub.id) }
-                        subs = withContext(Dispatchers.IO) {
-                            runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
-                        }
-                        toast = "已删除 ${sub.name}"
-                    }
-                },
+                onRefreshSub = { sub -> refreshSub(sub) },
+                onDeleteRequest = { sub -> pendingDelete = sub },
             )
         }
 
@@ -740,6 +957,7 @@ fun SiphonApp(
                 testing = testing,
                 onDismiss = { nodeSheetOpen = false },
                 onTest = { g -> runSpeedTest(g) },
+                onCancelTest = { cancelSpeedTest() },
                 onSelect = { group, member ->
                     selectProxy(group.name, member)
                     nodeSheetOpen = false
@@ -754,6 +972,41 @@ fun SiphonApp(
                     qrOpen = false
                     importSeed = url
                     importKind = SubscriptionStore.KIND_REMOTE
+                },
+            )
+        }
+
+        // 断开连接滑动确认（P2-2）：设置页入口先弹确认，滑到 85% 才真正下发 STOP
+        if (disconnectConfirm) {
+            SwipeDisconnectSheet(
+                onDismiss = { disconnectConfirm = false },
+                onCommit = {
+                    disconnectConfirm = false
+                    onDisconnect()
+                    toast = "正在断开"
+                },
+            )
+        }
+
+        // 删除订阅二次确认（P2-1）
+        pendingDelete?.let { target ->
+            ConfirmDialog(
+                title = "删除订阅",
+                message = "确定删除「${target.name}」？删除后需要重新导入才能恢复。",
+                confirmLabel = "删除",
+                danger = true,
+                onDismiss = { pendingDelete = null },
+                onConfirm = {
+                    pendingDelete = null
+                    scope.launch {
+                        withContext(Dispatchers.IO) { SubscriptionStore.remove(context, target.id) }
+                        subs = withContext(Dispatchers.IO) {
+                            runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+                        }
+                        activeIdState = SubscriptionStore.activeId(context)
+                        refreshSummary()
+                        toast = "已删除 ${target.name}"
+                    }
                 },
             )
         }
@@ -964,6 +1217,48 @@ private fun AnimatedCheck(progress: Float, color: Color, size: Dp) {
             color,
             style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
+    }
+}
+
+/**
+ * Done Burst（完成反馈按钮）：墨色圆徽 + 粉色描边 + 描勾，随后 7 粒粉色粒子径向弹开并淡出。
+ * 总时长约 480ms；放在固定 52dp 槽位里，避免按钮高度跳动。
+ */
+@Composable
+private fun DoneBurstBadge() {
+    val check = remember { Animatable(0f) }
+    val burst = remember { Animatable(0f) }
+    LaunchedEffect(Unit) {
+        check.animateTo(1f, tween(220, easing = EaseOut))
+        burst.animateTo(1f, tween(300, easing = BackOut))
+    }
+    Box(Modifier.size(52.dp), contentAlignment = Alignment.Center) {
+        Canvas(Modifier.matchParentSize()) {
+            val p = burst.value
+            if (p > 0f) {
+                val n = 7
+                val c = Offset(size.width / 2f, size.height / 2f)
+                val dist = 26.dp.toPx() * p
+                for (i in 0 until n) {
+                    val a = i.toFloat() / n * 2f * Math.PI.toFloat() - (Math.PI.toFloat() / 2f)
+                    drawCircle(
+                        color = Pink.copy(alpha = (1f - p).coerceIn(0f, 1f)),
+                        radius = (3.4.dp.toPx() * (1f - 0.35f * p)),
+                        center = Offset(c.x + cos(a) * dist, c.y + sin(a) * dist),
+                    )
+                }
+            }
+        }
+        Box(
+            Modifier
+                .size(46.dp)
+                .clip(CircleShape)
+                .background(Ink)
+                .border(2.dp, Pink, CircleShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            AnimatedCheck(progress = check.value, color = OnInk, size = 22.dp)
+        }
     }
 }
 
@@ -1239,9 +1534,11 @@ private fun OverviewTopBar(
         Modifier
             .fillMaxWidth()
             .statusBarsPadding()
-            .padding(top = 14.dp, bottom = 6.dp),
+            .padding(top = 14.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        MascotAvatar(size = 44.dp, radius = 15.dp)
+        Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f)) {
             Text("SiphonGe", style = titleStyle())
             Spacer(Modifier.height(2.dp))
@@ -1251,14 +1548,23 @@ private fun OverviewTopBar(
         Box {
             val src = remember { MutableInteractionSource() }
             val pressed by src.collectIsPressedAsState()
-            val bg by animateColorAsState(if (pressed || menuOpen) Surface2 else Surface, tween(160), label = "addBg")
+            val bg by animateColorAsState(if (pressed || menuOpen) PinkSoft else Surface, tween(160), label = "addBg")
             Box(
                 Modifier
                     .size(44.dp)
-                    .pressScale(src, 0.94f)
+                    .drawBehind {
+                        val o = 2.5.dp.toPx()
+                        drawRoundRect(
+                            color = Ink,
+                            topLeft = Offset(0f, o),
+                            size = size,
+                            cornerRadius = CornerRadius(size.width / 2f, size.width / 2f),
+                        )
+                    }
+                    .pressScale(src, 0.93f)
                     .clip(CircleShape)
                     .background(bg)
-                    .border(1.dp, Hairline, CircleShape)
+                    .border(2.dp, Ink, CircleShape)
                     .clickable(interactionSource = src, indication = null) { menuOpen = !menuOpen },
                 contentAlignment = Alignment.Center,
             ) { AppIcon(if (menuOpen) IconKind.Close else IconKind.Plus, TextMain, 19.dp) }
@@ -1266,23 +1572,33 @@ private fun OverviewTopBar(
             DropdownMenu(
                 expanded = menuOpen,
                 onDismissRequest = { menuOpen = false },
-                offset = DpOffset(0.dp, 6.dp),
-                shape = RoundedCornerShape(18.dp),
-                containerColor = Surface,
-                shadowElevation = 12.dp,
-                modifier = Modifier.width(208.dp),
+                offset = DpOffset((-4).dp, 6.dp),
+                shape = RoundedCornerShape(20.dp),
+                containerColor = Color.Transparent,
+                tonalElevation = 0.dp,
+                shadowElevation = 0.dp,
+                modifier = Modifier.width(228.dp),
             ) {
-                ImportMenuItem(IconKind.Link, "订阅链接", "从远端地址拉取") {
-                    menuOpen = false
-                    onImportRemote()
-                }
-                ImportMenuItem(IconKind.FileDoc, ".yaml 文件", "从本地文件导入") {
-                    menuOpen = false
-                    onImportLocal()
-                }
-                ImportMenuItem(IconKind.QrCode, "扫码导入", "扫订阅二维码") {
-                    menuOpen = false
-                    onImportQr()
+                // 菜单外框交给贴纸卡自己画（墨描边 + 3dp 硬阴影），DropdownMenu 容器保持透明
+                Column(
+                    Modifier
+                        .padding(start = 2.dp, top = 2.dp, end = 4.dp, bottom = 8.dp)
+                        .fillMaxWidth()
+                        .stickerPopup(20.dp)
+                        .padding(vertical = 6.dp),
+                ) {
+                    ImportMenuItem(IconKind.Link, "订阅链接", "从远端地址拉取") {
+                        menuOpen = false
+                        onImportRemote()
+                    }
+                    ImportMenuItem(IconKind.FileDoc, ".yaml 文件", "从本地文件导入") {
+                        menuOpen = false
+                        onImportLocal()
+                    }
+                    ImportMenuItem(IconKind.QrCode, "扫码导入", "扫订阅二维码") {
+                        menuOpen = false
+                        onImportQr()
+                    }
                 }
             }
         }
@@ -1333,12 +1649,18 @@ private fun HeroCard(
 ) {
     val connected = state.running
     val connecting = state.connecting
+    val stopping = connected && !state.desiredRunning && !connecting
+    // 开关跟随「用户意图」：点下断开立刻回弹，不再等内核慢吞吞吐完最后一口气
+    val switchOn = state.desiredRunning || connecting
     val statusText = when {
         connecting -> "连接中"
+        connected && state.lastError.isNotBlank() -> "连接异常"
+        stopping -> "正在断开"
         connected -> "已连接"
         else -> "未连接"
     }
     val statusColor = when {
+        connected && state.lastError.isNotBlank() -> Amber
         connected -> Green
         connecting -> Amber
         else -> Text3
@@ -1358,43 +1680,64 @@ private fun HeroCard(
     val upRate = state.upRate
 
     val cardBg by animateColorAsState(
-        targetValue = if (connected || connecting) Surface2 else Surface,
+        targetValue = if (connecting) AmberSoft.copy(alpha = 0.55f) else Surface,
         animationSpec = tween(420, easing = EaseOut),
         label = "heroBg",
     )
-    val borderCol by animateColorAsState(
-        targetValue = if (connected) Ink.copy(alpha = 0.14f) else if (connecting) Amber.copy(alpha = 0.28f) else Hairline,
-        animationSpec = tween(420, easing = EaseOut),
-        label = "heroBorder",
-    )
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(24.dp)
 
     Column(Modifier.fillMaxWidth()) {
         Column(
             Modifier
                 .fillMaxWidth()
+                .drawBehind {
+                    val o = 4.dp.toPx()
+                    drawRoundRect(
+                        color = Ink,
+                        topLeft = Offset(0f, o),
+                        size = size,
+                        cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+                    )
+                }
                 .clip(shape)
                 .background(cardBg)
-                .border(1.dp, borderCol, shape)
+                .border(2.dp, Ink, shape)
                 .padding(18.dp),
         ) {
-            // ① 状态 + 时长 + 开关
+            // ① 吉祥物 + 状态 + 时长 + 开关
             Row(verticalAlignment = Alignment.CenterVertically) {
-                BreathingDot(statusColor, connected || connecting)
+                MascotAvatar(size = 44.dp, radius = 15.dp)
+                Spacer(Modifier.width(11.dp))
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        BreathingDot(statusColor, connected || connecting, size = 8.dp)
+                        Spacer(Modifier.width(7.dp))
+                        Text(
+                            statusText,
+                            color = if (connected) Accent else if (connecting) Amber else Text2,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                        if (connected && state.desiredRunning) {
+                            Spacer(Modifier.width(9.dp))
+                            UptimeLabel(running = true)
+                        }
+                    }
+                    if (!connected && !connecting) {
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            if (state.lastError.isNotBlank()) "隧道未建立" else "流量直连中 · 点开关接管",
+                            style = metaStyle(Text3),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
                 Spacer(Modifier.width(8.dp))
-                Text(
-                    statusText,
-                    color = if (connected) Accent else if (connecting) Amber else Text2,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.width(10.dp))
-                UptimeLabel(running = connected)
-                Spacer(Modifier.weight(1f))
-                IosSwitch(checked = connected || connecting, onToggle = onToggle)
+                IosSwitch(checked = switchOn, onToggle = onToggle)
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(16.dp))
 
             // ② 当前出口：整张卡唯一的第一眼信息
             Text(
@@ -1456,7 +1799,7 @@ private fun HeroCard(
 
             // 出口 IP 画像：地址、机房/住宅属性、纯净度。只有隧道起来才有意义
             AnimatedVisibility(
-                visible = connected,
+                visible = connected && state.desiredRunning,
                 enter = fadeIn(tween(220, easing = EaseOut)) +
                     expandVertically(tween(280, easing = EaseOut)),
                 exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = EaseOut)),
@@ -1469,7 +1812,7 @@ private fun HeroCard(
 
             // ③④ 实时速率 + 走势：只有接了隧道才有意义，未连接时整块收起
             AnimatedVisibility(
-                visible = connected || connecting,
+                visible = (connected && state.desiredRunning) || connecting,
                 enter = fadeIn(tween(220, easing = EaseOut)) +
                     expandVertically(tween(280, easing = EaseOut)),
                 exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = EaseOut)),
@@ -1540,18 +1883,15 @@ private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit
         purity >= 60 -> Amber
         else -> Red
     }
-    val kindColor = when {
-        info == null -> Text3
-        info.proxy -> Red
-        info.hosting -> Amber
-        else -> Green
-    }
+    val kindColor = if (info == null) Text3 else Text2
     val retrySource = remember { MutableInteractionSource() }
+    val blockShape = RoundedCornerShape(16.dp)
     Column(
         Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
-            .background(Surface3.copy(alpha = 0.55f))
+            .clip(blockShape)
+            .background(Surface2)
+            .border(1.5.dp, Ink.copy(alpha = 0.8f), blockShape)
             .then(
                 if (info == null && !loading) {
                     Modifier.clickable(
@@ -1600,20 +1940,20 @@ private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit
             )
         }
         Spacer(Modifier.height(10.dp))
-        // 纯净度条：住宅满格接近走满，机房/代理会被压掉一大截
+        // 纯净度条：改回单色墨条（语义色只留给数字），避免和延迟色抢语义
         Box(
             Modifier
                 .fillMaxWidth()
-                .height(4.dp)
-                .clip(RoundedCornerShape(2.dp))
-                .background(Hairline),
+                .height(5.dp)
+                .clip(RoundedCornerShape(3.dp))
+                .background(Surface4),
         ) {
             Box(
                 Modifier
                     .fillMaxWidth(if (info == null) 0f else (purity / 100f).coerceIn(0.02f, 1f))
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(purityColor),
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(if (info == null) Surface4 else Ink),
             )
         }
     }
@@ -1621,13 +1961,15 @@ private fun EgressBlock(info: EgressInfo?, loading: Boolean, onRetry: () -> Unit
 
 @Composable
 private fun InlineTag(text: String, tint: Color) {
+    val shape = RoundedCornerShape(8.dp)
     Box(
         Modifier
-            .clip(RoundedCornerShape(7.dp))
-            .background(tint.copy(alpha = 0.14f))
+            .clip(shape)
+            .background(Surface3)
+            .border(1.dp, Ink.copy(alpha = 0.45f), shape)
             .padding(horizontal = 7.dp, vertical = 3.dp),
     ) {
-        Text(text, color = tint, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+        Text(text, color = tint, fontSize = 11.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -1875,7 +2217,7 @@ private fun TrafficChart(
         drawPath(
             downPath,
             color = Ink,
-            style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
         )
 
         // 末端：上行一枚小灰点，下行白点压黑晕 + 一条垂到基线的虚线
@@ -1904,47 +2246,51 @@ private fun IosSwitch(checked: Boolean, onToggle: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val thumbW by animateDpAsState(
-        targetValue = if (pressed) 32.dp else 28.dp,
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 480f),
+        targetValue = if (pressed) 34.dp else 28.dp,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 480f),
         label = "thumbW",
     )
     val offset by animateDpAsState(
         targetValue = when {
             checked && pressed -> 16.dp
-            checked -> 20.dp
+            checked -> 22.dp
             else -> 0.dp
         },
-        animationSpec = spring(dampingRatio = 0.72f, stiffness = 340f),
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
         label = "thumb",
     )
     val track by animateColorAsState(
-        targetValue = if (checked) Accent else Surface3,
+        targetValue = if (checked) Pink else Surface3,
         animationSpec = tween(220, easing = EaseOut),
         label = "track",
     )
     val thumbColor by animateColorAsState(
-        targetValue = if (checked) OnInk else Text2,
+        targetValue = if (checked) Surface else Surface2,
         animationSpec = tween(220, easing = EaseOut),
         label = "thumbColor",
     )
+    val pill = RoundedCornerShape(20.dp)
     Box(
         Modifier
-            .size(width = 52.dp, height = 32.dp)
-            .pressScale(src, pressedScale = 0.95f)
-            .clip(RoundedCornerShape(16.dp))
+            .size(width = 58.dp, height = 38.dp)
+            .pressScale(src, pressedScale = 0.94f)
+            .clip(pill)
             .background(track)
+            .border(2.dp, Ink, pill)
             .clickable(interactionSource = src, indication = null) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 onToggle()
             }
-            .padding(2.dp),
+            .padding(4.dp),
+        contentAlignment = Alignment.CenterStart,
     ) {
         Box(
             Modifier
                 .offset(x = offset)
-                .size(width = thumbW, height = 28.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(thumbColor),
+                .size(width = thumbW, height = 26.dp)
+                .clip(RoundedCornerShape(13.dp))
+                .background(thumbColor)
+                .border(1.5.dp, Ink, RoundedCornerShape(13.dp)),
         )
     }
 }
@@ -1955,18 +2301,29 @@ private fun ModeSegmented(
     labels: List<String>,
     onSelect: (Int) -> Unit,
 ) {
+    val segShape = RoundedCornerShape(22.dp)
     BoxWithConstraints(
         Modifier
             .fillMaxWidth()
-            .height(48.dp)
-            .clip(RoundedCornerShape(18.dp))
+            .height(50.dp)
+            .drawBehind {
+                val o = 2.5.dp.toPx()
+                drawRoundRect(
+                    color = Ink,
+                    topLeft = Offset(0f, o),
+                    size = size,
+                    cornerRadius = CornerRadius(22.dp.toPx(), 22.dp.toPx()),
+                )
+            }
+            .clip(segShape)
             .background(Surface)
+            .border(2.dp, Ink, segShape)
             .padding(4.dp),
     ) {
         val segW = maxWidth / labels.size
         val x by animateDpAsState(
             targetValue = segW * index,
-            animationSpec = spring(dampingRatio = 0.8f, stiffness = 400f),
+            animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
             label = "modeIndicator",
         )
         Box(
@@ -1974,7 +2331,7 @@ private fun ModeSegmented(
                 .offset(x = x)
                 .width(segW)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(RoundedCornerShape(16.dp))
                 .background(Ink),
         )
         Row(Modifier.fillMaxSize()) {
@@ -1999,7 +2356,7 @@ private fun ModeSegmented(
                         label,
                         color = color,
                         fontSize = 15.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                     )
                 }
             }
@@ -2009,12 +2366,14 @@ private fun ModeSegmented(
 
 @Composable
 private fun KindTag(text: String) {
+    val shape = RoundedCornerShape(8.dp)
     Box(
         Modifier
-            .clip(RoundedCornerShape(8.dp))
-            .background(Surface2)
+            .clip(shape)
+            .background(Surface3)
+            .border(1.dp, Ink.copy(alpha = 0.35f), shape)
             .padding(horizontal = 7.dp, vertical = 3.dp),
-    ) { Text(text, style = metaStyle(Text3)) }
+    ) { Text(text, style = metaMedium(Text2)) }
 }
 
 @Composable
@@ -2023,7 +2382,7 @@ private fun ActiveSubCard(sub: Subscription?, onOpen: () -> Unit) {
     Column(
         Modifier
             .fillMaxWidth()
-            .surfaceCard(16.dp, Surface)
+            .surfaceCard(22.dp, Surface)
             .pressScale(src, 0.985f)
             .clickable(interactionSource = src, indication = null, onClick = onOpen),
     ) {
@@ -2111,7 +2470,7 @@ private fun ConfigPanel(
     Column(
         Modifier
             .fillMaxWidth()
-            .surfaceCard(16.dp, Surface)
+            .surfaceCard(22.dp, Surface)
             .pressScale(cardSrc, 0.985f)
             .clickable(interactionSource = cardSrc, indication = null, onClick = onOpen),
     ) {
@@ -2203,19 +2562,19 @@ private fun TestButton(testing: Boolean, enabled: Boolean, onClick: () -> Unit) 
     )
     Row(
         Modifier
-            .height(40.dp)
+            .height(42.dp)
             .pressScale(src, if (enabled) 0.95f else 1f)
-            .clip(RoundedCornerShape(20.dp))
+            .clip(RoundedCornerShape(21.dp))
             .background(Surface)
-            .border(1.dp, Hairline, RoundedCornerShape(20.dp))
-            .clickable(interactionSource = src, indication = null, enabled = enabled && !testing, onClick = onClick)
+            .border(1.5.dp, Ink, RoundedCornerShape(21.dp))
+            .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (testing) {
             Box(Modifier.size(7.dp).graphicsLayer { this.alpha = alpha }.clip(CircleShape).background(Amber))
             Spacer(Modifier.width(6.dp))
-            Text("测速中", style = metaMedium(Amber))
+            Text("测速中 · 取消", style = metaMedium(Amber))
         } else {
             AppIcon(IconKind.Pulse, if (enabled) Text2 else Text3, 16.dp)
             Spacer(Modifier.width(6.dp))
@@ -2228,27 +2587,22 @@ private fun TestButton(testing: Boolean, enabled: Boolean, onClick: () -> Unit) 
 private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
     val src = remember { MutableInteractionSource() }
     val bg by animateColorAsState(
-        targetValue = if (selected) Surface3 else Surface,
+        targetValue = if (selected) Ink else Surface,
         animationSpec = tween(190, easing = EaseOut),
         label = "chipBg",
     )
     val fg by animateColorAsState(
-        targetValue = if (selected) TextMain else Text2,
+        targetValue = if (selected) OnInk else Text2,
         animationSpec = tween(190, easing = EaseOut),
         label = "chipFg",
     )
-    val line by animateColorAsState(
-        targetValue = if (selected) Color.Transparent else Hairline,
-        animationSpec = tween(190, easing = EaseOut),
-        label = "chipLine",
-    )
     Box(
         Modifier
-            .height(34.dp)
+            .height(36.dp)
             .pressScale(src, 0.95f)
-            .clip(RoundedCornerShape(17.dp))
+            .clip(RoundedCornerShape(18.dp))
             .background(bg)
-            .border(1.dp, line, RoundedCornerShape(17.dp))
+            .border(1.5.dp, Ink, RoundedCornerShape(18.dp))
             .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 14.dp),
         contentAlignment = Alignment.Center,
@@ -2257,7 +2611,7 @@ private fun FilterChip(label: String, selected: Boolean, onClick: () -> Unit) {
             label,
             color = fg,
             fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
         )
     }
@@ -2268,14 +2622,14 @@ private fun SearchField(query: String, onQueryChange: (String) -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .height(44.dp)
-            .clip(RoundedCornerShape(16.dp))
+            .height(46.dp)
+            .clip(RoundedCornerShape(18.dp))
             .background(Surface)
-            .border(1.dp, Hairline, RoundedCornerShape(16.dp))
+            .border(2.dp, Ink, RoundedCornerShape(18.dp))
             .padding(start = 14.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AppIcon(IconKind.Search, Text3, 18.dp)
+        AppIcon(IconKind.Search, Text2, 18.dp)
         Spacer(Modifier.width(8.dp))
         Box(Modifier.weight(1f)) {
             if (query.isEmpty()) {
@@ -2353,7 +2707,7 @@ private fun NodeRow(
         Modifier
             .fillMaxWidth()
             .heightIn(min = 60.dp)
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(16.dp))
             .background(bg)
             .clickable(interactionSource = src, indication = null, enabled = enabled) {
                 haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -2368,7 +2722,7 @@ private fun NodeRow(
                 color = fg,
                 fontSize = 14.sp,
                 lineHeight = 19.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -2447,29 +2801,29 @@ private fun EmptyState(
             .surfaceCard(20.dp, Surface)
             .padding(20.dp),
     ) {
-        Box(
-            Modifier
-                .size(46.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Surface2),
-            contentAlignment = Alignment.Center,
-        ) { AppIcon(icon, Text2, 20.dp) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            MascotAvatar(size = 54.dp, radius = 17.dp)
+            Spacer(Modifier.width(10.dp))
+            PawPrint(size = 22.dp, modifier = Modifier.padding(top = 14.dp))
+            PawPrint(size = 14.dp, color = Color(0xFFD5DBE8), modifier = Modifier.padding(top = 30.dp))
+        }
         Spacer(Modifier.height(16.dp))
         Text(title, style = sectionStyle())
         Spacer(Modifier.height(6.dp))
-        Text(body, style = bodyStyle(Text3))
+        Text(body, style = bodyStyle(Text2))
         Spacer(Modifier.height(18.dp))
         val src = remember { MutableInteractionSource() }
         Box(
             Modifier
-                .height(38.dp)
+                .height(40.dp)
                 .pressScale(src, 0.95f)
-                .clip(RoundedCornerShape(19.dp))
-                .background(Surface3)
+                .clip(RoundedCornerShape(20.dp))
+                .background(Ink)
+                .border(1.5.dp, Ink, RoundedCornerShape(20.dp))
                 .clickable(interactionSource = src, indication = null, onClick = onAction)
                 .padding(horizontal = 18.dp),
             contentAlignment = Alignment.Center,
-        ) { Text(actionLabel, color = TextMain, style = bodyMedium(TextMain)) }
+        ) { Text(actionLabel, color = OnInk, style = bodyMedium(OnInk)) }
     }
 }
 
@@ -2645,7 +2999,10 @@ private fun SettingsScreen(
     val appVersion = remember {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "—"
     }
+    val canDisconnect = state.running && state.desiredRunning
+    var showPrivacy by remember { mutableStateOf(false) }
 
+    Box(Modifier.fillMaxSize()) {
     LazyColumn(
         Modifier.fillMaxSize(),
         contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 96.dp),
@@ -2695,12 +3052,12 @@ private fun SettingsScreen(
                 )
                 SettingDivider()
                 SettingRow(
-                    title = if (state.running) "断开连接" else "当前未连接",
-                    subtitle = if (state.running) "系统流量回到直连，读数清零" else "打开开关即可接管流量",
+                    title = if (canDisconnect) "断开连接" else if (state.running) "正在断开…" else "当前未连接",
+                    subtitle = if (canDisconnect) "滑动确认后断开 · 流量回到直连" else "打开开关即可接管流量",
                     value = "",
-                    showChevron = state.running,
-                    enabled = state.running,
-                    danger = state.running,
+                    showChevron = canDisconnect,
+                    enabled = canDisconnect,
+                    danger = canDisconnect,
                     onClick = onRequestDisconnect,
                 )
             }
@@ -2725,6 +3082,91 @@ private fun SettingsScreen(
                     showChevron = false,
                     onClick = {},
                 )
+                SettingDivider()
+                SettingRow(
+                    title = "隐私政策",
+                    subtitle = "不收集个人数据 · 第三方 SDK 清单",
+                    value = "查看",
+                    showChevron = true,
+                    onClick = { showPrivacy = true },
+                )
+            }
+        }
+    }
+        if (showPrivacy) {
+            PrivacyOverlay(onDismiss = { showPrivacy = false })
+        }
+    }
+}
+
+/** 隐私政策浮层（P2-5）：纯本地说明，与仓库根目录 PRIVACY.md 保持一致。 */
+@Composable
+private fun PrivacyOverlay(onDismiss: () -> Unit) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    BackHandler(enabled = shown) { onDismiss() }
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.5f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+        )
+        AnimatedVisibility(
+            visible = shown,
+            enter = scaleIn(
+                animationSpec = tween(250, easing = PopIn),
+                initialScale = 0.88f,
+            ) + fadeIn(tween(200, easing = PopIn)),
+            exit = scaleOut(animationSpec = tween(190, easing = EaseOut), targetScale = 0.94f) + fadeOut(tween(160)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 440.dp)
+                    .fillMaxWidth(0.92f)
+                    .stickerPopup(28.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白区点击 */ }
+                    .padding(20.dp),
+            ) {
+                Text("隐私政策", style = dialogStyle())
+                Spacer(Modifier.height(10.dp))
+                Column(
+                    Modifier
+                        .heightIn(max = 360.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text("SiphonGe 是一款本地代理客户端，不设账号体系，也不向开发者或任何第三方上传浏览记录、流量内容或设备标识。", style = bodyStyle(Text2))
+                    Text("1. 本地存储：订阅配置、订阅链接与节点凭据使用 Android Keystore 生成的 AES-256-GCM 密钥加密后保存在应用私有目录；网关配置仅在隧道运行期间解密给内核读取，断开即清理。卸载应用会同时删除这些数据。", style = bodyStyle(Text2))
+                    Text("2. 网络访问：仅在你主动添加/刷新订阅时访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔执行。", style = bodyStyle(Text2))
+                    Text("3. 第三方 SDK：\n· AndroidX / Jetpack Compose（界面）\n· HttpURLConnection / 系统网络栈（订阅拉取）\n· Google ML Kit / ZXing（仅扫描二维码时调用相机，本地识别，不上传图片）\n· Go 内核（仓库内自研代码，随 APK 打包，无统计上报）", style = bodyStyle(Text2))
+                    Text("4. 权限说明：网络与 VPN 权限用于建立隧道；相机权限仅用于扫码导入；通知权限仅用于常驻运行状态展示。", style = bodyStyle(Text2))
+                    Text("5. 截屏保护：应用窗口启用了 FLAG_SECURE，系统截屏与最近任务预览不会显示节点与订阅信息。", style = bodyStyle(Text2))
+                }
+                Spacer(Modifier.height(16.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Ink)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onDismiss,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("知道了", color = OnInk, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
             }
         }
     }
@@ -2734,7 +3176,7 @@ private fun SettingsScreen(
 private fun SettingsSection(title: String, content: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.fillMaxWidth()) {
         Text(title, style = metaMedium(Text3), modifier = Modifier.padding(start = 4.dp, bottom = 10.dp))
-        Column(Modifier.fillMaxWidth().surfaceCard(16.dp, Surface), content = content)
+        Column(Modifier.fillMaxWidth().surfaceCard(22.dp, Surface), content = content)
     }
 }
 
@@ -2758,7 +3200,7 @@ private fun SettingRow(
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val rowBg by animateColorAsState(
-        targetValue = if (pressed && enabled) Surface2 else Color.Transparent,
+        targetValue = if (pressed && enabled) PinkSoft else Color.Transparent,
         animationSpec = tween(140),
         label = "settingBg",
     )
@@ -2852,31 +3294,33 @@ private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
         BoxWithConstraints(
             Modifier
                 .fillMaxWidth()
-                .height(60.dp)
-                .shadow(
-                    elevation = 8.dp,
-                    shape = RoundedCornerShape(26.dp),
-                    clip = false,
-                    ambientColor = Color.Black.copy(alpha = 0.5f),
-                    spotColor = Color.Black.copy(alpha = 0.5f),
-                )
-                .clip(RoundedCornerShape(26.dp))
+                .height(62.dp)
+                .drawBehind {
+                    val o = 4.dp.toPx()
+                    drawRoundRect(
+                        color = Ink,
+                        topLeft = Offset(0f, o),
+                        size = size,
+                        cornerRadius = CornerRadius(28.dp.toPx(), 28.dp.toPx()),
+                    )
+                }
+                .clip(RoundedCornerShape(28.dp))
                 .background(Surface)
-                .border(1.dp, Hairline, RoundedCornerShape(26.dp)),
+                .border(2.dp, Ink, RoundedCornerShape(28.dp)),
         ) {
             val slotW = maxWidth / items.size
-            val pillW = 54.dp
+            val pillW = 56.dp
             val x by animateDpAsState(
                 targetValue = slotW * tab + (slotW - pillW) / 2,
-                animationSpec = spring(dampingRatio = 0.8f, stiffness = 360f),
+                animationSpec = spring(dampingRatio = 0.6f, stiffness = 380f),
                 label = "tabPill",
             )
             Box(
                 Modifier
-                    .offset(x = x, y = 8.dp)
+                    .offset(x = x, y = 9.dp)
                     .width(pillW)
                     .height(44.dp)
-                    .clip(RoundedCornerShape(16.dp))
+                    .clip(RoundedCornerShape(17.dp))
                     .background(Ink),
             )
             Row(Modifier.fillMaxSize()) {
@@ -2907,14 +3351,14 @@ private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
                                 scaleX = 0.97f + 0.05f * lift
                                 scaleY = 0.97f + 0.05f * lift
                             },
-                        ) { AppIcon(item.icon, contentColor, 19.dp, 2.dp) }
+                        ) { AppIcon(item.icon, contentColor, 19.dp, 2.2.dp) }
                         Spacer(Modifier.height(2.dp))
                         Text(
                             item.label,
                             color = contentColor,
                             fontSize = 11.sp,
                             lineHeight = 14.sp,
-                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         )
                     }
                 }
@@ -2929,12 +3373,17 @@ private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
 
 @Composable
 private fun ToastHost(text: String?, modifier: Modifier = Modifier) {
-    Box(modifier.padding(horizontal = 20.dp, vertical = 16.dp)) {
+    // Toast 轻提示：顶部滑入、胶囊形、不遮挡底部 dock 与主操作（advanced-popup-design §5）
+    Box(
+        modifier
+            .statusBarsPadding()
+            .padding(horizontal = 20.dp, vertical = 8.dp),
+    ) {
         AnimatedVisibility(
             visible = text != null,
-            enter = fadeIn(tween(160, easing = EaseOut)) +
-                slideInVertically(tween(240, easing = EaseOut)) { it / 3 },
-            exit = fadeOut(tween(140)) + slideOutVertically(tween(180)) { it / 4 },
+            enter = fadeIn(tween(200, easing = PopIn)) +
+                slideInVertically(tween(220, easing = PopIn)) { -it },
+            exit = fadeOut(tween(180)) + slideOutVertically(tween(200)) { -it / 2 },
         ) { ToastPill(text.orEmpty()) }
     }
 }
@@ -2943,15 +3392,23 @@ private fun ToastHost(text: String?, modifier: Modifier = Modifier) {
 private fun ToastPill(text: String) {
     Row(
         Modifier
-            .clip(RoundedCornerShape(16.dp))
-            .background(Surface2)
-            .border(1.dp, HairlineStrong, RoundedCornerShape(16.dp))
-            .padding(horizontal = 16.dp, vertical = 11.dp),
+            .drawBehind {
+                val o = 3.dp.toPx()
+                drawRoundRect(
+                    color = Pink,
+                    topLeft = Offset(0f, o),
+                    size = size,
+                    cornerRadius = CornerRadius(24.dp.toPx(), 24.dp.toPx()),
+                )
+            }
+            .clip(RoundedCornerShape(24.dp))
+            .background(Ink)
+            .padding(horizontal = 18.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(6.dp).clip(CircleShape).background(Accent))
+        Box(Modifier.size(7.dp).clip(CircleShape).background(Pink))
         Spacer(Modifier.width(10.dp))
-        Text(text, color = TextMain, fontSize = 14.sp, lineHeight = 19.sp, maxLines = 2)
+        Text(text, color = OnInk, fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium, maxLines = 2)
     }
 }
 
@@ -2981,7 +3438,7 @@ private fun SpeedReportCard(report: SpeedReport, onDismiss: () -> Unit) {
     Row(
         Modifier
             .fillMaxWidth()
-            .surfaceCard(18.dp, Surface)
+            .surfaceCard(22.dp, Surface)
             .padding(start = 16.dp, end = 8.dp, top = 13.dp, bottom = 13.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -3031,7 +3488,7 @@ private fun ActionPill(
     val src = remember { MutableInteractionSource() }
     val pressed by src.collectIsPressedAsState()
     val bg by animateColorAsState(
-        targetValue = if (pressed && enabled) Surface2 else Surface,
+        targetValue = if (pressed && enabled) PinkSoft else Surface,
         animationSpec = tween(140),
         label = "actionBg",
     )
@@ -3041,7 +3498,7 @@ private fun ActionPill(
             .pressScale(src, if (enabled) 0.95f else 1f)
             .clip(RoundedCornerShape(20.dp))
             .background(bg)
-            .border(1.dp, Hairline, RoundedCornerShape(20.dp))
+            .border(1.5.dp, Ink, RoundedCornerShape(20.dp))
             .clickable(interactionSource = src, indication = null, enabled = enabled, onClick = onClick)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -3063,6 +3520,7 @@ private fun SoftChip(text: String, onClick: () -> Unit) {
             .pressScale(src, 0.94f)
             .clip(RoundedCornerShape(16.dp))
             .background(Surface2)
+            .border(1.25.dp, Ink.copy(alpha = 0.6f), RoundedCornerShape(16.dp))
             .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
@@ -3110,7 +3568,8 @@ private fun SubscriptionSheet(
     onDismiss: () -> Unit,
     onImport: () -> Unit,
     onSwitchSub: (Subscription) -> Unit,
-    onDeleteSub: (Subscription) -> Unit,
+    onRefreshSub: (Subscription) -> Unit,
+    onDeleteRequest: (Subscription) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var shown by remember { mutableStateOf(false) }
@@ -3130,7 +3589,7 @@ private fun SubscriptionSheet(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.34f))
+                .background(Color.Black.copy(alpha = 0.5f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -3139,18 +3598,17 @@ private fun SubscriptionSheet(
         AnimatedVisibility(
             visible = shown,
             enter = scaleIn(
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
-                initialScale = 0.9f,
-            ) + fadeIn(tween(150)),
-            exit = scaleOut(animationSpec = tween(180), targetScale = 0.94f) + fadeOut(tween(130)),
+                animationSpec = tween(250, easing = PopIn),
+                initialScale = 0.88f,
+            ) + fadeIn(tween(200, easing = PopIn)),
+            exit = scaleOut(animationSpec = tween(200, easing = EaseOut), targetScale = 0.94f) + fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.Center),
         ) {
             Column(
                 Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth(0.92f)
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(Surface)
+                    .stickerPopup(28.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -3213,7 +3671,10 @@ private fun SubscriptionSheet(
                                 sub = s,
                                 active = s.id == activeId,
                                 onSwitch = { onSwitchSub(s) },
-                                onDelete = { onDeleteSub(s) },
+                                onRefresh = if (s.kind == SubscriptionStore.KIND_REMOTE) {
+                                    { onRefreshSub(s) }
+                                } else null,
+                                onDelete = { onDeleteRequest(s) },
                             )
                         }
                     }
@@ -3247,6 +3708,7 @@ private fun NodePickerSheet(
     testing: String?,
     onDismiss: () -> Unit,
     onTest: (ProxyGroupUi) -> Unit,
+    onCancelTest: () -> Unit,
     onSelect: (ProxyGroupUi, ProxyMemberUi) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
@@ -3277,12 +3739,14 @@ private fun NodePickerSheet(
     }
     val isTesting = group != null && testing == group.name
     val canSearch = (group?.members?.size ?: 0) > 6
+    val dragY = remember { mutableFloatStateOf(0f) }
+    var sheetH by remember { mutableFloatStateOf(1f) }
 
     Box(Modifier.fillMaxSize()) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.34f))
+                .background(Color.Black.copy(alpha = 0.5f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -3291,27 +3755,34 @@ private fun NodePickerSheet(
         AnimatedVisibility(
             visible = shown,
             enter = slideInVertically(
-                animationSpec = spring(dampingRatio = 0.9f, stiffness = 340f),
+                animationSpec = tween(280, easing = PopIn),
                 initialOffsetY = { it },
-            ) + fadeIn(tween(160)),
-            exit = slideOutVertically(tween(200)) { it } + fadeOut(tween(140)),
+            ) + fadeIn(tween(200, easing = PopIn)),
+            exit = slideOutVertically(tween(200, easing = EaseOut)) { it } + fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.BottomCenter),
         ) {
             Column(
                 Modifier
                     .fillMaxWidth()
-                    .fillMaxHeight(0.92f)
-                    .clip(RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp))
-                    .background(Surface)
+                    .fillMaxHeight(0.9f)
+                    .graphicsLayer { translationY = dragY.floatValue }
+                    .onSizeChanged { sheetH = it.height.toFloat() }
+                    .sheetSurface(30.dp)
                     .navigationBarsPadding()
                     .padding(top = 10.dp, bottom = 10.dp),
             ) {
-                Box(Modifier.fillMaxWidth().height(22.dp), contentAlignment = Alignment.Center) {
+                // 头部整块可下拉关闭：跟手 1:1，松手按 20% 高度或 600px/s 提交
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .sheetDrag(dragY, { sheetH }, scope) { close() },
+                ) {
+                Box(Modifier.fillMaxWidth().height(24.dp), contentAlignment = Alignment.Center) {
                     Box(
                         Modifier
-                            .size(width = 36.dp, height = 4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(HairlineStrong)
+                            .size(width = 42.dp, height = 5.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Ink.copy(alpha = 0.35f))
                     )
                 }
                 Row(
@@ -3333,7 +3804,7 @@ private fun NodePickerSheet(
                         )
                     }
                     TestButton(testing = isTesting, enabled = group != null) {
-                        group?.let(onTest)
+                        if (isTesting) onCancelTest() else group?.let(onTest)
                     }
                     Spacer(Modifier.width(8.dp))
                     val xSrc = remember { MutableInteractionSource() }
@@ -3343,11 +3814,13 @@ private fun NodePickerSheet(
                             .pressScale(xSrc)
                             .clip(CircleShape)
                             .background(Surface)
+                            .border(1.5.dp, Ink, CircleShape)
                             .clickable(interactionSource = xSrc, indication = null) { close() },
                         contentAlignment = Alignment.Center,
                     ) {
                         AppIcon(IconKind.Close, Text2, 14.dp)
                     }
+                }
                 }
 
                 if (canSearch) {
@@ -3464,7 +3937,7 @@ private fun HubChip(label: String, selected: Boolean, onClick: () -> Unit) {
             .pressScale(src, 0.96f)
             .clip(RoundedCornerShape(14.dp))
             .background(if (selected) Ink else Surface)
-            .border(1.dp, if (selected) Color.Transparent else Hairline, RoundedCornerShape(14.dp))
+            .border(1.5.dp, Ink, RoundedCornerShape(14.dp))
             .clickable(interactionSource = src, indication = null, onClick = onClick)
             .padding(horizontal = 13.dp, vertical = 8.dp),
     ) {
@@ -3472,16 +3945,19 @@ private fun HubChip(label: String, selected: Boolean, onClick: () -> Unit) {
             label,
             color = if (selected) OnInk else Text2,
             fontSize = 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
     }
-}@Composable
+}
+
+@Composable
 private fun SubRow(
     sub: Subscription,
     active: Boolean,
     onSwitch: () -> Unit,
+    onRefresh: (() -> Unit)?,
     onDelete: () -> Unit,
 ) {
     val rowSrc = remember { MutableInteractionSource() }
@@ -3490,8 +3966,12 @@ private fun SubRow(
             .fillMaxWidth()
             .pressScale(rowSrc, 0.985f)
             .clip(RoundedCornerShape(16.dp))
-            .background(if (active) Surface3 else Surface2)
-            .border(1.dp, if (active) Ink.copy(alpha = 0.16f) else Hairline, RoundedCornerShape(16.dp))
+            .background(if (active) PinkSoft else Surface2)
+            .border(
+                if (active) 2.dp else 1.25.dp,
+                if (active) Ink else Ink.copy(alpha = 0.4f),
+                RoundedCornerShape(16.dp),
+            )
             .clickable(interactionSource = rowSrc, indication = null, onClick = onSwitch)
             .padding(start = 14.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -3517,6 +3997,23 @@ private fun SubRow(
                 "${sub.proxies} 节点 · ${sub.groups} 分组 · ${sub.addedLabel()}",
                 style = metaStyle(Text3),
             )
+        }
+        // 手动刷新（P2-1）：远端订阅随时可重拉，不用等自动刷新间隔
+        if (onRefresh != null) {
+            val refSrc = remember { MutableInteractionSource() }
+            Box(
+                Modifier
+                    .pressScale(refSrc, 0.94f)
+                    .clip(RoundedCornerShape(9.dp))
+                    .background(Surface)
+                    .border(1.dp, Hairline, RoundedCornerShape(9.dp))
+                    .clickable(interactionSource = refSrc, indication = null, onClick = onRefresh)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text("刷新", style = metaMedium(Text2))
+            }
+            Spacer(Modifier.width(6.dp))
         }
         if (active) {
             Box(
@@ -3603,24 +4100,12 @@ private fun ImportSheet(
         }
         pickedUri = uri
         pickedName = display
+        // 本地文件自动用文件名当名称（P2-3：不再强制用户手填名称/描述）
+        if (name.isBlank()) {
+            name = display.substringBeforeLast('.').ifBlank { "本地配置" }
+        }
         status = ""
         statusError = false
-    }
-
-    // 内核报错会把落盘路径和「配置校验失败：」这类前缀带出来，对用户没意义，收拾干净
-    fun shortErr(t: Throwable?): String {
-        var m = t?.message?.takeIf { it.isNotBlank() } ?: return "未知错误"
-        if (m.contains("Cleartext", ignoreCase = true)) {
-            return "这个地址是 http，系统只允许 https，换 https 再试"
-        }
-        val data = m.indexOf("/data/")
-        if (data > 6) m = m.substring(0, data).trimEnd(':', '：', ' ', '（', '(')
-        for (i in 0..2) {
-            val colon = m.indexOfFirst { it == '：' || it == ':' }
-            if (colon !in 1..8) break
-            m = m.substring(colon + 1)
-        }
-        return m.trim()
     }
 
     fun validate(): Boolean {
@@ -3630,8 +4115,6 @@ private fun ImportSheet(
             statusError = true
             return false
         }
-        if (name.isBlank()) return fail("请填写名称")
-        if (desc.isBlank()) return fail("请填写描述")
         val mins = interval.trim().toIntOrNull()
         if (mins == null) return fail("更新间隔要填数字（分钟）")
         if (kind == SubscriptionStore.KIND_REMOTE) {
@@ -3657,7 +4140,12 @@ private fun ImportSheet(
     }
 
     fun doImport() {
-        Log.i("SiphonQr", "doImport kind=$kind name=$name desc=$desc url=$url interval=$interval")
+        // TC-SEC-02：订阅 URL 可能内嵌 token，日志只记录脱敏后的 scheme://host 与长度
+        Log.i(
+            "SiphonQr",
+            "doImport kind=$kind hasName=${name.isNotBlank()} hasDesc=${desc.isNotBlank()} " +
+                "url=${maskUrl(url)} hasUa=${ua.isNotBlank()} interval=$interval",
+        )
         if (!validate()) return
         busy = true
         statusError = false
@@ -3665,6 +4153,14 @@ private fun ImportSheet(
         scope.launch {
             val err = withContext(Dispatchers.IO) {
                 runCatching {
+                    // 名称/描述留空时给出合理默认值（P2-3）
+                    val finalName = name.trim().ifBlank {
+                        if (kind == SubscriptionStore.KIND_REMOTE) SubscriptionStore.nameOfUrl(url, 1)
+                        else pickedName.substringBeforeLast('.').ifBlank { "本地配置" }
+                    }
+                    val finalDesc = desc.trim().ifBlank {
+                        if (kind == SubscriptionStore.KIND_REMOTE) "订阅配置" else "本地配置"
+                    }
                     val probe = if (kind == SubscriptionStore.KIND_REMOTE) {
                         SubscriptionStore.probeRemote(context, url.trim(), ua.trim())
                     } else {
@@ -3677,8 +4173,8 @@ private fun ImportSheet(
                         context,
                         probe,
                         SubMeta(
-                            name = name.trim(),
-                            desc = desc.trim(),
+                            name = finalName,
+                            desc = finalDesc,
                             kind = if (kind == SubscriptionStore.KIND_REMOTE) {
                                 SubscriptionStore.KIND_REMOTE
                             } else {
@@ -3689,12 +4185,13 @@ private fun ImportSheet(
                             intervalMin = interval.trim().toIntOrNull() ?: 0,
                         ),
                     )
-                    SubscriptionStore.activate(context, sub, configFile)
+                    SubscriptionStore.activate(context, sub, configFile, materialize = running)
                 }.exceptionOrNull()
             }
             busy = false
             if (err != null) {
-                status = shortErr(err)
+                Log.w("SiphonImport", "import failed: ${err.javaClass.simpleName}")
+                status = friendlyError(err)
                 statusError = true
             } else {
                 finish()
@@ -3719,7 +4216,7 @@ private fun ImportSheet(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = if (done) 0.10f else 0.42f))
+                .background(Color.Black.copy(alpha = if (done) 0.10f else 0.5f))
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -3729,10 +4226,10 @@ private fun ImportSheet(
         AnimatedVisibility(
             visible = shown,
             enter = scaleIn(
-                animationSpec = spring(dampingRatio = 0.82f, stiffness = 420f),
-                initialScale = 0.92f,
-            ) + fadeIn(tween(150, easing = EaseOut)),
-            exit = scaleOut(animationSpec = tween(180, easing = EaseOut), targetScale = 0.95f) + fadeOut(tween(130)),
+                animationSpec = tween(250, easing = PopIn),
+                initialScale = 0.88f,
+            ) + fadeIn(tween(200, easing = PopIn)),
+            exit = scaleOut(animationSpec = tween(200, easing = EaseOut), targetScale = 0.95f) + fadeOut(tween(160)),
             modifier = Modifier.align(Alignment.Center),
         ) {
             Column(
@@ -3740,8 +4237,7 @@ private fun ImportSheet(
                     .widthIn(max = 440.dp)
                     .fillMaxWidth(0.94f)
                     .heightIn(max = 660.dp)
-                    .clip(RoundedCornerShape(26.dp))
-                    .background(Surface)
+                    .stickerPopup(28.dp)
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
@@ -3793,8 +4289,8 @@ private fun ImportSheet(
                     FormField(
                         label = "名称",
                         value = name,
-                        placeholder = "给这份订阅起个名字",
-                        required = true,
+                        placeholder = "选填，留空自动命名",
+                        required = false,
                         enabled = !busy && !done,
                         onValueChange = { name = it; if (statusError) { status = ""; statusError = false } },
                     )
@@ -3803,8 +4299,8 @@ private fun ImportSheet(
                     FormField(
                         label = "描述",
                         value = desc,
-                        placeholder = "一句话说明用途，比如：机场 A · 备用",
-                        required = true,
+                        placeholder = "选填，比如：机场 A · 备用",
+                        required = false,
                         enabled = !busy && !done,
                         onValueChange = { desc = it; if (statusError) { status = ""; statusError = false } },
                     )
@@ -3824,7 +4320,7 @@ private fun ImportSheet(
                         FormField(
                             label = "User Agent",
                             value = ua,
-                            placeholder = "选填，默认 SiphonGe/0.5 (Android)",
+                            placeholder = "选填，默认 SiphonGe/0.51 (Android)",
                             required = false,
                             enabled = !busy && !done,
                             onValueChange = { ua = it },
@@ -3919,7 +4415,7 @@ private fun ImportSheet(
                             .height(52.dp)
                             .pressScale(ctaSrc, if (ctaEnabled) 0.98f else 1f)
                             .clip(RoundedCornerShape(16.dp))
-                            .background(if (done) Accent else if (busy) Surface3 else Ink)
+                            .background(if (done) Color.Transparent else if (busy) Surface3 else Ink)
                             .clickable(interactionSource = ctaSrc, indication = null, enabled = ctaEnabled) {
                                 Log.i("SiphonQr", "cta clicked busy=$busy done=$done")
                                 doImport()
@@ -3927,13 +4423,7 @@ private fun ImportSheet(
                         contentAlignment = Alignment.Center,
                     ) {
                         if (done) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                val check = remember { Animatable(0f) }
-                                LaunchedEffect(done) { check.animateTo(1f, tween(240, easing = EaseOut)) }
-                                AnimatedCheck(progress = check.value, color = OnInk, size = 20.dp)
-                                Spacer(Modifier.width(8.dp))
-                                Text("已导入", color = OnInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                            }
+                            DoneBurstBadge()
                         } else if (busy) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Spinner(16.dp, Text2)
@@ -4460,30 +4950,35 @@ private fun SwipeConfirm(enabled: Boolean, onCommit: () -> Unit) {
                 .fillMaxSize()
                 .clip(RoundedCornerShape(28.dp))
                 .background(Surface2)
-                .border(1.dp, trackLine, RoundedCornerShape(28.dp))
+                .border(2.dp, Ink, RoundedCornerShape(28.dp))
                 .pointerInput(enabled) {
                     if (!enabled) return@pointerInput
+                    val tracker = VelocityTracker()
                     fun settleBack() {
                         scope.launch {
-                            Animatable(dragX).animateTo(0f, spring(dampingRatio = 0.82f, stiffness = 340f)) {
+                            Animatable(dragX).animateTo(0f, spring(dampingRatio = 0.72f, stiffness = 300f)) {
                                 dragX = value
                             }
                         }
                     }
                     detectHorizontalDragGestures(
+                        onDragStart = { tracker.resetTracking() },
                         onHorizontalDrag = { change, dragAmount ->
                             change.consume()
+                            tracker.addPosition(change.uptimeMillis, change.position)
                             if (!busy) dragX = (dragX + dragAmount).coerceIn(0f, maxDragPx)
                         },
                         onDragEnd = {
                             if (!busy) {
+                                // Swipe Confirm 提交判定：位移 ≥ 0.85 或 速度 ≥ 600px/s（OR）
                                 val p = dragX / maxDragPx
-                                if (p >= 0.85f) {
+                                val vx = tracker.calculateVelocity().x
+                                if (p >= 0.85f || vx >= 600f) {
                                     busy = true
                                     scope.launch {
                                         Animatable(dragX).animateTo(
                                             maxDragPx,
-                                            spring(dampingRatio = 0.86f, stiffness = 380f),
+                                            spring(dampingRatio = 0.6f, stiffness = 280f),
                                         ) { dragX = value }
                                         onCommit()
                                     }
@@ -4538,6 +5033,174 @@ private fun SwipeConfirm(enabled: Boolean, onCommit: () -> Unit) {
                 contentAlignment = Alignment.Center,
             ) {
                 AppIcon(IconKind.ChevronDoubleRight, OnInk, 20.dp, 2.2.dp)
+            }
+        }
+    }
+}
+
+/** 设置页「断开连接」的滑动确认弹层（P2-2）：复用 SwipeConfirm，滑到 85% 才提交。 */
+@Composable
+private fun SwipeDisconnectSheet(onDismiss: () -> Unit, onCommit: () -> Unit) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    BackHandler(enabled = shown) { onDismiss() }
+    val scope = rememberCoroutineScope()
+    val dragY = remember { mutableFloatStateOf(0f) }
+    var sheetH by remember { mutableFloatStateOf(1f) }
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.5f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+        )
+        AnimatedVisibility(
+            visible = shown,
+            enter = slideInVertically(
+                animationSpec = tween(280, easing = PopIn),
+                initialOffsetY = { it },
+            ) + fadeIn(tween(200, easing = PopIn)),
+            exit = slideOutVertically(tween(200, easing = EaseOut)) { it } + fadeOut(tween(160)),
+            modifier = Modifier.align(Alignment.BottomCenter),
+        ) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer { translationY = dragY.floatValue }
+                    .onSizeChanged { sheetH = it.height.toFloat() }
+                    .sheetSurface(30.dp)
+                    .navigationBarsPadding()
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白区点击 */ }
+                    .padding(start = 20.dp, end = 20.dp, top = 10.dp, bottom = 18.dp),
+            ) {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .sheetDrag(dragY, { sheetH }, scope) { onDismiss() },
+                ) {
+                    Box(Modifier.fillMaxWidth().height(24.dp), contentAlignment = Alignment.Center) {
+                        Box(
+                            Modifier
+                                .size(width = 42.dp, height = 5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(Ink.copy(alpha = 0.35f))
+                        )
+                    }
+                    Text("断开连接", style = dialogStyle())
+                    Spacer(Modifier.height(4.dp))
+                    Text("系统流量将回到直连，累计读数清零。向右滑动下方轨道确认。", style = metaStyle(Text3))
+                }
+                Spacer(Modifier.height(12.dp))
+                SwipeConfirm(enabled = true) { onCommit() }
+                Spacer(Modifier.height(10.dp))
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(46.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Surface2)
+                        .border(1.5.dp, Ink, RoundedCornerShape(16.dp))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = onDismiss,
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("取消", color = Text2, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                }
+            }
+        }
+    }
+}
+
+/** 通用二次确认弹窗（P2-1 删除订阅等破坏性操作）。 */
+@Composable
+private fun ConfirmDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    danger: Boolean = false,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
+    var shown by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { shown = true }
+    BackHandler(enabled = shown) { onDismiss() }
+    Box(Modifier.fillMaxSize()) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.5f))
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onDismiss,
+                ),
+        )
+        AnimatedVisibility(
+            visible = shown,
+            enter = scaleIn(
+                animationSpec = tween(240, easing = PopIn),
+                initialScale = 0.88f,
+            ) + fadeIn(tween(200, easing = PopIn)),
+            exit = scaleOut(animationSpec = tween(190, easing = EaseOut), targetScale = 0.94f) + fadeOut(tween(150)),
+            modifier = Modifier.align(Alignment.Center),
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 360.dp)
+                    .fillMaxWidth(0.86f)
+                    .stickerPopup(28.dp)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                    ) { /* 吞掉空白区点击 */ }
+                    .padding(20.dp),
+            ) {
+                Text(title, style = dialogStyle())
+                Spacer(Modifier.height(8.dp))
+                Text(message, style = bodyStyle(Text2))
+                Spacer(Modifier.height(18.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(Surface2)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onDismiss,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("取消", color = Text2, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    }
+                    Box(
+                        Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(if (danger) Red else Ink)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                                onClick = onConfirm,
+                            ),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(confirmLabel, color = Color.White, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
             }
         }
     }

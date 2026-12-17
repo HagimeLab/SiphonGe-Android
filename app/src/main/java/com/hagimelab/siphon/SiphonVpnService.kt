@@ -20,16 +20,20 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.net.Inet4Address
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 data class VpnState(
     val running: Boolean = false,
     val connecting: Boolean = false,
+    /** 用户最后一次操作的意图（true=要连接，false=要断开）。UI 开关与 toggle 都以它为准，避免状态滞后导致「点断开反而连上」。 */
+    val desiredRunning: Boolean = false,
     val message: String = "未连接",
     val lastError: String = "",
     val upBytes: Long = 0L,
@@ -61,6 +65,13 @@ object VpnStateHolder {
  *   - 内核保证"接管失败时由它关闭 fd"：成功归内核，失败由 Go 侧关闭，
  *     壳不要再用 adoptFd 关第二次（否则可能误关被复用的 fd 号）；
  *   - 换网若 interfaceName 未变，走 resetNetwork()；变了才重新 establish + replaceFD()。
+ *
+ * 启停模型（v0.5.1 起）：
+ *   - onStartCommand 只记录「用户意图」desired（主线程，同步直达），不直接操作内核；
+ *   - 唯一的 worker 线程做 reconcile：把 running 收敛到 desired；
+ *     启动/停止期间如果意图又被翻转，当前操作返回后会立刻按最新意图再收敛一次；
+ *   - 所有生命周期回调（onRevoke/onDestroy/网络切换）都回到同一模型，
+ *     onDestroy 先等 worker 退出再兜底停内核，杜绝「旧实例 onDestroy 把新实例内核停掉」的竞态。
  */
 class SiphonVpnService : VpnService() {
 
@@ -73,6 +84,7 @@ class SiphonVpnService : VpnService() {
         const val ACTION_RESET = "com.hagimelab.siphon.RESET"
         const val PREFS = "siphon_prefs"
         const val KEY_MODE = "route_mode"
+        const val MSG_UNHEALTHY = "节点不可用 · 代理无响应，请检查节点或网络"
 
         @Volatile
         var running: Boolean = false
@@ -83,15 +95,70 @@ class SiphonVpnService : VpnService() {
             private set
 
         fun configFile(filesDir: File): File = File(filesDir, "config.yaml")
+
+        private const val DEFAULT_CONFIG = """mode: rule
+mixed-port: 7890
+allow-lan: false
+external-controller: 127.0.0.1:9090
+dns:
+  enable: true
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.19.0.0/16
+  nameserver:
+    - udp://223.5.5.5
+tun:
+  enable: true
+  stack: gvisor
+  mtu: 1500
+rules:
+  - MATCH,DIRECT"""
     }
 
-    private val worker = Executors.newSingleThreadScheduledExecutor()
+    private val worker = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "siphon-vpn-core").apply { isDaemon = true }
+    }
+    private val healthExec = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "siphon-vpn-health").apply { isDaemon = true }
+    }
+    // 100ms 流量轮询独占一条线程（v0.6）：此前它和 worker 共用单线程，
+    // 换网时 replaceFd / resetNetwork 会被最多 100ms 一次的 trafficJSON 轮询排队延迟，
+    // 虽然通常无感，但换网瞬间多等一截正是最不该慢的路径。
+    private val statExec = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "siphon-vpn-stats").apply { isDaemon = true }
+    }
+    @Volatile
     private var statsTask: ScheduledFuture<*>? = null
+    @Volatile
+    private var healthTask: ScheduledFuture<*>? = null
     private var lastIfName: String? = null
     private var lastNetwork: Network? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var notiTick = 0
     private var statTick = 0L
+
+    /** 用户意图：最后一次 START/STOP 命令。主线程写，worker 读。 */
+    @Volatile
+    private var desired: Boolean = false
+
+    /** onDestroy 开始后置位；所有异步回调见到它就收手。 */
+    @Volatile
+    private var destroyed: Boolean = false
+
+    /** 最近一次 onStartCommand 的 startId，stopSelfResult 用它判断是否还有更新的命令在路上。 */
+    @Volatile
+    private var lastStartId: Int = 0
+
+    private val reconcileQueued = AtomicBoolean(false)
+
+    /** 健康探活连续失败次数（仅 healthExec 线程读写）。 */
+    private var healthFailures = 0
+
+    @Volatile
+    private var unhealthy = false
+
+    /** 每次真正启停内核递增，用于丢弃上一代健康探活的迟到结果。 */
+    @Volatile
+    private var runGen: Long = 0L
 
     /** 上一次推到通知栏的文案，用来跳过重复提交 */
     private var lastNotiText = ""
@@ -113,58 +180,131 @@ class SiphonVpnService : VpnService() {
         super.onCreate()
         createChannel()
         Bridge.init(protector, upstreamDns())
+        Log.i(TAG, "service onCreate")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         // FGS 契约：startForegroundService 拉起后要尽快进前台。
         // 不能等内核启动成功——加载订阅 provider / geoip 可能超过 5 秒，
         // 超时会被系统判为 ForegroundServiceDidNotStartInTime。
-        startForeground(
-            NOTI_ID,
-            notification(if (intent?.action == ACTION_START && running) "内核运行中" else "正在启动…"),
-        )
-        when (intent?.action) {
-            ACTION_START -> worker.execute { startVpn() }
-            ACTION_STOP -> worker.execute { shutdown(stopService = true) }
-            ACTION_RESET -> worker.execute { resetNetwork() }
+        lastStartId = startId
+        val action = intent?.action
+        val fgText = when (action) {
+            ACTION_START -> if (running) "内核运行中" else "正在启动…"
+            ACTION_STOP -> if (running) "正在断开…" else "已断开"
+            else -> "内核运行中"
+        }
+        runCatching { startForeground(NOTI_ID, notification(fgText)) }
+        Log.i(TAG, "cmd action=$action startId=$startId running=$running desired=$desired")
+
+        when (action) {
+            ACTION_START -> {
+                desired = true
+                val nowRunning = running
+                VpnStateHolder.update { s ->
+                    s.copy(
+                        desiredRunning = true,
+                        connecting = !nowRunning,
+                        message = if (nowRunning) s.message else "正在启动内核…",
+                        lastError = if (nowRunning) s.lastError else "",
+                    )
+                }
+                scheduleReconcile()
+            }
+            ACTION_STOP -> {
+                desired = false
+                val nowRunning = running
+                VpnStateHolder.update { s ->
+                    s.copy(
+                        desiredRunning = false,
+                        connecting = false,
+                        message = if (nowRunning) "正在断开…" else "已断开",
+                    )
+                }
+                scheduleReconcile()
+            }
+            ACTION_RESET -> runCatching { worker.execute { resetNetwork() } }
             else -> {
                 // 系统重启后 intent 可能为空；没有可恢复的运行态，直接收摊
-                worker.execute { shutdown(stopService = true) }
+                desired = false
+                scheduleReconcile()
             }
         }
         return START_NOT_STICKY
     }
 
-    // ---------------- 启停 ----------------
+    // ---------------- 意图收敛 ----------------
+
+    private fun scheduleReconcile() {
+        if (destroyed) return
+        if (reconcileQueued.compareAndSet(false, true)) {
+            runCatching { worker.execute { reconcile() } }
+                .onFailure { reconcileQueued.set(false) }
+        }
+    }
+
+    /** 只有 worker 线程调用：把 running 收敛到 desired，直到二者一致或达到保护上限。 */
+    private fun reconcile() {
+        reconcileQueued.set(false)
+        if (destroyed) return
+        var guard = 0
+        while (guard++ < 8 && !destroyed) {
+            val want = desired
+            when {
+                want && !running -> startVpn()
+                !want && running -> shutdownInternal()
+                else -> break
+            }
+            if (desired == running) break
+        }
+        if (!desired && !running) finalizeStopped()
+    }
 
     private fun startVpn() {
-        if (running) {
-            startForeground(NOTI_ID, notification("内核运行中"))
-            return
-        }
+        if (destroyed || !desired) return
+        Log.i(TAG, "startVpn: begin")
         VpnStateHolder.update { it.copy(connecting = true, message = "正在启动内核…", lastError = "") }
 
         Bridge.init(protector, upstreamDns())
         val cfg = ensureConfig(filesDir)
+        if (destroyed || !desired) {
+            Log.i(TAG, "startVpn: cancelled before establish")
+            return
+        }
         val pfd = establish()
         if (pfd == null) {
             fail("establish() 返回 null（VPN 授权被撤销或系统拒绝）")
             return
         }
         val fd = pfd.detachFd()
+        if (destroyed || !desired) {
+            // 用户已取消启动：fd 还没交给内核，所有权仍在本进程，必须自己关
+            runCatching { ParcelFileDescriptor.adoptFd(fd).close() }
+            Log.i(TAG, "startVpn: cancelled before kernel start, fd closed")
+            return
+        }
 
         val err = runCatching { Bridge.start(cfg.absolutePath, fd) }.exceptionOrNull()
         if (err != null) {
             // fd 已由内核侧回收（core.Start 失败统一 DiscardPendingFD / tun.Start Close），
             // 这里不能再 adoptFd(fd).close()，否则会二次关闭可能已被复用的 fd 号。
-            fail(err.message ?: "bridge.start 失败")
+            fail("内核启动失败：${friendlyError(err)}")
+            return
+        }
+        if (destroyed || !desired) {
+            // 启动期间收到断开/服务销毁：内核已接管 fd，立刻回收，绝不留下「已连接」假象
+            Log.i(TAG, "startVpn: cancelled after kernel start, stopping kernel")
+            runCatching { Bridge.stop() }
             return
         }
 
         applySavedMode()
 
+        runGen++
         running = true
         lastError = ""
+        unhealthy = false
+        healthFailures = 0
         statWindow.clear()
         fastTick = 0L
         notiTick = 0
@@ -174,6 +314,7 @@ class SiphonVpnService : VpnService() {
             it.copy(
                 running = true,
                 connecting = false,
+                desiredRunning = true,
                 message = "运行中",
                 lastError = "",
                 downRate = 0L,
@@ -181,11 +322,13 @@ class SiphonVpnService : VpnService() {
                 tick = 0L,
             )
         }
-        startForeground(NOTI_ID, notification("内核运行中"))
+        runCatching { startForeground(NOTI_ID, notification("内核运行中")) }
         // 统计先起来：它决定 UI 上所有数字和曲线，先于网络监听启动，
         // 避免 watchNetwork() 异常时出现「界面已连接、统计全 0」的假活状态
         startStatsPolling()
         runCatching { watchNetwork() }
+        startHealthMonitor()
+        Log.i(TAG, "startVpn: connected, cfg=${cfg.name}")
     }
 
     private fun applySavedMode() {
@@ -199,11 +342,18 @@ class SiphonVpnService : VpnService() {
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTI_ID, notification(text)) }
     }
 
-    private fun shutdown(stopService: Boolean) {
+    /** 停内核并清状态；stopSelf 由 reconcile 收敛后统一做，避免把刚排队的 START 命令一起停掉。 */
+    private fun shutdownInternal() {
+        Log.i(TAG, "shutdown: begin")
+        runGen++
+        stopHealthMonitor()
         stopStatsPolling()
         unwatchNetwork()
         runCatching { Bridge.stop() }
         running = false
+        lastError = ""
+        unhealthy = false
+        healthFailures = 0
         lastIfName = null
         lastNetwork = null
         statWindow.clear()
@@ -215,7 +365,9 @@ class SiphonVpnService : VpnService() {
             it.copy(
                 running = false,
                 connecting = false,
+                desiredRunning = false,
                 message = "已断开",
+                lastError = "",
                 upBytes = 0L,
                 downBytes = 0L,
                 activeConns = 0L,
@@ -224,39 +376,98 @@ class SiphonVpnService : VpnService() {
                 tick = 0L,
             )
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        if (stopService) {
-            stopSelf()
+        // 运行时明文配置只在隧道存活期间存在：断开即删，凭据以加密保险库为准
+        runCatching { RuntimeConfig.cleanup(applicationContext, filesDir) }
+        Log.i(TAG, "shutdown: done")
+    }
+
+    private fun finalizeStopped() {
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnStateHolder.update { s ->
+            if (s.running || s.connecting || s.desiredRunning) {
+                s.copy(
+                    running = false,
+                    connecting = false,
+                    desiredRunning = false,
+                    message = if (s.lastError.isNotBlank()) "启动失败" else "已断开",
+                    upBytes = 0L,
+                    downBytes = 0L,
+                    activeConns = 0L,
+                    downRate = 0L,
+                    upRate = 0L,
+                    tick = 0L,
+                )
+            } else s
+        }
+        if (destroyed) return
+        val id = lastStartId
+        // stopSelfResult(id)：若期间又有更新的 START/STOP 命令进来（startId 更大），不会误停
+        runCatching {
+            if (id != 0) stopSelfResult(id) else stopSelf()
         }
     }
 
     private fun fail(msg: String) {
         lastError = msg
-        Log.e(TAG, msg)
+        desired = false
         running = false
+        unhealthy = false
+        runGen++
+        stopHealthMonitor()
+        stopStatsPolling()
+        unwatchNetwork()
+        Log.e(TAG, "fail: $msg")
         VpnStateHolder.update {
             it.copy(
                 running = false,
                 connecting = false,
+                desiredRunning = false,
                 message = "启动失败",
                 lastError = msg,
             )
         }
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
     }
 
     override fun onRevoke() {
-        worker.execute { shutdown(stopService = true) }
+        Log.i(TAG, "onRevoke")
+        desired = false
+        scheduleReconcile()
         super.onRevoke()
     }
 
     override fun onDestroy() {
+        Log.i(TAG, "service onDestroy (running=$running desired=$desired)")
+        destroyed = true
+        desired = false
+        runGen++
+        stopHealthMonitor()
         stopStatsPolling()
         unwatchNetwork()
+        // 先让 worker 把手头的原生调用做完并退出，再兜底停内核：
+        // 避免旧实例的清理动作落在新实例已经启动的内核上。
+        worker.shutdownNow()
+        runCatching { worker.awaitTermination(4, TimeUnit.SECONDS) }
+        healthExec.shutdownNow()
+        statExec.shutdownNow()
         runCatching { Bridge.stop() }
         running = false
-        worker.shutdownNow()
+        if (VpnStateHolder.state.value.let { it.running || it.connecting || it.desiredRunning }) {
+            VpnStateHolder.update {
+                it.copy(
+                    running = false,
+                    connecting = false,
+                    desiredRunning = false,
+                    message = "已断开",
+                    upBytes = 0L,
+                    downBytes = 0L,
+                    activeConns = 0L,
+                    downRate = 0L,
+                    upRate = 0L,
+                    tick = 0L,
+                )
+            }
+        }
+        runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
         super.onDestroy()
     }
 
@@ -277,7 +488,17 @@ class SiphonVpnService : VpnService() {
             .setBlocking(false)
         // 放行自身，否则内核的上游连接会被自己抓回来
         runCatching { builder.addDisallowedApplication(packageName) }
-        return builder.establish()
+        val pfd = builder.establish() ?: return null
+        // Android 5+：告诉系统这条 VPN 的底层网络是哪张网卡。
+        // 不设的话系统按"默认网络"猜，双卡 / Wi-Fi+蜂窝切换瞬间容易出现短暂路由黑洞；
+        // 显式设置后系统知道流量实际走哪张网，tethering 与计费判定也更准。
+        applyUnderlying(currentNetworkInfo().first)
+        return pfd
+    }
+
+    /** 把 VPN 的底层网络告诉系统；null 表示交回系统默认网络。 */
+    private fun applyUnderlying(net: Network?) {
+        runCatching { setUnderlyingNetworks(if (net == null) null else arrayOf(net)) }
     }
 
     private fun currentNetworkInfo(): Pair<Network?, String?> {
@@ -299,7 +520,7 @@ class SiphonVpnService : VpnService() {
         var ignoreInitial = true
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                if (!running) return
+                if (!running || !desired || destroyed) return
                 val name = cm.getLinkProperties(network)?.interfaceName
                 if (ignoreInitial) {
                     ignoreInitial = false
@@ -308,21 +529,28 @@ class SiphonVpnService : VpnService() {
                     }
                 }
                 lastNetwork = network
-                worker.execute {
-                    if (!running) return@execute
-                    // 网卡切换时更新内核上游 DNS
-                    Bridge.init(protector, upstreamDns())
-                    if (name == null || name == lastIfName) {
-                        resetNetwork()
-                    } else {
-                        replaceFd(name)
+                // 底层网卡变了立刻同步给系统（回调线程直接调即可，不必排到 worker）
+                applyUnderlying(network)
+                runCatching {
+                    worker.execute {
+                        if (!running || !desired || destroyed) return@execute
+                        // 网卡切换时更新内核上游 DNS
+                        Bridge.init(protector, upstreamDns())
+                        if (name == null || name == lastIfName) {
+                            resetNetwork()
+                        } else {
+                            replaceFd(name)
+                        }
                     }
                 }
             }
 
             override fun onLost(network: Network) {
-                if (!running) return
+                if (!running || !desired || destroyed) return
                 if (network == lastNetwork) {
+                    Log.i(TAG, "network lost")
+                    // 底层网卡丢了：交回系统默认网络，等 onAvailable 再绑定新网卡
+                    applyUnderlying(null)
                     VpnStateHolder.update { it.copy(message = "网络断开，等待重连…") }
                     updateNotification("网络断开，等待重连…")
                 }
@@ -340,10 +568,10 @@ class SiphonVpnService : VpnService() {
     }
 
     private fun resetNetwork() {
-        if (!running) return
+        if (!running || destroyed) return
         val err = runCatching { Bridge.resetNetwork() }.exceptionOrNull()
         if (err != null) {
-            val msg = err.message ?: "resetNetwork 失败"
+            val msg = friendlyError(err)
             lastError = msg
             VpnStateHolder.update { it.copy(lastError = msg) }
         } else {
@@ -352,12 +580,12 @@ class SiphonVpnService : VpnService() {
     }
 
     private fun replaceFd(ifName: String?) {
-        if (!running) return
+        if (!running || !desired || destroyed) return
         val newFd = establish()?.detachFd() ?: return
         val err = runCatching { Bridge.replaceFD(newFd) }.exceptionOrNull()
         if (err != null) {
             // 同上：replaceFD 失败时内核已负责回收 fd，壳不再二次关闭
-            val msg = err.message ?: "replaceFD 失败"
+            val msg = friendlyError(err)
             lastError = msg
             VpnStateHolder.update { it.copy(lastError = msg) }
         } else {
@@ -367,6 +595,52 @@ class SiphonVpnService : VpnService() {
         }
     }
 
+    // ---------------- 健康探活（P1-1：不再静默假连接） ----------------
+
+    private fun startHealthMonitor() {
+        stopHealthMonitor()
+        val gen = runGen
+        healthTask = healthExec.scheduleWithFixedDelay({
+            if (!running || !desired || destroyed || gen != runGen) return@scheduleWithFixedDelay
+            val ok = probeHealth()
+            if (!running || !desired || destroyed || gen != runGen) return@scheduleWithFixedDelay
+            if (ok) {
+                if (healthFailures > 0 || unhealthy) Log.i(TAG, "health recovered")
+                healthFailures = 0
+                if (unhealthy) {
+                    unhealthy = false
+                    VpnStateHolder.update { s ->
+                        if (s.message == "节点不可用") s.copy(lastError = "", message = "运行中") else s
+                    }
+                }
+            } else {
+                healthFailures++
+                Log.w(TAG, "health probe failed ($healthFailures)")
+                if (healthFailures >= 2 && !unhealthy) {
+                    unhealthy = true
+                    VpnStateHolder.update { it.copy(lastError = MSG_UNHEALTHY, message = "节点不可用") }
+                    updateNotification(MSG_UNHEALTHY)
+                    lastNotiText = MSG_UNHEALTHY
+                }
+            }
+        }, 2, 8, TimeUnit.SECONDS)
+    }
+
+    private fun stopHealthMonitor() {
+        healthTask?.cancel(false)
+        healthTask = null
+    }
+
+    /** 走当前策略组的第一组做一次真实出口探测；返回 true 表示代理链路可用。 */
+    private fun probeHealth(): Boolean {
+        val group = runCatching {
+            val arr = JSONArray(Bridge.proxiesJSON())
+            if (arr.length() > 0) arr.getJSONObject(0).optString("name") else ""
+        }.getOrDefault("")
+        val raw = runCatching { Bridge.egressJSON(group, 6000) }.getOrNull() ?: return false
+        return runCatching { !JSONObject(raw).has("error") }.getOrDefault(false)
+    }
+
     // ---------------- 流量轮询 ----------------
 
     private fun startStatsPolling() {
@@ -374,8 +648,8 @@ class SiphonVpnService : VpnService() {
         // 100ms 一个快周期：UI 上的实时速率要在 0.1 秒内刷出来。
         // 但曲线采样和累计数字仍然是 1 秒一次——每 10 个快周期才推进一个 statTick，
         // 否则 28 个采样点只能覆盖 2.8 秒，曲线会挤成一团。
-        statsTask = worker.scheduleAtFixedRate({
-            if (!running) return@scheduleAtFixedRate
+        statsTask = statExec.scheduleAtFixedRate({
+            if (!running || destroyed) return@scheduleAtFixedRate
             runCatching {
                 val obj = JSONObject(Bridge.trafficJSON())
                 val up = obj.optLong("up", 0L)
@@ -412,7 +686,7 @@ class SiphonVpnService : VpnService() {
                 // 通知栏速率跟随快周期走：每 2 个 100ms 周期推一次，约 0.2 秒。
                 // 但只在文本真的变了才 notify——流量平稳时反复提交同一条通知纯属浪费。
                 if (notiTick % 2 == 0) {
-                    val text = "↓ ${rateText(dd)} · ↑ ${rateText(du)} · $active 连接"
+                    val text = if (unhealthy) MSG_UNHEALTHY else "↓ ${rateText(dd)} · ↑ ${rateText(du)} · $active 连接"
                     if (text != lastNotiText) {
                         lastNotiText = text
                         updateNotification(text)
@@ -444,30 +718,16 @@ class SiphonVpnService : VpnService() {
         return dns?.hostAddress ?: "223.5.5.5"
     }
 
+    /** 内核运行用的明文配置：优先从加密保险库解密出当前订阅；没有订阅时写默认直连模板。 */
     private fun ensureConfig(dir: File): File {
         val f = configFile(dir)
-        if (!f.exists()) {
-            f.writeText(
-                """
-                mode: rule
-                mixed-port: 7890
-                allow-lan: false
-                external-controller: 127.0.0.1:9090
-                dns:
-                  enable: true
-                  enhanced-mode: fake-ip
-                  fake-ip-range: 198.19.0.0/16
-                  nameserver:
-                    - udp://223.5.5.5
-                tun:
-                  enable: true
-                  stack: gvisor
-                  mtu: 1500
-                rules:
-                  - MATCH,DIRECT
-                """.trimIndent()
-            )
+        if (f.exists() && f.length() > 0L) return f
+        if (RuntimeConfig.materializeActive(this, f)) {
+            Log.i(TAG, "ensureConfig: materialized active subscription from vault")
+            return f
         }
+        f.writeText(DEFAULT_CONFIG)
+        Log.i(TAG, "ensureConfig: wrote default direct template")
         return f
     }
 

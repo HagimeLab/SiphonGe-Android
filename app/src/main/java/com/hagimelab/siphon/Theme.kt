@@ -13,54 +13,66 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 // ---------------------------------------------------------------------------
-// 纸白仪表盘 · v3
+// 纸白仪表盘 · v4「猫耳贴纸」
 //
-// 追随参考稿的「黑白色系」：白纸底 + 纯白卡片 + 黑色实心块做唯一强调。
-// 原来的青柠品牌色退场，颜色只保留在必须表意的小面积上（连接点、延迟条、错误）。
+// 跟随应用图标的手绘贴纸气质：暖纸底 + 粗墨描边 + 实心硬阴影 +
+// 少量粉 / 琥珀点缀。原 v3 的纸白结构与留白纪律保留，只把材质
+// 从「极淡投影的纸片」换成「描边贴纸」：
 //
-// 四条纪律：
-// 1. 白纸底比纯白低半档，卡片靠极淡阴影浮起来，不靠描边；
-// 2. 黑色实心块 = 强调（选中行、分段滑块、主按钮、导航指示器）；
-// 3. 彩色只在状态语义里出现，且不铺面（圆点 / 条 / 单字）；
-// 4. 圆角 20 起，留白优先。
+// 1. 底：奶油纸 #F7F2E8（比纯白暖半档），卡片 #FFFDF8，向内再叠
+//    Surface2 / Surface3 做嵌套块；
+// 2. 线：所有强调 = 墨色 #1B1A18 粗描边（卡片 2dp）+ 同色硬阴影（偏移 3dp）；
+// 3. 色：粉 #F3A9AD（开关开态 / 高亮）、琥珀 #F2B84B（提示点）、
+//    语义色只做小面积表意，且都过了 4.5:1 对比度；
+// 4. 字：标题字重加到 Bold，圆角放大（卡片 22 / 浮层 30 起）。
 //
-// 字号收敛到 6 档：30 / 25 / 20 / 16 / 14 / 12 + 数据 19·13·12。
+// 字号：30 / 24 / 20 / 16 / 14 / 12 + 数据 19·15·13·11。
 // ---------------------------------------------------------------------------
 
-// 纸面：底比纯白低半档，白卡片才浮得起来
-val Bg = Color(0xFFF3F4F6)
-val Surface = Color(0xFFFFFFFF)
-val Surface2 = Color(0xFFFAFBFC)
-val Surface3 = Color(0xFFEDEFF2)
-val Surface4 = Color(0xFFE1E5EA)
+// 纸面：奶油底，白卡片才浮得起来
+val Bg = Color(0xFFF7F2E8)
+val Surface = Color(0xFFFFFDF8)
+val Surface2 = Color(0xFFFBF7EE)
+val Surface3 = Color(0xFFF1EADC)
+val Surface4 = Color(0xFFE6DECD)
 
-// 黑块：主 CTA、选中行、滑块、导航指示器
-val Ink = Color(0xFF101316)
-val OnInk = Color(0xFFFFFFFF)
-val OnInkMuted = Color(0xFF9AA4AE)
+// 墨色：主 CTA、选中行、滑块、导航指示器、描边、硬阴影
+val Ink = Color(0xFF1B1A18)
+val OnInk = Color(0xFFFFFDF8)
+val OnInkMuted = Color(0xFFA9A399)
 
-val TextMain = Color(0xFF101316)
-val Text2 = Color(0xFF5C6771)
-val Text3 = Color(0xFF97A1AA)
+val TextMain = Color(0xFF1B1A18)
+val Text2 = Color(0xFF5C564B)
+val Text3 = Color(0xFF6E675C)
 
-val Hairline = Color(0x14000000)
-val HairlineStrong = Color(0x26000000)
+val Hairline = Color(0x221B1A18)
+val HairlineStrong = Color(0x4D1B1A18)
 
-// 黑白色系里「强调」就是黑本身：曲线、大数字、选中态都用它
-val Accent = Color(0xFF101316)
-val AccentSoft = Color(0x0F101316)
-val AccentLine = Color(0x2E101316)
+// 「强调」就是墨本身：曲线、大数字、选中态都用它
+val Accent = Color(0xFF1B1A18)
+val AccentSoft = Color(0x141B1A18)
+val AccentLine = Color(0x661B1A18)
 
-// 语义色：只做小面积表意，不参与铺面
-val Green = Color(0xFF1B8A4B)
-val Amber = Color(0xFFB8760A)
-val Red = Color(0xFFC93B27)
+// 贴纸点缀：腮红粉（开关开态 / 徽标 / Toast 影子）、暖琥珀（提示点）
+val Pink = Color(0xFFF3A9AD)
+val PinkDeep = Color(0xFFE4666E)
+val PinkSoft = Color(0xFFFCE5E6)
+val AmberBright = Color(0xFFF2B84B)
+
+// 语义色：只做小面积表意，不参与铺面（均已按纸底 #F7F2E8 校过对比度）
+val Green = Color(0xFF1B7A4A)
+val Amber = Color(0xFF9A5B00)
+val Red = Color(0xFFC8372F)
+
+val GreenSoft = Color(0xFFDDF2E4)
+val AmberSoft = Color(0xFFFBEBCF)
+val RedSoft = Color(0xFFFCE1DD)
 
 // 黑块 / 深色底上的语义色（保持可读）
-val GreenInk = Color(0xFF7FD3A6)
-val AmberInk = Color(0xFFEFC06B)
-val RedInk = Color(0xFFF2A08F)
-val MutedInk = Color(0xFF4C5661)
+val GreenInk = Color(0xFF8FD9B0)
+val AmberInk = Color(0xFFF2CE86)
+val RedInk = Color(0xFFF3A79E)
+val MutedInk = Color(0xFF6B665E)
 
 val Mono = FontFamily.Monospace
 
@@ -68,8 +80,8 @@ val Mono = FontFamily.Monospace
 fun titleStyle() = TextStyle(
     fontSize = 30.sp,
     lineHeight = 36.sp,
-    fontWeight = FontWeight.SemiBold,
-    letterSpacing = (-0.8).sp,
+    fontWeight = FontWeight.Bold,
+    letterSpacing = (-0.6).sp,
     color = TextMain,
 )
 
@@ -77,17 +89,17 @@ fun titleStyle() = TextStyle(
 fun dialogStyle() = TextStyle(
     fontSize = 20.sp,
     lineHeight = 26.sp,
-    fontWeight = FontWeight.SemiBold,
-    letterSpacing = (-0.3).sp,
+    fontWeight = FontWeight.Bold,
+    letterSpacing = (-0.2).sp,
     color = TextMain,
 )
 
 /** 卡片内主数据（当前出口节点这类一眼要看的东西）。 */
 fun heroStyle() = TextStyle(
-    fontSize = 25.sp,
-    lineHeight = 31.sp,
-    fontWeight = FontWeight.SemiBold,
-    letterSpacing = (-0.4).sp,
+    fontSize = 24.sp,
+    lineHeight = 30.sp,
+    fontWeight = FontWeight.Bold,
+    letterSpacing = (-0.3).sp,
     color = TextMain,
 )
 
@@ -95,8 +107,8 @@ fun heroStyle() = TextStyle(
 fun sectionStyle() = TextStyle(
     fontSize = 16.sp,
     lineHeight = 22.sp,
-    fontWeight = FontWeight.SemiBold,
-    letterSpacing = (-0.1).sp,
+    fontWeight = FontWeight.Bold,
+    letterSpacing = 0.sp,
     color = TextMain,
 )
 
@@ -110,21 +122,21 @@ fun bodyStyle(color: Color = TextMain) = TextStyle(
 fun bodyMedium(color: Color = TextMain) = TextStyle(
     fontSize = 14.sp,
     lineHeight = 20.sp,
-    fontWeight = FontWeight.Medium,
+    fontWeight = FontWeight.SemiBold,
     color = color,
 )
 
 fun metaStyle(color: Color = Text3) = TextStyle(
     fontSize = 12.sp,
     lineHeight = 16.sp,
-    fontWeight = FontWeight.Normal,
+    fontWeight = FontWeight.Medium,
     color = color,
 )
 
 fun metaMedium(color: Color = Text2) = TextStyle(
     fontSize = 12.sp,
     lineHeight = 16.sp,
-    fontWeight = FontWeight.Medium,
+    fontWeight = FontWeight.Bold,
     color = color,
 )
 
@@ -155,10 +167,10 @@ fun SiphonTheme(content: @Composable () -> Unit) {
         ),
         shapes = Shapes(
             extraSmall = RoundedCornerShape(8.dp),
-            small = RoundedCornerShape(10.dp),
+            small = RoundedCornerShape(12.dp),
             medium = RoundedCornerShape(16.dp),
-            large = RoundedCornerShape(20.dp),
-            extraLarge = RoundedCornerShape(28.dp),
+            large = RoundedCornerShape(22.dp),
+            extraLarge = RoundedCornerShape(30.dp),
         ),
         content = content,
     )
