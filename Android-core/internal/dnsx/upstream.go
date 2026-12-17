@@ -35,7 +35,9 @@ const (
 	defaultUDPPort   = 53
 	defaultTLSPort   = 853
 	defaultHTTPSPort = 443
-	upstreamTimeout  = 3 * time.Second
+	// DoQ 用 853/UDP（RFC 9250），与 DoT 同端口号不同协议
+	defaultQUICPort = 853
+	upstreamTimeout = 3 * time.Second
 	// DoT 连接池：不做单连接多路复用（并发读写会串包），改成"借还"。
 	poolPerUpstream = 4
 )
@@ -50,10 +52,10 @@ var defaultTunnelDNS = netip.MustParseAddrPort("1.1.1.1:53")
 // Spec 是一条上游的解析结果。
 type Spec struct {
 	Raw    string
-	Scheme string // udp | tcp | tls | https | tunnel
-	Host   string // 可能是域名（tls/https）
+	Scheme string // udp | tcp | tls | https | quic (DoQ) | h3 (DoH3) | tunnel
+	Host   string // 可能是域名（tls/https/quic/h3）
 	Port   int
-	Path   string // https 的路径
+	Path   string // https/h3 的路径
 	// HasHost 区分 tunnel://1.1.1.1:53（指定目标）与裸 tunnel://（沿用查询原本的目的地址）
 	HasHost bool
 }
@@ -72,6 +74,13 @@ func ParseSpec(raw string) (Spec, error) {
 		return Spec{}, fmt.Errorf("上游 %q 解析失败: %w", raw, err)
 	}
 	spec := Spec{Raw: raw, Scheme: strings.ToLower(u.Scheme), Path: u.Path}
+	// 别名归一：doq = quic://，doh3 = h3://
+	switch spec.Scheme {
+	case "doq":
+		spec.Scheme = "quic"
+	case "doh3":
+		spec.Scheme = "h3"
+	}
 	switch spec.Scheme {
 	case "udp", "tcp", "tls", "tunnel":
 		host := u.Host
@@ -94,24 +103,42 @@ func ParseSpec(raw string) (Spec, error) {
 		if spec.HasHost && port <= 0 {
 			return Spec{}, fmt.Errorf("上游 %q 端口非法", raw)
 		}
-	case "https":
+	case "https", "h3":
 		host := u.Hostname()
 		if host == "" {
 			return Spec{}, fmt.Errorf("上游 %q 缺主机名", raw)
 		}
 		port := defaultHTTPSPort
 		if p := u.Port(); p != "" {
-			if v, err := strconv.Atoi(p); err == nil {
-				port = v
+			v, perr := strconv.Atoi(p)
+			if perr != nil || v <= 0 || v > 65535 {
+				return Spec{}, fmt.Errorf("上游 %q 端口非法", raw)
 			}
+			port = v
 		}
 		if spec.Path == "" {
 			spec.Path = "/dns-query"
 		}
 		spec.Host, spec.Port = host, port
 		spec.HasHost = true
+	case "quic":
+		// DoQ：RFC 9250，一条查询一条双向流，2 字节长度前缀，ALPN "doq"
+		host := u.Hostname()
+		if host == "" {
+			return Spec{}, fmt.Errorf("上游 %q 缺主机名", raw)
+		}
+		port := defaultQUICPort
+		if p := u.Port(); p != "" {
+			v, perr := strconv.Atoi(p)
+			if perr != nil || v <= 0 || v > 65535 {
+				return Spec{}, fmt.Errorf("上游 %q 端口非法", raw)
+			}
+			port = v
+		}
+		spec.Host, spec.Port = host, port
+		spec.HasHost = true
 	default:
-		return Spec{}, fmt.Errorf("上游 %q 的协议 %s 不支持（可用 udp/tcp/tls/https/tunnel）", raw, spec.Scheme)
+		return Spec{}, fmt.Errorf("上游 %q 的协议 %s 不支持（可用 udp/tcp/tls/https/quic/h3/tunnel）", raw, spec.Scheme)
 	}
 	return spec, nil
 }
@@ -139,6 +166,10 @@ func (u *upstream) exchange(ctx context.Context, q []byte, dst netip.AddrPort, d
 		return u.exchangeStream(ctx, q, true, d)
 	case "https":
 		return u.exchangeHTTPS(ctx, q)
+	case "h3":
+		return u.exchangeH3(ctx, q)
+	case "quic":
+		return u.exchangeDoQ(ctx, q)
 	case "tunnel":
 		return u.exchangeTunnel(ctx, q, dst, d)
 	}

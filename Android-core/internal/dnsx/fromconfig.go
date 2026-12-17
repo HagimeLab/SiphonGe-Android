@@ -99,7 +99,7 @@ func FromConfig(c config.DNSConfig, deps Deps) (Config, []string) {
 	// 否则第一次解析 DoH 域名时会退到 netx.Resolve（系统 DNS），在 TUN 下多绕一圈。
 	if len(cfg.DefaultNameservers) == 0 && needsBootstrap(cfg.Nameservers, cfg.Fallback) {
 		cfg.DefaultNameservers = []string{"223.5.5.5", "119.29.29.29"}
-		warns = append(warns, "dns 里用了 https:// 或 tls:// 上游但没配 default-nameserver，已用内置 223.5.5.5 / 119.29.29.29 做 bootstrap")
+		warns = append(warns, "dns 里用了 https:// / tls:// / quic:// / h3:// 上游但没配 default-nameserver，已用内置 223.5.5.5 / 119.29.29.29 做 bootstrap")
 	}
 
 	return cfg, warns
@@ -109,7 +109,9 @@ func needsBootstrap(lists ...[]string) bool {
 	for _, list := range lists {
 		for _, s := range list {
 			s = strings.ToLower(strings.TrimSpace(s))
-			if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "tls://") {
+			if strings.HasPrefix(s, "https://") || strings.HasPrefix(s, "tls://") ||
+				strings.HasPrefix(s, "quic://") || strings.HasPrefix(s, "h3://") ||
+				strings.HasPrefix(s, "doq://") || strings.HasPrefix(s, "doh3://") {
 				return true
 			}
 		}

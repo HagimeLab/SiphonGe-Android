@@ -218,6 +218,9 @@ func TestParseSpec(t *testing.T) {
 		{"tunnel://", "tunnel", "", 53, ""},
 		{"tunnel://8.8.8.8:53", "tunnel", "8.8.8.8", 53, ""},
 		{"[::1]:53", "udp", "::1", 53, ""},
+		// v0.6：QUIC 系上游（DoQ / DoH3）
+		{"quic://dns.adguard.com", "quic", "dns.adguard.com", 853, ""},
+		{"h3://doh.pub/dns-query", "h3", "doh.pub", 443, "/dns-query"},
 	}
 	for _, c := range cases {
 		s, err := ParseSpec(c.raw)
@@ -228,7 +231,7 @@ func TestParseSpec(t *testing.T) {
 			t.Fatalf("%s 解析成 %+v", c.raw, s)
 		}
 	}
-	for _, bad := range []string{"", "quic://1.1.1.1", "https://"} {
+	for _, bad := range []string{"", "dhcp://1.1.1.1", "https://"} {
 		if _, err := ParseSpec(bad); err == nil {
 			t.Fatalf("%q 应该报错", bad)
 		}
