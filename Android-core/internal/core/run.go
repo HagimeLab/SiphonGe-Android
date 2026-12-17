@@ -163,7 +163,9 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 
 	var src rule.Sources
 	if gsPath != "" || rm != nil {
-		src = &provider.Sources{GeoPath: gsPath, Rules: rm, Logf: log.Printf}
+		src = &provider.Sources{GeoPath: gsPath, Rules: rm, Logf: log.Printf, SubRulesMap: cfg.SubRules}
+	} else if len(cfg.SubRules) > 0 {
+		src = rule.WithSubRules(nil, cfg.SubRules)
 	}
 
 	engine := rule.CompileWithSources(cfg.Rules, geo, src)

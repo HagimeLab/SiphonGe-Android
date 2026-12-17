@@ -257,6 +257,14 @@ type Config struct {
 	Proxies     []Proxy      `yaml:"proxies"`
 	ProxyGroups []ProxyGroup `yaml:"proxy-groups"`
 	Rules       []string     `yaml:"rules"`
+	// sub-rules: 名字 → 规则列表（SUB-RULE 引用）
+	SubRules map[string][]string `yaml:"sub-rules"`
+
+	// Tun：tun: 段的原始配置。TUN 网卡本身由平台层建立（Android VpnService / Linux fd 注入），
+	// 这里只解析平台层需要的参数：Android 分应用代理的 include-package / exclude-package。
+	TunRaw             map[string]any `yaml:"tun"`
+	TunIncludePackages []string       `yaml:"-"`
+	TunExcludePackages []string       `yaml:"-"`
 
 	RuleProviders  map[string]RuleProvider  `yaml:"rule-providers"`
 	ProxyProviders map[string]ProxyProvider `yaml:"proxy-providers"`

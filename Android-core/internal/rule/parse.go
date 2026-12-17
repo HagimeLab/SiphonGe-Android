@@ -2,6 +2,7 @@ package rule
 
 import (
 	"fmt"
+	"net/netip"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +20,7 @@ const (
 	KIpCIDR        Kind = "IP-CIDR"
 	KIpCIDR6       Kind = "IP-CIDR6"
 	KIpSuffix      Kind = "IP-SUFFIX"
+	KSrcIpSuffix   Kind = "SRC-IP-SUFFIX"
 	KGeoIP         Kind = "GEOIP"
 	KSrcIpCIDR     Kind = "SRC-IP-CIDR"
 	KSrcGeoIP      Kind = "SRC-GEOIP"
@@ -58,6 +60,14 @@ type Entry struct {
 	// 这样 evalEntry 不需要访问 Engine（geo 库 / rule-set 都在 Engine 上）。
 	set     *setMatcher
 	geoTrie *radixTrie
+
+	// SUB-RULE：sub 是嵌套编译后的子规则引擎，nil 表示未找到/未编译
+	sub *Engine
+
+	// IP-SUFFIX / SRC-IP-SUFFIX 的解析结果：从低位起 sufBits 位与 sufAddr 相同
+	sufAddr netip.Addr
+	sufBits int
+	sufOK   bool
 
 	// lower 是 payload 的小写形式（去掉前导点），供匹配期零分配使用
 	lower string
@@ -151,6 +161,20 @@ func Parse(s string) (Entry, error) {
 		e.ports = rs
 	case KNetwork:
 		e.proto = strings.ToLower(e.Payload)
+	case KIpSuffix, KSrcIpSuffix:
+		addr, bits, err := parseIPSuffix(e.Payload)
+		if err != nil {
+			return e, err
+		}
+		e.sufAddr, e.sufBits, e.sufOK = addr, bits, true
+	case KSubRule:
+		// SUB-RULE,(表达式),子规则名：表达式可以是单条 (KIND,PAYLOAD)，也可以是
+		// ((K1,P1),(K2,P2)) 形式的全部满足
+		subs, err := parseSubRuleCond(e.Payload)
+		if err != nil {
+			return e, err
+		}
+		e.Sub = subs
 	}
 	e.lower = strings.ToLower(strings.TrimPrefix(e.Payload, "."))
 	return e, nil
@@ -210,6 +234,78 @@ func parsePortRange(it string) (lo, hi uint16, err error) {
 		return 0, 0, fmt.Errorf("端口非法 %q", it)
 	}
 	return uint16(n), uint16(n), nil
+}
+
+// parseIPSuffix 解析 IP-SUFFIX 的 payload：`8.8.8.8/24` 表示"末 24 位等于 8.8.8.8 的末 24 位"。
+// 不带 /bits 时按完整位宽精确匹配。
+func parseIPSuffix(s string) (netip.Addr, int, error) {
+	s = strings.TrimSpace(s)
+	addrStr, bitsStr, hasSlash := strings.Cut(s, "/")
+	addr, err := netip.ParseAddr(strings.TrimSpace(addrStr))
+	if err != nil {
+		return netip.Addr{}, 0, fmt.Errorf("IP-SUFFIX 地址非法 %q: %w", s, err)
+	}
+	addr = addr.Unmap()
+	bits := addr.BitLen()
+	if hasSlash {
+		n, err := strconv.Atoi(strings.TrimSpace(bitsStr))
+		if err != nil || n < 0 || n > addr.BitLen() {
+			return netip.Addr{}, 0, fmt.Errorf("IP-SUFFIX 位宽非法 %q", s)
+		}
+		bits = n
+	}
+	return addr, bits, nil
+}
+
+// ipSuffixMatch 比较 IP 的低 bits 位是否与 addr 相同（按网络序尾部字节比较）。
+func ipSuffixMatch(ip []byte, addr netip.Addr, bits int) bool {
+	if len(ip) == 0 || !addr.IsValid() {
+		return false
+	}
+	a, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	a = a.Unmap()
+	if a.Is4() != addr.Is4() {
+		return false
+	}
+	x, y := a.AsSlice(), addr.AsSlice()
+	if bits > len(x)*8 {
+		return false
+	}
+	full, rem := bits/8, bits%8
+	for i := 1; i <= full; i++ {
+		if x[len(x)-i] != y[len(y)-i] {
+			return false
+		}
+	}
+	if rem > 0 {
+		mask := byte(1<<rem - 1)
+		if x[len(x)-full-1]&mask != y[len(y)-full-1]&mask {
+			return false
+		}
+	}
+	return true
+}
+
+// parseSubRuleCond 解析 SUB-RULE 的条件表达式。
+// 与 AND/OR/NOT 的 parseExpr 不同：SUB-RULE 最常见的写法是单条带括号规则
+// `(NETWORK,tcp)`，parseExpr 会把外层括号剥掉后按逗号误拆成两条。
+func parseSubRuleCond(payload string) ([]Entry, error) {
+	s := strings.TrimSpace(payload)
+	if strings.HasPrefix(s, "(") && strings.HasSuffix(s, ")") && balanced(s[1:len(s)-1]) {
+		inner := strings.TrimSpace(s[1 : len(s)-1])
+		if !strings.HasPrefix(inner, "(") {
+			e, err := Parse(inner + ",")
+			if err != nil {
+				return nil, err
+			}
+			return []Entry{e}, nil
+		}
+		s = inner
+	}
+	return parseExpr(s)
 }
 
 // parseExpr 解析 `(A,b),(C,d)` 形式的子表达式列表。

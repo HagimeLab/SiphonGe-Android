@@ -44,6 +44,14 @@ type Engine struct {
 
 	complex []Entry
 
+	// IP-SUFFIX / SRC-IP-SUFFIX：按低位比特匹配，按 Idx 升序存放
+	dstSuffix []Entry
+	srcSuffix []Entry
+
+	// SUB-RULE 的子规则表与嵌套深度（防自引用无限递归）
+	subs  map[string][]string
+	depth int
+
 	// ipBefore[i] = 下标小于 i 的规则里，有多少条依赖 DstIP（GEOIP / IP-CIDR / IP-SUFFIX）。
 	// TUN + fake-ip 用它判断"要不要为了正确性先解析真实 IP"，见 Router.NeedsIPBefore。
 	ipBefore []int32
@@ -53,6 +61,45 @@ type Engine struct {
 	src Sources
 
 	stats Stats
+}
+
+// SubRuleSource 是 Sources 的可选扩展：提供 SUB-RULE,<表达式>,<名字> 引用的子规则表
+// （对应配置里的 sub-rules:）。不实现时 SUB-RULE 会被计入 unsupported。
+type SubRuleSource interface {
+	SubRules() map[string][]string
+}
+
+// WithSubRules 把 sub-rules 表附加到已有 Sources 上（src 可为 nil）。
+// 包装类型会转发 Releaser，避免 geosite 内存释放失效。
+func WithSubRules(src Sources, subs map[string][]string) Sources {
+	if len(subs) == 0 {
+		return src
+	}
+	return &subRuleSources{Sources: src, subs: subs}
+}
+
+type subRuleSources struct {
+	Sources
+	subs map[string][]string
+}
+
+func (s *subRuleSources) SubRules() map[string][]string { return s.subs }
+func (s *subRuleSources) GeoSite(code string) *Set {
+	if s.Sources == nil {
+		return nil
+	}
+	return s.Sources.GeoSite(code)
+}
+func (s *subRuleSources) RuleSet(tag string) *Set {
+	if s.Sources == nil {
+		return nil
+	}
+	return s.Sources.RuleSet(tag)
+}
+func (s *subRuleSources) Release() {
+	if r, ok := s.Sources.(Releaser); ok {
+		r.Release()
+	}
 }
 
 // Compile 按原始顺序编译规则列表。无法在本机解析的规则类型（GEOSITE/RULE-SET 等）
@@ -81,10 +128,23 @@ func (e *Engine) CountryPrefixes(code string) []netip.Prefix {
 // 集合类规则（GEOSITE / RULE-SET）不展开成多条 Entry，只把同一个 Idx 塞进各类索引，
 // 这样"第一条命中"的原始顺序语义完全不变，规则条数也不会从 9k 涨到几十万。
 func CompileWithSources(rules []string, geo *GeoIP, src Sources) *Engine {
+	var subs map[string][]string
+	if s, ok := src.(SubRuleSource); ok {
+		subs = s.SubRules()
+	}
+	return compile(rules, geo, src, subs, 0, true)
+}
+
+// maxSubRuleDepth 限制 SUB-RULE 嵌套层数，防止自引用把编译拖进无限递归。
+const maxSubRuleDepth = 8
+
+func compile(rules []string, geo *GeoIP, src Sources, subs map[string][]string, depth int, release bool) *Engine {
 	e := &Engine{
 		matcher:     -1,
 		geo:         geo,
 		src:         src,
+		subs:        subs,
+		depth:       depth,
 		domainExact: make(map[string]int, 256),
 		suffix:      newDomTrie(),
 		ip4:         newRadixTrie(),
@@ -142,8 +202,11 @@ func CompileWithSources(rules []string, geo *GeoIP, src Sources) *Engine {
 
 	// 集合类数据（geosite.dat 的索引与解码缓存）编译完就再也用不到了，
 	// 让数据源自己释放；下次编译它会按路径懒加载回来（实测 8–11ms）。
-	if r, ok := src.(Releaser); ok {
-		r.Release()
+	// 嵌套子规则编译期间不能释放：外层还在继续用它展开后面的规则。
+	if release {
+		if r, ok := src.(Releaser); ok {
+			r.Release()
+		}
 	}
 
 	return e
@@ -157,7 +220,8 @@ func (e *Engine) NeedsIPBefore(idx int) bool {
 
 func (en *Entry) dependsOnDstIP() bool {
 	switch en.Kind {
-	case KGeoIP, KIpCIDR, KIpCIDR6, KIpSuffix:
+	case KGeoIP, KIpCIDR, KIpCIDR6, KIpSuffix, KSubRule:
+		// SUB-RULE 保守按依赖处理：子规则里可能有 GEOIP / IP-CIDR，提前解析不会错，只会多一次解析
 		return true
 	}
 	return false
@@ -282,9 +346,33 @@ func (e *Engine) insert(en Entry) bool {
 		}
 		return len(set.Prefixes) > 0
 
-	case KSubRule, KIpSuffix:
-		// SUB-RULE 需要嵌套规则引擎（递归编译），IP-SUFFIX 需要按尾位匹配，暂无实现。
-		e.unsupported(en.Kind)
+	case KIpSuffix, KSrcIpSuffix:
+		if !en.sufOK {
+			e.unsupported(en.Kind)
+			break
+		}
+		if en.Kind == KIpSuffix {
+			e.dstSuffix = append(e.dstSuffix, en)
+		} else {
+			e.srcSuffix = append(e.srcSuffix, en)
+		}
+		return en.Kind == KIpSuffix
+
+	case KSubRule:
+		// SUB-RULE,(表达式),子规则名：先解析条件表达式，再把命名子规则编译成嵌套引擎。
+		// 子规则里可以有 MATCH —— 它只在该子引擎内生效，不影响外层顺序。
+		e.resolveSub(en.Sub)
+		e.entries[en.Idx].Sub = en.Sub
+		subRules := e.subs[en.Target]
+		if len(subRules) == 0 || e.depth >= maxSubRuleDepth {
+			e.unsupported(en.Kind)
+			break
+		}
+		sub := compile(subRules, e.geo, e.src, e.subs, e.depth+1, false)
+		e.entries[en.Idx].sub = sub
+		// 注意：en 是按值传进来的副本，必须把已写入 sub 的存储项放进 complex
+		e.complex = append(e.complex, e.entries[en.Idx])
+		return false
 
 	case KDstPort:
 		for _, r := range en.ports {
@@ -429,8 +517,8 @@ func (e *Engine) resolveSub(subs []Entry) {
 			}
 			subs[i].set = m
 
-		case KIpSuffix, KSubRule:
-			// 顶层都没实现，子表达式里同样不支持，显式计数
+		case KSubRule:
+			// 子表达式里不支持再嵌套 SUB-RULE，显式计数
 			e.unsupported(subs[i].Kind)
 
 		case KAnd, KOr, KNot:
@@ -478,6 +566,22 @@ func (e *Engine) Match(c *Ctx) Result {
 		consider(e.srcIP6.lookup(c.SrcIP))
 	}
 
+	// IP-SUFFIX / SRC-IP-SUFFIX：按 Idx 升序，命中第一条即可
+	for i := range e.dstSuffix {
+		s := &e.dstSuffix[i]
+		if ipSuffixMatch(c.DstIP, s.sufAddr, s.sufBits) {
+			consider(s.Idx)
+			break
+		}
+	}
+	for i := range e.srcSuffix {
+		s := &e.srcSuffix[i]
+		if ipSuffixMatch(c.SrcIP, s.sufAddr, s.sufBits) {
+			consider(s.Idx)
+			break
+		}
+	}
+
 	if idx, ok := e.dstPort[c.DstPort]; ok {
 		consider(idx)
 	}
@@ -523,6 +627,19 @@ func (e *Engine) Match(c *Ctx) Result {
 		if best >= 0 && cr.Idx >= best {
 			break
 		}
+		if cr.Kind == KSubRule {
+			// 先满足条件表达式，再进入命名子规则；命中时沿用子规则的结果（目标取自子规则），
+			// 子规则没命中则继续扫描后面的规则，等价于"子规则里没有 MATCH"。
+			if cr.sub != nil && evalEntry(cr, c) {
+				if sr := cr.sub.Match(c); sr.Matched {
+					return Result{
+						Matched: true, Target: sr.Target, Index: cr.Idx,
+						Rule: cr.Raw + " => " + sr.Rule, Kind: cr.Kind, Payload: cr.Payload,
+					}
+				}
+			}
+			continue
+		}
 		if evalEntry(cr, c) {
 			best = cr.Idx
 			break
@@ -542,6 +659,15 @@ func (e *Engine) MatchLinear(c *Ctx) Result {
 		en := &e.entries[i]
 		if en.Kind == KMatch {
 			return Result{Matched: true, Target: en.Target, Index: en.Idx, Rule: en.Raw, Kind: en.Kind, Payload: en.Payload}
+		}
+		if en.Kind == KSubRule {
+			// 与外层匹配语义一致：条件命中 + 子规则有匹配结果才算命中
+			if en.sub != nil && evalEntry(en, c) {
+				if sr := en.sub.Match(c); sr.Matched {
+					return Result{Matched: true, Target: sr.Target, Index: en.Idx, Rule: en.Raw + " => " + sr.Rule, Kind: en.Kind, Payload: en.Payload}
+				}
+			}
+			continue
 		}
 		if evalEntry(en, c) {
 			return Result{Matched: true, Target: en.Target, Index: en.Idx, Rule: en.Raw, Kind: en.Kind, Payload: en.Payload}
@@ -571,6 +697,24 @@ func evalEntry(en *Entry, c *Ctx) bool {
 
 	case KSrcIpCIDR:
 		return cidrMatch(c.SrcIP, en.Payload)
+
+	case KIpSuffix:
+		return ipSuffixMatch(c.DstIP, en.sufAddr, en.sufBits)
+
+	case KSrcIpSuffix:
+		return ipSuffixMatch(c.SrcIP, en.sufAddr, en.sufBits)
+
+	case KSubRule:
+		// 条件表达式命中才算真；子规则是否有结果由调用方再查 en.sub
+		if en.sub == nil || len(en.Sub) == 0 {
+			return false
+		}
+		for i := range en.Sub {
+			if !evalEntry(&en.Sub[i], c) {
+				return false
+			}
+		}
+		return true
 
 	case KDstPort:
 		for _, r := range en.ports {

@@ -43,6 +43,12 @@ func Parse(b []byte) (*Config, error) {
 		ProxyGroups []map[string]any `yaml:"proxy-groups"`
 		Rules       []any            `yaml:"rules"`
 
+		// sub-rules: 名字 → 规则列表（SUB-RULE 引用）
+		SubRules map[string][]any `yaml:"sub-rules"`
+
+		// tun: 段（Android 分应用代理名单从这里取）
+		Tun map[string]any `yaml:"tun"`
+
 		RuleProviders  map[string]map[string]any `yaml:"rule-providers"`
 		ProxyProviders map[string]map[string]any `yaml:"proxy-providers"`
 
@@ -132,6 +138,27 @@ func Parse(b []byte) (*Config, error) {
 		c.Stats.Rules++
 	}
 
+	if len(raw.Tun) > 0 {
+		c.TunRaw = raw.Tun
+		c.TunIncludePackages = parsePackageList(raw.Tun["include-package"])
+		c.TunExcludePackages = parsePackageList(raw.Tun["exclude-package"])
+	}
+
+	if len(raw.SubRules) > 0 {
+		c.SubRules = make(map[string][]string, len(raw.SubRules))
+		for name, list := range raw.SubRules {
+			var rules []string
+			for _, r := range list {
+				s := fmt.Sprint(r)
+				if s == "" || s == "<nil>" {
+					continue
+				}
+				rules = append(rules, s)
+			}
+			c.SubRules[name] = rules
+		}
+	}
+
 	for name, m := range raw.RuleProviders {
 		c.RuleProviders = mergeMap(c.RuleProviders, name, RuleProvider{
 			Type:     str(m, "type"),
@@ -170,6 +197,39 @@ func mergeMap[V any](m map[string]V, k string, v V) map[string]V {
 	}
 	m[k] = v
 	return m
+}
+
+// parsePackageList 解析 tun.include-package / exclude-package：
+// mihomo 接受 YAML 列表，也接受逗号/空格分隔的字符串。空项与重复项剔除。
+func parsePackageList(v any) []string {
+	var raw []string
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case []any:
+		for _, it := range t {
+			raw = append(raw, fmt.Sprint(it))
+		}
+	case []string:
+		raw = append(raw, t...)
+	case string:
+		raw = strings.FieldsFunc(t, func(r rune) bool {
+			return r == ',' || r == ' ' || r == '\t' || r == '\n' || r == '\r'
+		})
+	default:
+		raw = append(raw, fmt.Sprint(t))
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, s := range raw {
+		s = strings.TrimSpace(s)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
 }
 
 func parseProxy(m map[string]any) (Proxy, error) {
