@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/netx"
@@ -83,7 +84,7 @@ func (s *SS) resolveServer(ctx context.Context) (*net.UDPAddr, error) {
 	if ip == nil {
 		rctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		ips, rerr := netx.Resolve(rctx, host)
+		ips, rerr := netx.ResolveCached(rctx, host)
 		if rerr != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("%s: 解析 %s 失败: %v", s.tag, host, rerr)
 		}
@@ -92,19 +93,34 @@ func (s *SS) resolveServer(ctx context.Context) (*net.UDPAddr, error) {
 	return &net.UDPAddr{IP: ip, Port: port}, nil
 }
 
-func (u *ssUDP) WriteTo(p []byte, addr string) error {
-	hdr, err := addrHeader(addr)
-	if err != nil {
-		return err
-	}
-	plain := make([]byte, 0, len(hdr)+len(p))
-	plain = append(plain, hdr...)
-	plain = append(plain, p...)
+// 每包两次分配（明文 + 密文）在 TUN 转发下是每秒上千次的小对象，走池复用。
+var (
+	ssUDPPlainPool = sync.Pool{New: func() any { b := make([]byte, 0, ssMaxUDPDatagram); return &b }}
+	ssUDPOutPool   = sync.Pool{New: func() any { b := make([]byte, 0, ssMaxUDPDatagram+512); return &b }}
+)
 
-	out, err := u.seal(plain)
+func (u *ssUDP) WriteTo(p []byte, addr string) error {
+	pb := ssUDPPlainPool.Get().(*[]byte)
+	buf := (*pb)[:0]
+	var err error
+	buf, err = appendAddrHeader(buf, addr)
 	if err != nil {
+		ssUDPPlainPool.Put(pb)
 		return err
 	}
+	buf = append(buf, p...)
+	*pb = buf
+
+	ob := ssUDPOutPool.Get().(*[]byte)
+	out, err := u.sealTo((*ob)[:0], buf)
+	ssUDPPlainPool.Put(pb)
+	if err != nil {
+		ssUDPOutPool.Put(ob)
+		return err
+	}
+	*ob = out
+	defer ssUDPOutPool.Put(ob)
+
 	if len(out) > ssMaxUDPDatagram {
 		return fmt.Errorf("%s: UDP 载荷过大（%d 字节，ss 的 UDP 不分片）", u.s.tag, len(out))
 	}
@@ -114,23 +130,50 @@ func (u *ssUDP) WriteTo(p []byte, addr string) error {
 	return nil
 }
 
-// seal 用**新的随机 salt** 把明文封成一个 ss UDP 数据报。
-func (u *ssUDP) seal(plain []byte) ([]byte, error) {
-	salt := make([]byte, u.s.spec.keyLen)
-	if _, err := io.ReadFull(rand.Reader, salt); err != nil {
+// sealTo 用**新的随机 salt** 把明文封成一个 ss UDP 数据报（流密码则是随机 IV），
+// 结果追加到 dst（复用的输出缓冲），避免每次分配。
+func (u *ssUDP) sealTo(dst, plain []byte) ([]byte, error) {
+	if st := u.s.stream; st != nil {
+		n := len(dst)
+		dst = append(dst, make([]byte, st.ivLen)...)
+		if _, err := io.ReadFull(rand.Reader, dst[n:]); err != nil {
+			return nil, err
+		}
+		cs, err := st.newStream(u.s.key, dst[n:], true)
+		if err != nil {
+			return nil, err
+		}
+		start := len(dst)
+		dst = append(dst, plain...)
+		cs.XORKeyStream(dst[start:], dst[start:])
+		return dst, nil
+	}
+	n := len(dst)
+	dst = append(dst, make([]byte, u.s.spec.keyLen)...)
+	if _, err := io.ReadFull(rand.Reader, dst[n:n+u.s.spec.keyLen]); err != nil {
 		return nil, err
 	}
-	aead, err := u.aeadFor(salt)
+	aead, err := u.aeadFor(dst[n : n+u.s.spec.keyLen])
 	if err != nil {
 		return nil, err
 	}
-	out := make([]byte, 0, len(salt)+len(plain)+aead.Overhead())
-	out = append(out, salt...)
-	return aead.Seal(out, make([]byte, aead.NonceSize()), plain, nil), nil
+	return aead.Seal(dst, make([]byte, aead.NonceSize()), plain, nil), nil
 }
 
 // open 按包头的 salt 派生密钥后解开，nonce 同样用全 0。
 func (u *ssUDP) open(datagram []byte) ([]byte, error) {
+	if st := u.s.stream; st != nil {
+		if len(datagram) < st.ivLen {
+			return nil, fmt.Errorf("ss udp: 数据报过短（%d 字节）", len(datagram))
+		}
+		cs, err := st.newStream(u.s.key, datagram[:st.ivLen], false)
+		if err != nil {
+			return nil, err
+		}
+		out := make([]byte, len(datagram)-st.ivLen)
+		cs.XORKeyStream(out, datagram[st.ivLen:])
+		return out, nil
+	}
 	keyLen := u.s.spec.keyLen
 	if len(datagram) <= keyLen {
 		return nil, fmt.Errorf("ss udp: 数据报过短（%d 字节）", len(datagram))

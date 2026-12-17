@@ -67,6 +67,9 @@ const (
 
 var tlsAppDataStart = []byte{tlsAppData, 0x03, 0x03}
 
+// vision 每块 padding 上限是 vMaxBlock，用共享零数组避免每次 append(make([]byte,pad)) 分配。
+var vZeroPad [vMaxBlock]byte
+
 // visionWriter 上行封装。生命周期与 Xray 的 VisionWriter 一致：
 //
 //	首块带 UUID + VLESS 头并做长 padding → 握手期间每块继续 padding →
@@ -90,6 +93,7 @@ type visionWriter struct {
 	id          int
 	traced      int
 	mu          sync.Mutex // Read 路径的 emitEmpty 与 Write 是不同 goroutine，必须串行
+	wbuf        []byte     // 复用上行帧缓冲（受 mu 保护）：padding 阶段每块都要拼头+填充
 }
 
 // setPrefix 挂上 VLESS 头。它与首块必须落在同一次 Write 里：
@@ -112,11 +116,16 @@ func (v *visionWriter) emitEmpty() error {
 	if limit := vMaxBlock - 21; pad > limit {
 		pad = limit
 	}
-	buf := make([]byte, 0, len(v.prefix)+vUUIDLen+5+pad)
+	need := len(v.prefix) + vUUIDLen + 5 + pad
+	if cap(v.wbuf) < need {
+		v.wbuf = make([]byte, 0, need)
+	}
+	buf := v.wbuf[:0]
 	buf = append(buf, v.prefix...)
 	buf = append(buf, v.uuid...)
 	buf = append(buf, vCmdContinue, 0, 0, byte(pad>>8), byte(pad))
-	buf = append(buf, make([]byte, pad)...)
+	buf = append(buf, vZeroPad[:pad]...)
+	v.wbuf = buf
 	if visionTrace && len(buf) > 0 {
 		w := buf
 		if len(w) > 48 {
@@ -283,7 +292,11 @@ func (v *visionWriter) writeBlock(p []byte) error {
 		pad = 0
 	}
 
-	buf := make([]byte, 0, len(v.prefix)+vUUIDLen+5+len(p)+pad)
+	need := len(v.prefix) + vUUIDLen + 5 + len(p) + pad
+	if cap(v.wbuf) < need {
+		v.wbuf = make([]byte, 0, need)
+	}
+	buf := v.wbuf[:0]
 	if first {
 		buf = append(buf, v.prefix...)
 		buf = append(buf, v.uuid...)
@@ -292,8 +305,9 @@ func (v *visionWriter) writeBlock(p []byte) error {
 	buf = append(buf, cmd, byte(len(p)>>8), byte(len(p)), byte(pad>>8), byte(pad))
 	buf = append(buf, p...)
 	if pad > 0 {
-		buf = append(buf, make([]byte, pad)...)
+		buf = append(buf, vZeroPad[:pad]...)
 	}
+	v.wbuf = buf
 	if v.traced < traceLimit {
 		v.traced++
 		wire := buf

@@ -63,6 +63,8 @@ type vlessUDPSession struct {
 	deadline time.Time
 }
 
+var xudpZero8 [8]byte
+
 type vlessUDPFlow struct {
 	raw    net.Conn
 	stream net.Conn
@@ -74,7 +76,9 @@ type vlessUDPFlow struct {
 	br    *bufio.Reader
 	first bool
 
-	wmu sync.Mutex
+	wmu      sync.Mutex
+	wbuf     []byte // 复用写缓冲（受 wmu 保护）
+	xudpBase []byte // 缓存 XUDP 元数据（地址固定，每包只有 cmd 字节不同）
 }
 
 func (s *vlessUDPSession) flow(addr string) (*vlessUDPFlow, error) {
@@ -140,45 +144,61 @@ func (v *VLESS) dialUDPFlow(ctx context.Context, addr string) (*vlessUDPFlow, er
 }
 
 // buildXUDP 造一个 XUDP 包。首包用 New（带地址与 globalID），后续用 Keep（仍带地址，便于服务端跟随）。
+// 目标地址在一条流里固定，元数据基座只解析/拼一次，每包只改 cmd 字节并复用写缓冲。
+// 调用方必须持有 f.wmu（f.first / f.wbuf 都不加锁访问）。
 func (f *vlessUDPFlow) buildXUDP(payload []byte) []byte {
-	host, portStr, err := net.SplitHostPort(f.addr)
-	if err != nil {
-		host, portStr = f.addr, "0"
-	}
-	port, _ := strconv.Atoi(portStr)
-
-	meta := make([]byte, 0, 32+len(host))
-	meta = append(meta, 0, 0) // 会话 ID，单流单目标恒为 0
-	if f.first {
-		meta = append(meta, xudpCmdNew)
-	} else {
-		meta = append(meta, xudpCmdKeep)
-	}
-	meta = append(meta, 1) // 选项
-	meta = append(meta, 2) // 后面跟 UDP 地址
-	meta = binary.BigEndian.AppendUint16(meta, uint16(port))
-	if ip := net.ParseIP(host); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			meta = append(meta, 1)
-			meta = append(meta, v4...)
-		} else {
-			meta = append(meta, 3)
-			meta = append(meta, ip.To16()...)
+	if f.xudpBase == nil {
+		host, portStr, err := net.SplitHostPort(f.addr)
+		if err != nil {
+			host, portStr = f.addr, "0"
 		}
-	} else {
-		meta = append(meta, 2, byte(len(host)))
-		meta = append(meta, host...)
+		port, _ := strconv.Atoi(portStr)
+		meta := make([]byte, 0, 32+len(host))
+		meta = append(meta, 0, 0) // 会话 ID，单流单目标恒为 0
+		meta = append(meta, xudpCmdKeep)
+		meta = append(meta, 1) // 选项
+		meta = append(meta, 2) // 后面跟 UDP 地址
+		meta = binary.BigEndian.AppendUint16(meta, uint16(port))
+		if ip := net.ParseIP(host); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				meta = append(meta, 1)
+				meta = append(meta, v4...)
+			} else {
+				meta = append(meta, 3)
+				meta = append(meta, ip.To16()...)
+			}
+		} else {
+			meta = append(meta, 2, byte(len(host)))
+			meta = append(meta, host...)
+		}
+		f.xudpBase = meta
 	}
-	if f.first {
-		meta = append(meta, make([]byte, 8)...) // globalID，服务端会忽略
+	base := f.xudpBase
+	first := f.first
+	if first {
+		base[2] = xudpCmdNew
 		f.first = false
+	} else {
+		base[2] = xudpCmdKeep
 	}
 
-	out := make([]byte, 0, 2+len(meta)+2+len(payload))
-	out = binary.BigEndian.AppendUint16(out, uint16(len(meta)))
-	out = append(out, meta...)
+	need := 2 + len(base) + 8 + 2 + len(payload)
+	if cap(f.wbuf) < need {
+		f.wbuf = make([]byte, 0, need)
+	}
+	out := f.wbuf[:0]
+	metaLen := len(base)
+	if first {
+		metaLen += 8
+	}
+	out = binary.BigEndian.AppendUint16(out, uint16(metaLen))
+	out = append(out, base...)
+	if first {
+		out = append(out, xudpZero8[:]...) // globalID，服务端会忽略
+	}
 	out = binary.BigEndian.AppendUint16(out, uint16(len(payload)))
 	out = append(out, payload...)
+	f.wbuf = out
 	return out
 }
 
@@ -200,9 +220,12 @@ func (s *vlessUDPSession) WriteTo(p []byte, addr string) error {
 		}
 		return nil
 	}
-	buf := make([]byte, 2+len(p))
-	binary.BigEndian.PutUint16(buf, uint16(len(p)))
-	copy(buf[2:], p)
+	if cap(f.wbuf) < 2+len(p) {
+		f.wbuf = make([]byte, 0, 2+len(p))
+	}
+	buf := binary.BigEndian.AppendUint16(f.wbuf[:0], uint16(len(p)))
+	buf = append(buf, p...)
+	f.wbuf = buf
 	if _, err := f.stream.Write(buf); err != nil {
 		s.dropFlow(addr)
 		return err
@@ -277,23 +300,22 @@ func (s *vlessUDPSession) readXUDP(addr string, f *vlessUDPFlow) {
 }
 
 func (s *vlessUDPSession) readPlain(addr string, f *vlessUDPFlow) {
-	hdr := make([]byte, 2)
-	buf := make([]byte, 65535)
+	var hdr [2]byte
 	for {
-		if _, err := io.ReadFull(f.stream, hdr); err != nil {
+		if _, err := io.ReadFull(f.stream, hdr[:]); err != nil {
 			return
 		}
-		n := int(binary.BigEndian.Uint16(hdr))
+		n := int(binary.BigEndian.Uint16(hdr[:]))
 		if n == 0 {
 			continue
 		}
-		if _, err := io.ReadFull(f.stream, buf[:n]); err != nil {
+		// 直接按包长分配并读满后移交消费端，省掉 64KB 固定缓冲上的二次 copy。
+		buf := make([]byte, n)
+		if _, err := io.ReadFull(f.stream, buf); err != nil {
 			return
 		}
-		cp := make([]byte, n)
-		copy(cp, buf[:n])
 		select {
-		case s.ch <- hy2UDPPacket{data: cp, addr: addr}:
+		case s.ch <- hy2UDPPacket{data: buf, addr: addr}:
 		default:
 		}
 	}

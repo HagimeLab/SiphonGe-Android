@@ -135,6 +135,11 @@ func NewHysteria2(p config.Proxy) (*Hysteria2, error) {
 func (h *Hysteria2) Tag() string  { return h.tag }
 func (h *Hysteria2) Kind() string { return "hysteria2" }
 
+// ServerAddr 返回节点服务器地址（host:port），供测速前预解析 DNS。
+func (h *Hysteria2) ServerAddr() string {
+	return net.JoinHostPort(h.server, strconv.Itoa(h.port))
+}
+
 func (h *Hysteria2) Close() error {
 	h.mu.Lock()
 	h.epoch++
@@ -153,10 +158,22 @@ func (h *Hysteria2) Dial(ctx context.Context, network, addr string) (net.Conn, e
 		return nil, fmt.Errorf("hysteria2: 暂只支持 tcp，收到 %s", network)
 	}
 	var lastErr error
-	for i := 0; i < hy2MaxAttempt; i++ {
+	maxAttempt := hy2MaxAttempt
+	if IsProbe(ctx) {
+		// 探测允许一次快速重试：QUIC 首包偶发丢失时不再直接判死，
+		// 退避由 sleepBackoff 的 probe 分支压到 ~120ms。
+		maxAttempt = 2
+	}
+	for i := 0; i < maxAttempt; i++ {
+		if ctx.Err() != nil {
+			break
+		}
 		s, err := h.getSession(ctx)
 		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil || isTimeoutErr(err) {
+				break
+			}
 			h.sleepBackoff(ctx, i)
 			continue
 		}
@@ -164,6 +181,9 @@ func (h *Hysteria2) Dial(ctx context.Context, network, addr string) (net.Conn, e
 		if err != nil {
 			lastErr = err
 			h.dropSession(s)
+			if ctx.Err() != nil || isTimeoutErr(err) {
+				break
+			}
 			h.sleepBackoff(ctx, i)
 			continue
 		}
@@ -174,6 +194,9 @@ func (h *Hysteria2) Dial(ctx context.Context, network, addr string) (net.Conn, e
 
 func (h *Hysteria2) sleepBackoff(ctx context.Context, attempt int) {
 	d := time.Duration(250*(1<<attempt)) * time.Millisecond
+	if IsProbe(ctx) {
+		d = 120 * time.Millisecond
+	}
 	select {
 	case <-ctx.Done():
 	case <-time.After(d):
@@ -265,13 +288,16 @@ func (h *Hysteria2) dialAndAuth(ctx context.Context) (*hy2Session, error) {
 	port := h.pickPort()
 	raddr := &net.UDPAddr{IP: net.ParseIP(h.server), Port: port}
 	if raddr.IP == nil {
-		// 必须用 netx.Resolve：TUN 模式下系统解析器会把 DNS 查询送进 TUN，
+		// 必须用 netx.ResolveCached：TUN 模式下系统解析器会把 DNS 查询送进 TUN，
 		// 而 TUN 的出站又要解析节点域名，直接成环（实测 1.6 万 socket/秒）。
-		ips, err := netx.Resolve(ctx, h.server)
+		ips, err := netx.ResolveCached(ctx, h.server)
 		if err != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("解析 %s 失败: %v", h.server, err)
 		}
 		raddr = &net.UDPAddr{IP: net.IP(ips[0].AsSlice()), Port: port}
+		if v4, ok := netx.PreferIPv4(ips, "udp"); ok {
+			raddr.IP = net.IP(v4.AsSlice())
+		}
 	}
 
 	udp, err := netx.ListenUDP()

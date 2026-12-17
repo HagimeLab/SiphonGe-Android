@@ -718,8 +718,9 @@ func (x *XHTTP) dialQUIC(ctx context.Context, e *xhttpEntry, cfg *quic.Config) (
 	}
 	ip := net.ParseIP(host)
 	if ip == nil {
-		// 必须用 netx.Resolve：TUN 下系统解析器会把 DNS 送进 TUN，直接成环
-		ips, rerr := netx.Resolve(ctx, host)
+		// 必须用 netx.ResolveCached：TUN 下系统解析器会把 DNS 送进 TUN，直接成环；
+		// 缓存避免每次拨号都重复查 DNS
+		ips, rerr := netx.ResolveCached(ctx, host)
 		if rerr != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("%s: 解析 %s 失败: %v", x.tag, host, rerr)
 		}

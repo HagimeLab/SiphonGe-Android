@@ -49,7 +49,7 @@ func ssSpecOf(name string) (ssSpec, error) {
 	case "chacha20-ietf-poly1305":
 		return ssSpec{32, chacha20poly1305.New}, nil
 	default:
-		return ssSpec{}, fmt.Errorf("不支持的加密方式 %q（SS-2022 系列暂未实现）", name)
+		return ssSpec{}, fmt.Errorf("不支持的加密方式 %q", name)
 	}
 }
 
@@ -58,7 +58,8 @@ type SS struct {
 	tag    string
 	server string
 	spec   ssSpec
-	m22    *ss2022 // 非 nil 表示 SS-2022（SIP022），走完全不同的封装
+	m22    *ss2022       // 非 nil 表示 SS-2022（SIP022），走完全不同的封装
+	stream *ssStreamSpec // 非 nil 表示旧版流密码（aes-cfb/ctr、chacha20、rc4-md5、none）
 	key    []byte
 	plugin ssPlugin // SIP003 插件层，nil 表示裸 ss
 
@@ -83,12 +84,19 @@ func NewSS(tag, server, cipherName, password string) (Outbound, error) {
 func NewSSPlugin(tag, server, cipherName, password, plugin string, opts, headers map[string]string) (Outbound, error) {
 	var m22 *ss2022
 	var spec ssSpec
+	var stream *ssStreamSpec
 	var err error
 	if strings.HasPrefix(strings.ToLower(cipherName), "2022-") {
 		if m22, err = newSS2022(cipherName, password); err != nil {
 			return nil, fmt.Errorf("%s: %w", tag, err)
 		}
 	} else if spec, err = ssSpecOf(cipherName); err != nil {
+		if st, ok := ssStreamSpecOf(cipherName); ok {
+			stream = &st
+			err = nil
+		}
+	}
+	if err != nil {
 		return nil, err
 	}
 	host, port, err := net.SplitHostPort(server)
@@ -104,10 +112,15 @@ func NewSSPlugin(tag, server, cipherName, password, plugin string, opts, headers
 		server: server,
 		spec:   spec,
 		m22:    m22,
+		stream: stream,
 		plugin: pl,
 		dialer: netx.Dialer(10 * time.Second),
 	}
-	if m22 == nil {
+	switch {
+	case m22 != nil:
+	case stream != nil:
+		s.key = evpBytesToKey(password, stream.keyLen)
+	default:
 		s.key = evpBytesToKey(password, spec.keyLen)
 	}
 	return s, nil
@@ -141,7 +154,12 @@ func (s *SS) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 		}
 		return c, nil
 	}
-	c := newSSConn(raw, s.spec, s.key)
+	var c net.Conn
+	if s.stream != nil {
+		c = newSSStreamConn(raw, s.stream, s.key)
+	} else {
+		c = newSSConn(raw, s.spec, s.key)
+	}
 	hdr, err := addrHeader(addr)
 	if err != nil {
 		raw.Close()
@@ -165,12 +183,15 @@ type ssConn struct {
 	wAEAD  cipher.AEAD
 	wNonce []byte
 	wInit  bool
+	wbuf   []byte // 复用的写缓冲：[密文长度][密文载荷] 攒一块一次 write
 
 	rMu    sync.Mutex
 	rAEAD  cipher.AEAD
 	rNonce []byte
 	rInit  bool
 	rBuf   []byte
+	rHdr   []byte // 复用的长度头缓冲（2 + overhead）
+	rBody  []byte // 复用的密文块缓冲
 }
 
 func newSSConn(c net.Conn, spec ssSpec, key []byte) *ssConn {
@@ -212,21 +233,25 @@ func (c *ssConn) Write(p []byte) (int, error) {
 
 	total := 0
 	var lenBuf [2]byte
-	sealed := make([]byte, 0, ssMaxPayload+c.wAEAD.Overhead())
+	// 每块「加密长度 + 加密载荷」拼进同一块缓冲，一次 writeFull 发出：
+	// 参考实现是两条 syscall，这里减半；缓冲挂在 conn 上复用（wMu 串行），
+	// 小包按需增长，不再每次 Write 都申请 16KB。
 	for len(p) > 0 {
 		n := len(p)
 		if n > ssMaxPayload {
 			n = ssMaxPayload
 		}
-		binary.BigEndian.PutUint16(lenBuf[:], uint16(n))
-		out := c.wAEAD.Seal(nil, c.wNonce, lenBuf[:], nil)
-		increment(c.wNonce)
-		if err := writeFull(c.Conn, out); err != nil {
-			return total, err
+		need := 2 + 2*c.wAEAD.Overhead() + n
+		if cap(c.wbuf) < need {
+			c.wbuf = make([]byte, 0, need)
 		}
-		sealed = c.wAEAD.Seal(sealed[:0], c.wNonce, p[:n], nil)
+		buf := c.wbuf[:0]
+		binary.BigEndian.PutUint16(lenBuf[:], uint16(n))
+		buf = c.wAEAD.Seal(buf, c.wNonce, lenBuf[:], nil)
 		increment(c.wNonce)
-		if err := writeFull(c.Conn, sealed); err != nil {
+		buf = c.wAEAD.Seal(buf, c.wNonce, p[:n], nil)
+		increment(c.wNonce)
+		if err := writeFull(c.Conn, buf); err != nil {
 			return total, err
 		}
 		total += n
@@ -272,7 +297,10 @@ func (c *ssConn) Read(p []byte) (int, error) {
 func (c *ssConn) readChunk() ([]byte, error) {
 	overhead := c.rAEAD.Overhead()
 
-	hdr := make([]byte, 2+overhead)
+	if cap(c.rHdr) < 2+overhead {
+		c.rHdr = make([]byte, 2+overhead)
+	}
+	hdr := c.rHdr[:2+overhead]
 	if _, err := io.ReadFull(c.Conn, hdr); err != nil {
 		return nil, err
 	}
@@ -286,7 +314,10 @@ func (c *ssConn) readChunk() ([]byte, error) {
 		return nil, fmt.Errorf("ss: 非法分片长度 %d", n)
 	}
 
-	body := make([]byte, n+overhead)
+	if cap(c.rBody) < n+overhead {
+		c.rBody = make([]byte, n+overhead)
+	}
+	body := c.rBody[:n+overhead]
 	if _, err := io.ReadFull(c.Conn, body); err != nil {
 		return nil, err
 	}
@@ -341,15 +372,20 @@ func writeFull(w io.Writer, p []byte) error {
 }
 
 func addrHeader(addr string) ([]byte, error) {
+	return appendAddrHeader(nil, addr)
+}
+
+// appendAddrHeader 把 SOCKS5 风格地址头追加到 dst（热路径上配合池化缓冲，避免每次分配）。
+func appendAddrHeader(dst []byte, addr string) ([]byte, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, err
+		return dst, err
 	}
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port < 0 || port > 65535 {
-		return nil, fmt.Errorf("非法端口 %q", portStr)
+		return dst, fmt.Errorf("非法端口 %q", portStr)
 	}
-	b := make([]byte, 0, 1+1+len(host)+2)
+	b := dst
 	if ip := net.ParseIP(host); ip != nil {
 		if v4 := ip.To4(); v4 != nil {
 			b = append(b, 0x01)
@@ -360,7 +396,7 @@ func addrHeader(addr string) ([]byte, error) {
 		}
 	} else {
 		if len(host) == 0 || len(host) > 255 {
-			return nil, fmt.Errorf("非法域名 %q", host)
+			return dst, fmt.Errorf("非法域名 %q", host)
 		}
 		b = append(b, 0x03, byte(len(host)))
 		b = append(b, host...)

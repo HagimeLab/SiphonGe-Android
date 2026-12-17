@@ -479,6 +479,12 @@ type vmessConn struct {
 	rmu      sync.Mutex
 	writeCnt uint16
 	readCnt  uint16
+
+	// 热路径缓存（各自受 wmu / rmu 保护）：AEAD 只建一次，读写缓冲复用
+	wAEAD  cipher.AEAD
+	rAEAD  cipher.AEAD
+	wbuf   []byte
+	rchunk []byte
 }
 
 const vmessChunkMax = 16384
@@ -577,16 +583,53 @@ func md5Key32(b []byte) []byte {
 	return k
 }
 
+func (c *vmessConn) writeAEAD() (cipher.AEAD, error) {
+	if c.sec == 5 {
+		return nil, nil
+	}
+	if c.wAEAD == nil {
+		a, err := c.bodyAEAD(c.reqKey[:])
+		if err != nil {
+			return nil, err
+		}
+		c.wAEAD = a
+	}
+	return c.wAEAD, nil
+}
+
+func (c *vmessConn) readAEAD() (cipher.AEAD, error) {
+	if c.sec == 5 {
+		return nil, nil
+	}
+	if c.rAEAD == nil {
+		a, err := c.bodyAEAD(c.respKey[:])
+		if err != nil {
+			return nil, err
+		}
+		c.rAEAD = a
+	}
+	return c.rAEAD, nil
+}
+
 func (c *vmessConn) Write(p []byte) (int, error) {
 	c.wmu.Lock()
 	defer c.wmu.Unlock()
 
-	aead, err := c.bodyAEAD(c.reqKey[:])
+	aead, err := c.writeAEAD()
 	if err != nil {
 		return 0, err
 	}
 	written := 0
-	buf := make([]byte, 2+vmessChunkMax+16)
+	// 写缓冲挂在 conn 上复用（wmu 串行）：一次 Write 内的所有块共用同一块，
+	// 只有长度不够时才扩容；小包（UDP 帧/TLS 记录）不会每次申请 16KB。
+	need := 2 + vmessChunkMax + 16
+	if c.packet {
+		need = 2 + vmessPacketMax(c.sec) + 16
+	}
+	if cap(c.wbuf) < need {
+		c.wbuf = make([]byte, need)
+	}
+	buf := c.wbuf
 	// 包模式：一次 Write 就是一帧，绝不拆块
 	if c.packet {
 		if len(p) > vmessPacketMax(c.sec) {
@@ -604,7 +647,7 @@ func (c *vmessConn) Write(p []byte) (int, error) {
 		if c.sec == 5 {
 			binary.BigEndian.PutUint16(buf, uint16(n))
 			copy(buf[2:], p[:n])
-			if _, err := c.Conn.Write(buf[:2+n]); err != nil {
+			if err := writeFull(c.Conn, buf[:2+n]); err != nil {
 				return written, err
 			}
 		} else {
@@ -613,7 +656,7 @@ func (c *vmessConn) Write(p []byte) (int, error) {
 			c.writeCnt++
 			ct := aead.Seal(buf[2:2], nonce, p[:n], nil)
 			vtrace("write n=%d cnt=%d nonce=%x key=%x ct=%x", n, c.writeCnt-1, nonce, c.reqKey, ct[:min(24, len(ct))])
-			if _, err := c.Conn.Write(buf[:2+len(ct)]); err != nil {
+			if err := writeFull(c.Conn, buf[:2+len(ct)]); err != nil {
 				return written, err
 			}
 		}
@@ -655,11 +698,14 @@ func (c *vmessConn) Read(p []byte) (int, error) {
 		if n <= 16 {
 			return 0, io.EOF
 		}
-		aead, err := c.bodyAEAD(c.respKey[:])
+		aead, err := c.readAEAD()
 		if err != nil {
 			return 0, err
 		}
-		ct := make([]byte, n)
+		if cap(c.rchunk) < n {
+			c.rchunk = make([]byte, n)
+		}
+		ct := c.rchunk[:n]
 		if _, err := io.ReadFull(c.Conn, ct); err != nil {
 			return 0, err
 		}
@@ -708,7 +754,7 @@ func (c *vmessConn) readFrame() ([]byte, error) {
 	if n <= 16 {
 		return nil, io.EOF // 空块 = 服务端收尾
 	}
-	aead, err := c.bodyAEAD(c.respKey[:])
+	aead, err := c.readAEAD()
 	if err != nil {
 		return nil, err
 	}

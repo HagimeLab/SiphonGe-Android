@@ -80,9 +80,9 @@ func (u *hy2UDP) sessionID(addr string) uint32 {
 func (u *hy2UDP) WriteTo(p []byte, addr string) error {
 	sid := u.sessionID(addr)
 	pid := uint16(u.pid.Add(1))
-	addrLen := quicvarint.Len(uint64(len(addr)))
 
-	// 分片：每片独立成包，FragmentCount=1 时按规范忽略 PacketID/FragmentID
+	// 分片：每片独立成包，FragmentCount=1 时按规范忽略 PacketID/FragmentID。
+	// quic-go 的 SendDatagram 会自己拷贝 payload，所以同一块池化缓冲可以在分片间复用。
 	chunks := (len(p) + hy2MaxDatagram - 1) / hy2MaxDatagram
 	if chunks == 0 {
 		chunks = 1
@@ -90,6 +90,12 @@ func (u *hy2UDP) WriteTo(p []byte, addr string) error {
 	if chunks > 255 {
 		return fmt.Errorf("UDP 包过大（%d 字节），超过分片上限", len(p))
 	}
+	bp := hy2UDPBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	defer func() {
+		*bp = buf[:0]
+		hy2UDPBufPool.Put(bp)
+	}()
 	for i := 0; i < chunks; i++ {
 		lo := i * hy2MaxDatagram
 		hi := lo + hy2MaxDatagram
@@ -97,7 +103,7 @@ func (u *hy2UDP) WriteTo(p []byte, addr string) error {
 			hi = len(p)
 		}
 		chunk := p[lo:hi]
-		buf := make([]byte, 0, 4+2+1+1+addrLen+len(addr)+len(chunk))
+		buf = buf[:0]
 		buf = binary.BigEndian.AppendUint32(buf, sid)
 		buf = binary.BigEndian.AppendUint16(buf, pid)
 		buf = append(buf, byte(i))
@@ -111,6 +117,11 @@ func (u *hy2UDP) WriteTo(p []byte, addr string) error {
 	}
 	return nil
 }
+
+var hy2UDPBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 1400)
+	return &b
+}}
 
 // readLoop 收数据报、重组分片、投递到 channel。
 func (u *hy2UDP) readLoop() {
@@ -127,17 +138,30 @@ func (u *hy2UDP) readLoop() {
 	}
 	frags := make(map[fragKey]*fragState)
 
+	// 一个随会话生命周期存在的 ctx：原来每个数据报都 context.WithTimeout 建一个定时器，
+	// 高包率 UDP 下光定时器分配就很可观。Close 时取消 ctx，屏蔽接收阻塞，goroutine 随即退出。
+	ctx, cancel := context.WithCancel(u.conn.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-u.quit:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 		d, err := u.conn.ReceiveDatagram(ctx)
-		cancel()
 		if err != nil {
 			select {
 			case <-u.quit:
 				return
 			default:
 			}
-			// 连接关闭或长时间无数据报：连接没了就退出
+			if ctx.Err() != nil {
+				return
+			}
+			// 连接关闭或瞬时错误：连接没了就退出，否则重试
 			if u.conn.Context().Err() != nil {
 				return
 			}
@@ -203,10 +227,10 @@ func (u *hy2UDP) readLoop() {
 }
 
 func (u *hy2UDP) deliver(p []byte, addr string) {
-	cp := make([]byte, len(p))
-	copy(cp, p)
+	// p 的所有权归调用方所有（quic-go ReceiveDatagram 每包都是新切片 / 分片重组是新缓冲），
+	// 直接入队，省掉每包一次 make+copy。
 	select {
-	case u.ch <- hy2UDPPacket{data: cp, addr: addr}:
+	case u.ch <- hy2UDPPacket{data: p, addr: addr}:
 	default: // 消费端跟不上就丢，UDP 本来就不保证
 	}
 }

@@ -185,6 +185,25 @@ func handshakeTLSALPN(ctx context.Context, raw net.Conn, serverName, fp string, 
 		MinVersion:         utls.VersionTLS12,
 	}
 	u := utls.UClient(raw, cfg, fingerprintID(fp))
+	// 关键：uTLS 的预设指纹（HelloChrome_Auto / HelloIOS_Auto 等）会无视
+	// cfg.NextProtos，ClientHello 里固定带 ["h2", "http/1.1"]。Cloudflare 等
+	// 边缘节点有 h2 就必选 h2，于是 WS 升级的 HTTP/1.1 请求发到了 h2 连接上，
+	// 收到二进制 SETTINGS 帧 → 握手失败/读超时（所有 CF 节点的 ws+tls 全灭）。
+	// 这里显式改写 ALPN 扩展，只保留调用方要求的协议（WS/HTTPUpgrade = http/1.1）。
+	if len(alpn) > 0 {
+		if berr := u.BuildHandshakeState(); berr == nil {
+			patched := false
+			for _, ext := range u.Extensions {
+				if a, ok := ext.(*utls.ALPNExtension); ok {
+					a.AlpnProtocols = append([]string(nil), alpn...)
+					patched = true
+				}
+			}
+			if !patched {
+				u.Extensions = append([]utls.TLSExtension{&utls.ALPNExtension{AlpnProtocols: append([]string(nil), alpn...)}}, u.Extensions...)
+			}
+		}
+	}
 	if err := u.HandshakeContext(ctx); err != nil {
 		return nil, fmt.Errorf("tls: 握手失败: %w", err)
 	}

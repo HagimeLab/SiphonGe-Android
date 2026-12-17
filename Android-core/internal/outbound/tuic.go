@@ -327,8 +327,8 @@ func (t *TUIC) getSession(ctx context.Context) (*tuicSession, error) {
 func (t *TUIC) dialAndAuth(ctx context.Context) (*tuicSession, error) {
 	raddr := &net.UDPAddr{IP: net.ParseIP(t.server), Port: t.port}
 	if raddr.IP == nil {
-		// 必须用 netx.Resolve：TUN 下系统解析器会把 DNS 送进 TUN，直接成环
-		ips, err := netx.Resolve(ctx, t.server)
+		// 必须用 netx.ResolveCached：TUN 下系统解析器会把 DNS 送进 TUN，直接成环
+		ips, err := netx.ResolveCached(ctx, t.server)
 		if err != nil || len(ips) == 0 {
 			return nil, fmt.Errorf("%s: 解析 %s 失败: %v", t.tag, t.server, err)
 		}
@@ -552,6 +552,8 @@ func (s *tuicSession) handlePacket(b []byte) {
 	}
 }
 
+// data 的所有权归 deliver：调用方（handlePacket）给的都是自己拥有的一次性切片，
+// 直接入队即可，不用再拷一份（原实现每包两次 copy + 一次 make）。
 func (s *tuicSession) deliver(assoc uint16, addr string, data []byte) {
 	s.mu.Lock()
 	u := s.assocs[assoc]
@@ -559,8 +561,7 @@ func (s *tuicSession) deliver(assoc uint16, addr string, data []byte) {
 	if u == nil {
 		return
 	}
-	cp := make([]byte, len(data))
-	copy(cp, data)
+	cp := data
 	select {
 	case u.ch <- hy2UDPPacket{data: cp, addr: addr}:
 	default: // 消费端跟不上就丢，UDP 本来就不保证
@@ -617,15 +618,21 @@ func (u *tuicUDP) WriteTo(p []byte, addr string) error {
 	pktID := uint16(u.pktID.Add(1))
 
 	if u.relay == tuicRelayQUIC {
-		// 每个包一条新的单向流，写完即关
-		buf := tuicBuildPacket(u.assocID, pktID, 1, 0, ab, p)
+		// 每个包一条新的单向流，写完即关。quic-go 的 Stream.Write 会把数据拷走，
+		// 缓冲池复用一次即可（原实现每个包 make 一次）。
+		bp := tuicUDPBufPool.Get().(*[]byte)
+		buf := tuicBuildPacketTo((*bp)[:0], u.assocID, pktID, 1, 0, ab, p)
+		*bp = buf[:0]
 		st, err := u.sess.conn.OpenUniStreamSync(context.Background())
 		if err != nil {
+			tuicUDPBufPool.Put(bp)
 			return fmt.Errorf("%s: 打开 UDP 单向流失败: %w", u.tag, err)
 		}
-		if _, err := st.Write(buf); err != nil {
+		_, werr := st.Write(buf)
+		tuicUDPBufPool.Put(bp)
+		if werr != nil {
 			_ = st.Close()
-			return fmt.Errorf("%s: 写 UDP 包失败: %w", u.tag, err)
+			return fmt.Errorf("%s: 写 UDP 包失败: %w", u.tag, werr)
 		}
 		return st.Close()
 	}
@@ -644,12 +651,20 @@ func (u *tuicUDP) WriteTo(p []byte, addr string) error {
 }
 
 // sendNative 按 maxPkt 分片发数据报；只有第一片带地址，后续片写 AtypNone。
+// quic-go 的 SendDatagram 内部会复制 payload，分片间复用同一块池化缓冲即可。
 func (u *tuicUDP) sendNative(assoc, pktID uint16, addr, p []byte, maxPkt int) error {
 	if maxPkt <= 0 {
 		return fmt.Errorf("%s: 数据报上限异常（%d）", u.tag, maxPkt)
 	}
+	bp := tuicUDPBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	defer func() {
+		*bp = buf[:0]
+		tuicUDPBufPool.Put(bp)
+	}()
 	if len(p) <= maxPkt {
-		if err := u.sess.conn.SendDatagram(tuicBuildPacket(assoc, pktID, 1, 0, addr, p)); err != nil {
+		buf = tuicBuildPacketTo(buf[:0], assoc, pktID, 1, 0, addr, p)
+		if err := u.sess.conn.SendDatagram(buf); err != nil {
 			return fmt.Errorf("%s: 发送 UDP 数据报失败: %w", u.tag, err)
 		}
 		return nil
@@ -669,12 +684,18 @@ func (u *tuicUDP) sendNative(assoc, pktID uint16, addr, p []byte, maxPkt int) er
 		if i > 0 {
 			a = none // 非首片不带地址，服务端按 PKT_ID 重组
 		}
-		if err := u.sess.conn.SendDatagram(tuicBuildPacket(assoc, pktID, byte(total), byte(i), a, p[lo:hi])); err != nil {
+		buf = tuicBuildPacketTo(buf[:0], assoc, pktID, byte(total), byte(i), a, p[lo:hi])
+		if err := u.sess.conn.SendDatagram(buf); err != nil {
 			return fmt.Errorf("%s: 发送 UDP 分片 %d/%d 失败: %w", u.tag, i+1, total, err)
 		}
 	}
 	return nil
 }
+
+var tuicUDPBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 1400)
+	return &b
+}}
 
 func (u *tuicUDP) ReadFrom(p []byte) (int, string, error) {
 	u.dmu.Lock()
@@ -725,7 +746,12 @@ func (u *tuicUDP) Close() error {
 // ---- 编解码 ----
 
 func tuicBuildPacket(assoc, pkt uint16, fragTotal, fragID byte, addr, data []byte) []byte {
-	buf := make([]byte, 0, 2+2+2+1+1+2+len(addr)+len(data))
+	return tuicBuildPacketTo(make([]byte, 0, 2+2+2+1+1+2+len(addr)+len(data)), assoc, pkt, fragTotal, fragID, addr, data)
+}
+
+// tuicBuildPacketTo 把包追加到复用的缓冲 dst，避免每个数据报一次 make。
+func tuicBuildPacketTo(dst []byte, assoc, pkt uint16, fragTotal, fragID byte, addr, data []byte) []byte {
+	buf := dst
 	buf = append(buf, tuicVer, tuicCmdPacket)
 	buf = binary.BigEndian.AppendUint16(buf, assoc)
 	buf = binary.BigEndian.AppendUint16(buf, pkt)

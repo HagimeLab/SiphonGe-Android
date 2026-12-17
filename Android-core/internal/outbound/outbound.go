@@ -151,6 +151,13 @@ func New(p config.Proxy) (Outbound, error) {
 		}
 		return w, nil
 
+	case "naive":
+		n, err := NewNaive(p)
+		if err != nil {
+			return &Unsupported{tag: p.Name, reason: err.Error()}, nil
+		}
+		return n, nil
+
 	case "ssh":
 		s, err := NewSSH(p)
 		if err != nil {

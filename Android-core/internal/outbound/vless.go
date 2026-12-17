@@ -155,6 +155,10 @@ func NewVLESS(p config.Proxy) (*VLESS, error) {
 func (v *VLESS) Tag() string  { return v.tag }
 func (v *VLESS) Kind() string { return "vless" }
 
+// ServerAddr 返回节点服务器地址（host:port），供测速前预解析 DNS，避免把
+// 首次 DNS 查询耗时算进节点延迟里。
+func (v *VLESS) ServerAddr() string { return v.server }
+
 // Close 必须收掉 XHTTP 池：热重载时旧快照退休，不关就会漏掉池里的 TCP 连接、
 // QUIC transport 和 UDP socket。
 func (v *VLESS) Close() error {
@@ -171,12 +175,20 @@ func (v *VLESS) Dial(ctx context.Context, network, addr string) (net.Conn, error
 		return nil, fmt.Errorf("VLESS 出站暂不支持 %s（UDP 需要 xudp 封装）", network)
 	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	maxAttempt := 3
+	backoff := 250 * time.Millisecond
+	if IsProbe(ctx) {
+		// 测速/健康探测仍然重试：单次尝试遇到节点边缘的偶发 RST/EOF 就判死，
+		// 在校园网/移动网络下会把大量本来可用的节点误判成超时；
+		// 但把退避从 250/500ms 压到 120/240ms，两次快速失败总共只多花 ~0.4s。
+		backoff = 120 * time.Millisecond
+	}
+	for attempt := 0; attempt < maxAttempt; attempt++ {
 		if attempt > 0 {
 			select {
 			case <-ctx.Done():
 				return nil, lastErr
-			case <-time.After(time.Duration(attempt) * 250 * time.Millisecond):
+			case <-time.After(time.Duration(attempt) * backoff):
 			}
 			dbg("%s: 第 %d 次重试", v.tag, attempt+1)
 		}
@@ -185,6 +197,11 @@ func (v *VLESS) Dial(ctx context.Context, network, addr string) (net.Conn, error
 			return conn, nil
 		}
 		lastErr = err
+		// 超时/整体 ctx 已到点就别再重试了：多地址并发拨号已经把连接预算用满，
+		// 再开一轮只会把失败时间翻倍（测速总时长被死节点拖长）。
+		if ctx.Err() != nil || isTimeoutErr(err) || errors.Is(err, context.Canceled) {
+			break
+		}
 	}
 	return nil, lastErr
 }

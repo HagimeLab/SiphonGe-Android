@@ -313,7 +313,7 @@ func (s *SOCKS5) OpenUDP(ctx context.Context) (UDPSession, error) {
 		host, _, _ := net.SplitHostPort(s.addr)
 		if ip := net.ParseIP(host); ip != nil {
 			relay.IP = ip
-		} else if addrs, rerr := netx.Resolve(ctx, host); rerr == nil && len(addrs) > 0 {
+		} else if addrs, rerr := netx.ResolveCached(ctx, host); rerr == nil && len(addrs) > 0 {
 			relay.IP = net.IP(addrs[0].AsSlice())
 		}
 	}

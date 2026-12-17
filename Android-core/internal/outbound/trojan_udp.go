@@ -77,17 +77,24 @@ func (u *trojanUDP) WriteTo(p []byte, addr string) error {
 	if err != nil {
 		return err
 	}
-	addrBytes := appendAddrPort(nil, addr)
 	if len(p) == 0 {
 		return nil
 	}
+	// 每个分片都是 [地址头][uint16 长度][CRLF][载荷]：缓冲池化复用，
+	// 地址头直接 append 进去（不再单独分配一次）。
+	bp := trojanUDPBufPool.Get().(*[]byte)
+	buf := (*bp)[:0]
+	defer func() {
+		*bp = buf[:0]
+		trojanUDPBufPool.Put(bp)
+	}()
 	for len(p) > 0 {
 		n := len(p)
 		if n > trojanMaxPacket {
 			n = trojanMaxPacket
 		}
-		buf := make([]byte, 0, len(addrBytes)+4+n)
-		buf = append(buf, addrBytes...)
+		buf = buf[:0]
+		buf = appendAddrPort(buf, addr)
 		buf = binary.BigEndian.AppendUint16(buf, uint16(n))
 		buf = append(buf, '\r', '\n')
 		buf = append(buf, p[:n]...)
@@ -99,6 +106,11 @@ func (u *trojanUDP) WriteTo(p []byte, addr string) error {
 	}
 	return nil
 }
+
+var trojanUDPBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 512)
+	return &b
+}}
 
 func (u *trojanUDP) drop() {
 	u.mu.Lock()

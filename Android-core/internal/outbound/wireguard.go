@@ -619,15 +619,22 @@ func (s *wgUDPSession) dest(ctx context.Context, addr string) (netip.AddrPort, e
 }
 
 func (s *wgUDPSession) WriteTo(p []byte, addr string) error {
-	// 首包要解析目标域名（remote-dns-resolve 时还在隧道里问 DNS）。
-	// 必须给超时：隧道内 DNS 不可达时无超时的 Background 会让 WriteTo 永久卡住。
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	ap, err := s.dest(ctx, addr)
-	if err != nil {
-		return err
+	// 热路径：已缓存的目标直接发包，不建 context/定时器（原来每包一次 WithTimeout+defer cancel）。
+	s.mu.Lock()
+	ap, ok := s.cache[addr]
+	s.mu.Unlock()
+	if !ok {
+		// 首包要解析目标域名（remote-dns-resolve 时还在隧道里问 DNS）。
+		// 必须给超时：隧道内 DNS 不可达时无超时的 Background 会让 WriteTo 永久卡住。
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var err error
+		ap, err = s.dest(ctx, addr)
+		cancel()
+		if err != nil {
+			return err
+		}
 	}
-	_, err = s.c.WriteTo(p, net.UDPAddrFromAddrPort(ap))
+	_, err := s.c.WriteTo(p, net.UDPAddrFromAddrPort(ap))
 	if err != nil {
 		return fmt.Errorf("wireguard UDP 发往 %s: %w", ap, err)
 	}
