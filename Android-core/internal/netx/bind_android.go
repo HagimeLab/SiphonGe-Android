@@ -7,6 +7,8 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -24,8 +26,8 @@ var (
 	protectMu sync.RWMutex
 	protectFn func(fd int) bool
 
-	dnsMu  sync.RWMutex
-	dnsSrv = "223.5.5.5:53"
+	dnsMu   sync.RWMutex
+	dnsSrvs = []string{"223.5.5.5:53", "119.29.29.29:53"}
 )
 
 // SetProtect 注入 VpnService.protect 的 Go 侧回调：返回 false 表示系统拒绝接管该 fd。
@@ -43,12 +45,61 @@ func SetDNSServer(addr string) {
 	if addr == "" {
 		return
 	}
-	if _, _, err := net.SplitHostPort(addr); err != nil {
-		addr = net.JoinHostPort(addr, "53")
+	var srvs []string
+	for _, part := range strings.FieldsFunc(addr, func(r rune) bool { return r == ',' || r == ';' || r == ' ' }) {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if _, _, err := net.SplitHostPort(part); err != nil {
+			part = net.JoinHostPort(part, "53")
+		}
+		srvs = append(srvs, part)
+	}
+	if len(srvs) > 1 {
+		// IPv4 DNS 放前面：Dialer 的默认 Resolver 只取第一个上游，
+		// 蜂窝网下若第一个是链路本地/不通的 IPv6 DNS，依赖默认 Resolver 的
+		// 路径（直连出站、DoH bootstrap）会整体解析失败。
+		sort.SliceStable(srvs, func(i, j int) bool {
+			hi, _, ei := net.SplitHostPort(srvs[i])
+			hj, _, ej := net.SplitHostPort(srvs[j])
+			ai, _ := netip.ParseAddr(hi)
+			aj, _ := netip.ParseAddr(hj)
+			return ei == nil && ej == nil && ai.Unmap().Is4() && aj.Unmap().Is6()
+		})
+	}
+	if len(srvs) == 0 {
+		return
 	}
 	dnsMu.Lock()
-	dnsSrv = addr
+	changed := strings.Join(dnsSrvs, ",") != strings.Join(srvs, ",")
+	dnsSrvs = srvs
 	dnsMu.Unlock()
+	if changed {
+		ClearResolveCache()
+	}
+}
+
+func dnsServerList() []string {
+	dnsMu.RLock()
+	out := append([]string(nil), dnsSrvs...)
+	dnsMu.RUnlock()
+	if len(out) == 0 {
+		out = []string{"223.5.5.5:53"}
+	}
+	return out
+}
+
+// resolveOne 用单个上游 DNS 查询域名（A + AAAA，由 net.Resolver 并发完成）。
+func resolveOne(ctx context.Context, host, srv string) ([]netip.Addr, error) {
+	r := &net.Resolver{
+		PreferGo: true,
+		Dial: func(dctx context.Context, _, _ string) (net.Conn, error) {
+			d := net.Dialer{Timeout: 1500 * time.Millisecond, Control: control}
+			return d.DialContext(dctx, "udp", srv)
+		},
+	}
+	return r.LookupNetIP(ctx, "ip", host)
 }
 
 func protect(fd int) {
@@ -118,17 +169,27 @@ func control(network, address string, c syscall.RawConn) error {
 // Dialer 返回"每个 socket 都 protect 过 + 自带上游解析器"的 dialer。
 func Dialer(timeout time.Duration) net.Dialer {
 	return net.Dialer{
-		Timeout: timeout,
-		Control: control,
+		Timeout:   timeout,
+		KeepAlive: 30 * time.Second,
+		// Android 双栈网络里 AAAA 常常"有记录但不通"（部分运营商 IPv6 路由黑洞），
+		// Go 默认 300ms 才回退 IPv4，建连白等 300ms；压到 100ms 让手机端尽快切 IPv4。
+		FallbackDelay: 100 * time.Millisecond,
+		Control:       control,
 		Resolver: &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 				if f := resolverDial(); f != nil {
 					return f(ctx, network, "")
 				}
+				var srv string
 				dnsMu.RLock()
-				srv := dnsSrv
+				if len(dnsSrvs) > 0 {
+					srv = dnsSrvs[0]
+				}
 				dnsMu.RUnlock()
+				if srv == "" {
+					srv = "223.5.5.5:53"
+				}
 				d := net.Dialer{Timeout: 5 * time.Second, Control: control}
 				return d.DialContext(ctx, "udp", srv)
 			},
@@ -165,6 +226,82 @@ func Resolve(ctx context.Context, host string) ([]netip.Addr, error) {
 		return []netip.Addr{ip}, nil
 	}
 	NoteSelfHost(host)
-	d := Dialer(5 * time.Second)
-	return d.Resolver.LookupNetIP(ctx, "ip", host)
+	if resolverDial() != nil {
+		d := Dialer(5 * time.Second)
+		return d.Resolver.LookupNetIP(ctx, "ip", host)
+	}
+	srvs := dnsServerList()
+	if len(srvs) == 1 {
+		return resolveOne(ctx, host, srvs[0])
+	}
+	// 同时问多个上游（本地网络 DNS + 公共 DNS），谁先给出有效应答就用谁，
+	// 再额外等 80ms 合并其它 DNS 的快速应答（部分域名按 DNS 视角返回不同 IP，
+	// 合并后交给拨号层挑连通最快的地址）。绝不等慢解析器拖满整个超时。
+	qctx, cancel := context.WithTimeout(ctx, 1600*time.Millisecond)
+	defer cancel()
+	type dnsRes struct {
+		addrs []netip.Addr
+		err   error
+	}
+	ch := make(chan dnsRes, len(srvs))
+	for _, srv := range srvs {
+		go func(srv string) {
+			a, err := resolveOne(qctx, host, srv)
+			ch <- dnsRes{a, err}
+		}(srv)
+	}
+	seen := make(map[netip.Addr]bool)
+	var all []netip.Addr
+	add := func(addrs []netip.Addr) {
+		for _, a := range addrs {
+			a = a.Unmap()
+			if !seen[a] {
+				seen[a] = true
+				all = append(all, a)
+			}
+		}
+	}
+	var lastErr error
+waitLoop:
+	for i := 0; i < len(srvs); i++ {
+		select {
+		case <-qctx.Done():
+			break waitLoop
+		case r := <-ch:
+			if r.err != nil {
+				lastErr = r.err
+				continue
+			}
+			add(r.addrs)
+			if len(all) > 0 {
+				grace := time.NewTimer(80 * time.Millisecond)
+				for j := i + 1; j < len(srvs); j++ {
+					select {
+					case r2 := <-ch:
+						if r2.err == nil {
+							add(r2.addrs)
+						}
+					case <-grace.C:
+						grace.Stop()
+						break waitLoop
+					case <-qctx.Done():
+						grace.Stop()
+						break waitLoop
+					}
+				}
+				grace.Stop()
+				break waitLoop
+			}
+		}
+	}
+	if len(all) > 0 {
+		return all, nil
+	}
+	if lastErr == nil {
+		lastErr = qctx.Err()
+	}
+	if lastErr == nil {
+		lastErr = context.DeadlineExceeded
+	}
+	return nil, lastErr
 }

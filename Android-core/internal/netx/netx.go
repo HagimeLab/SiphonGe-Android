@@ -64,8 +64,18 @@ func BuffersInUse() int64 { return bufsInUse.Load() }
 type closeWriter interface{ CloseWrite() error }
 
 // Copy 单向拷贝并返回字节数。使用池化缓冲区，避免每次连接分配。
-// 用 32KB 而不是 16KB：跨境下行常见 20-50Mbps，缓冲翻倍后 syscall 次数减半。
+//
+// 快路径：目标是裸 TCP/Unix 连接时交给 net 包自己的 ReadFrom。
+// Linux/Android 上 ReadFrom 会用内核 splice(2) 做零拷贝转发（内核 pipe 直搬，
+// 数据不进用户态），CPU 和每字节拷贝开销都比 Go 层 read/write 循环低得多；
+// 非裸 socket（TLS/加密协议包装过的连接）走下面的 32KB 池化循环。
 func Copy(dst io.Writer, src io.Reader) (int64, error) {
+	switch dst.(type) {
+	case *net.TCPConn, *net.UnixConn:
+		if rf, ok := dst.(io.ReaderFrom); ok {
+			return rf.ReadFrom(src)
+		}
+	}
 	bp := Get(Size32K)
 	defer Put(bp)
 	buf := *bp
