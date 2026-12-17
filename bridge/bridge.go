@@ -20,6 +20,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -36,6 +37,12 @@ import (
 	"github.com/HagimeLab/SiphonGe/internal/sub"
 	"github.com/HagimeLab/SiphonGe/internal/tun"
 )
+
+// Android 上 Go 运行时默认使用 MADV_FREE 归还堆内存（只有 GOOS=linux 才默认
+// MADV_DONTNEED）：FreeOSMemory 后统计里 HeapReleased 很大，但页仍留在进程
+// RSS/PSS 里。Go 的 os.Setenv 和 Application 里的 libc setenv 都赶不上
+// goenvs() 在进程启动时对 envp 的快照，所以构建时用
+// -ldflags="-X=runtime.godebugDefault=madvdontneed=1" 注入编译期默认值。
 
 // randomSecret 给控制面生成一次性口令。UI 走桥接方法，不需要 REST。
 func randomSecret() string {
@@ -119,7 +126,7 @@ func tuneRuntime() {
 }
 
 // Version 供 UI 显示桥接层版本。
-func Version() string { return "0.6.0-core" }
+func Version() string { return "0.6.2-core" }
 
 // Init 注册 fd 保护回调与上游 DNS。可重复调用（换网后 DNS 会变）。
 func Init(p Protector, dnsUpstream string) {
@@ -277,8 +284,8 @@ func Stop() {
 			debug.FreeOSMemory()
 			var ms runtime.MemStats
 			runtime.ReadMemStats(&ms)
-			log.Printf("[内存] 内核已停止并归还空闲页：堆存活 %dMB，运行时保留 %dMB（其中已归还 OS %dMB）",
-				ms.HeapAlloc>>20, ms.Sys>>20, ms.HeapReleased>>20)
+			log.Printf("[内存] 内核已停止并归还空闲页：堆存活 %dMB，运行时保留 %dMB（其中已归还 OS %dMB），协程 %d",
+				ms.HeapAlloc>>20, ms.Sys>>20, ms.HeapReleased>>20, runtime.NumGoroutine())
 		}
 	}()
 }
@@ -614,6 +621,7 @@ func CancelSpeedTest() {
 
 // delayTarget 是解析后的测速目标。
 type delayTarget struct {
+	rawURL     string
 	hostPort   string
 	hostHeader string
 	path       string
@@ -644,6 +652,7 @@ func parseDelayTarget(targetURL string) (delayTarget, bool) {
 		hostHeader = hostPort
 	}
 	return delayTarget{
+		rawURL:     targetURL,
 		hostPort:   hostPort,
 		hostHeader: hostHeader,
 		path:       path,
@@ -666,7 +675,80 @@ func measureDelay(ob outbound.Outbound, t delayTarget, timeout time.Duration) in
 	return measureDelayNamed(ob, "", t, timeout)
 }
 
+// errProbeDialStage 标记“经由节点拨到目标”这一步失败，用来区分节点/传输失败(-1)
+// 和节点已连通但目标请求失败(-5)，后者才值得切换备用测速目标。
+var errProbeDialStage = errors.New("probe dial stage")
+
+// precheckServerTCP 在完整握手前先做一次 1s 的廉价 TCP 可达性检查，对齐 v2rayNG
+// SpeedtestManager.socketConnectTime：死节点在 1s 内直接判负，不再把 3.5s 预算
+// 全耗在 TLS/重试上。UDP 承载的协议（hysteria2 / tuic / wireguard）跳过。
+func precheckServerTCP(ob outbound.Outbound, timeout time.Duration) error {
+	switch strings.ToLower(ob.Kind()) {
+	case "hysteria2", "tuic", "wireguard":
+		return nil
+	}
+	ap, ok := ob.(interface{ ServerAddr() string })
+	if !ok {
+		return nil
+	}
+	hostPort := strings.TrimSpace(ap.ServerAddr())
+	host, port, err := net.SplitHostPort(hostPort)
+	if err != nil || host == "" || port == "" {
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	dialer := netx.Dialer(timeout)
+
+	var addrs []netip.Addr
+	if net.ParseIP(host) != nil {
+		if ip, perr := netip.ParseAddr(host); perr == nil {
+			addrs = []netip.Addr{ip}
+		}
+	} else {
+		addrs, err = netx.ResolveCached(ctx, host)
+		if err != nil || len(addrs) == 0 {
+			// DNS 钩子偶发失败时退回系统解析器，避免把可用的节点误判为死节点
+			c, derr := dialer.DialContext(ctx, "tcp", hostPort)
+			if derr == nil {
+				_ = c.Close()
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("预检解析 %s 失败: %w", host, err)
+			}
+			return derr
+		}
+	}
+
+	var lastErr error
+	for _, ip := range addrs {
+		if ctx.Err() != nil {
+			break
+		}
+		target := net.JoinHostPort(ip.Unmap().String(), port)
+		c, derr := dialer.DialContext(ctx, "tcp", target)
+		if derr == nil {
+			_ = c.Close()
+			return nil
+		}
+		lastErr = derr
+	}
+	if lastErr == nil {
+		lastErr = ctx.Err()
+	}
+	if lastErr == nil {
+		lastErr = errors.New("无可用地址")
+	}
+	return lastErr
+}
+
 func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeout time.Duration) int64 {
+	logTag := label
+	if logTag == "" {
+		logTag = ob.Tag()
+	}
 	// 测速前预解析节点域名：节点域名多为短 TTL 动态 DNS，首次查询在移动网络
 	// 上常要几百毫秒，算进延迟会让数值明显高于 v2rayNG/Clash；放在计时之外，
 	// 缓存命中后真正拨号即可复现真实握手+首包延迟。
@@ -676,10 +758,17 @@ func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeou
 			_, werr := netx.ResolveCached(wctx, host)
 			wcancel()
 			if werr != nil {
-				log.Printf("[测速] %s DNS 预解析 %s 失败: %v", label, host, werr)
+				log.Printf("[测速] %s DNS 预解析 %s 失败: %v", logTag, host, werr)
 			}
 		}
 	}
+	// 1s TCP 预检不计入延迟数值，只用来让死节点快速失败（与 v2rayNG 一致）。
+	t0 := time.Now()
+	if err := precheckServerTCP(ob, time.Second); err != nil {
+		log.Printf("[测速] %s TCP 预检失败(%s): %v", logTag, time.Since(t0).Round(time.Millisecond), err)
+		return -1
+	}
+
 	deadline := time.Now().Add(timeout)
 	baseCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -688,54 +777,114 @@ func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeou
 	ctx, cancel2 := context.WithDeadline(baseCtx, deadline)
 	defer cancel2()
 
-	start := time.Now()
-	tag := t.hostPort
-	if label != "" {
-		tag = label + " → " + t.hostPort
+	// 与 v2rayNG measureInstDelay 对齐：在同一条 HTTP keep-alive 连接上请求 2 次并取最小值。
+	// 第一次包含节点建连 + 外层 TLS + VLESS + 目标建连 + 目标 TLS（冷启动）；
+	// 第二次复用同一条连接，只剩 RTT。此前只做一次 Connection: close 冷请求，
+	// 数值天然比 v2rayNG 高 2~4 个 RTT，不能直接对比。
+	tr := &http.Transport{
+		TLSHandshakeTimeout: 4 * time.Second,
+		DisableKeepAlives:   false,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			c, err := ob.Dial(outbound.WithProbe(dctx), network, addr)
+			if err != nil {
+				return nil, fmt.Errorf("%w: %v", errProbeDialStage, err)
+			}
+			return c, nil
+		},
 	}
-	rawConn, err := ob.Dial(outbound.WithProbe(ctx), "tcp", t.hostPort)
-	if err != nil {
-		log.Printf("[测速] %s 拨号失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
+	client := &http.Client{Transport: tr}
+	defer tr.CloseIdleConnections()
+
+	targetURL := t.rawURL
+	if targetURL == "" {
+		scheme := "http"
+		if t.useTLS {
+			scheme = "https"
+		}
+		targetURL = scheme + "://" + t.hostHeader + t.path
+	}
+
+	var best int64 = -1
+	var firstMs, secondMs int64
+	var lastErr error
+	dialFailed := false
+	targetFailed := false
+	for attempt := 0; attempt < 2; attempt++ {
+		if ctx.Err() != nil {
+			break
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return -2
+		}
+		req.Header.Set("User-Agent", "SiphonGe-Delay")
+		start := time.Now()
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			// 超时/取消由 ctx 引起，不再用第二个请求重复吃满预算
+			if errors.Is(err, errProbeDialStage) {
+				dialFailed = true
+			} else {
+				targetFailed = true
+			}
+			log.Printf("[测速] %s 第 %d 次请求失败(%s): %v", logTag, attempt+1,
+				time.Since(start).Round(time.Millisecond), err)
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+			_ = resp.Body.Close()
+			targetFailed = true
+			lastErr = fmt.Errorf("状态异常 %d", resp.StatusCode)
+			log.Printf("[测速] %s 第 %d 次状态异常(%s): %d", logTag, attempt+1,
+				time.Since(start).Round(time.Millisecond), resp.StatusCode)
+			continue
+		}
+		_, rerr := io.Copy(io.Discard, resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil {
+			lastErr = rerr
+			targetFailed = true
+			log.Printf("[测速] %s 第 %d 次读取失败(%s): %v", logTag, attempt+1,
+				time.Since(start).Round(time.Millisecond), rerr)
+			continue
+		}
+		if cerr != nil {
+			lastErr = cerr
+			targetFailed = true
+			continue
+		}
+		ms := time.Since(start).Milliseconds()
+		if ms <= 0 {
+			ms = 1
+		}
+		if attempt == 0 {
+			firstMs = ms
+		} else {
+			secondMs = ms
+		}
+		if best < 0 || ms < best {
+			best = ms
+		}
+	}
+	if best <= 0 {
+		if targetFailed && !dialFailed {
+			return delayTargetFailed
+		}
+		if lastErr != nil {
+			log.Printf("[测速] %s 失败: %v", logTag, lastErr)
+		}
 		return -1
 	}
-	var conn net.Conn = rawConn
-	defer conn.Close()
-	stopClose := context.AfterFunc(ctx, func() { _ = rawConn.Close() })
-	defer stopClose()
-	_ = conn.SetDeadline(deadline)
-	if t.useTLS {
-		tlsConn := tls.Client(rawConn, &tls.Config{
-			ServerName: t.hostName,
-			MinVersion: tls.VersionTLS12,
-		})
-		if err := tlsConn.HandshakeContext(ctx); err != nil {
-			log.Printf("[测速] %s TLS 失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
-			return -1
-		}
-		conn = tlsConn
+	if secondMs > 0 {
+		log.Printf("[测速] %s 成功 %dms（冷 %dms / 热 %dms）", logTag, best, firstMs, secondMs)
+	} else {
+		log.Printf("[测速] %s 成功 %dms", logTag, best)
 	}
-	req := fmt.Sprintf("GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Delay\r\nConnection: close\r\n\r\n", t.path, t.hostHeader)
-	if _, err := conn.Write([]byte(req)); err != nil {
-		log.Printf("[测速] %s 写入失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
-		return delayTargetFailed
-	}
-	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
-	if err != nil {
-		log.Printf("[测速] %s 读取失败(%s): %v", tag, time.Since(start).Round(time.Millisecond), err)
-		return delayTargetFailed
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		log.Printf("[测速] %s 状态异常(%s): %d", tag, time.Since(start).Round(time.Millisecond), resp.StatusCode)
-		_ = resp.Body.Close()
-		return delayTargetFailed
-	}
-	_ = resp.Body.Close()
-	ms := time.Since(start).Milliseconds()
-	if ms <= 0 {
-		ms = 1
-	}
-	log.Printf("[测速] %s 成功 %dms", tag, ms)
-	return ms
+	return best
 }
 
 // TestGroupDelay 并发测速指定分组内的节点，返回 JSON map {节点名: 延迟ms(-1表示失败)}。
@@ -870,6 +1019,46 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 //  2. ip-api.com 查这个 IP 的归属、ISP、是否机房、是否代理。
 //
 // 任一步失败都在返回值里带 error 字段，UI 按「未知」处理。
+// FailoverGroup 上报分组「真实出口探测失败」：把当前成员标记为不可用并切到组内下一个
+// 已知存活（其次未探测）的节点。返回新选中的成员名；没有可替换成员时返回空串。
+func FailoverGroup(group string) string {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil || cur.Router() == nil || strings.TrimSpace(group) == "" {
+		return ""
+	}
+	return cur.Router().Failover(group)
+}
+
+// ProbeHealth 用当前分组出口做一次轻量 HTTPS 204 探测，供壳层健康监控用。
+// 不再复用 EgressJSON：出口画像查询依赖第三方 geo 服务（api.ip.sb），
+// 用它做 15s 一次的存活判断既容易被限流又把“节点可用”绑死在第三方身上。
+func ProbeHealth(group string, timeoutMs int32) bool {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil || cur.Router() == nil {
+		return false
+	}
+	if timeoutMs <= 0 {
+		timeoutMs = 6000
+	}
+	timeout := time.Duration(timeoutMs) * time.Millisecond
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	lease := cur.Router().ResolveLease(strings.TrimSpace(group))
+	if lease == nil || lease.OB == nil {
+		if lease != nil {
+			lease.Release()
+		}
+		return false
+	}
+	defer lease.Release()
+	_, err := egressGet(ctx, lease, "www.gstatic.com:443", "www.gstatic.com", "/generate_204", timeout, true)
+	return err == nil
+}
+
 func EgressJSON(group string, timeoutMs int32) string {
 	mu.Lock()
 	cur := inst
@@ -923,8 +1112,8 @@ func EgressJSON(group string, timeoutMs int32) string {
 	return `{"error":"lookup-failed"}`
 }
 
-// egressGet 走 lease 的出口发一个极简 HTTP GET，返回响应体。
-func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader, path string, timeout time.Duration) (string, error) {
+// egressGet 走 lease 的出口发一个极简 HTTP/HTTPS GET，返回响应体。
+func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader, path string, timeout time.Duration, useTLS bool) (string, error) {
 	raw, err := lease.OB.Dial(ctx, "tcp", hostPort)
 	if err != nil {
 		return "", err
@@ -939,14 +1128,25 @@ func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader,
 	} else {
 		_ = raw.SetDeadline(time.Now().Add(timeout))
 	}
+	var conn net.Conn = raw
+	if useTLS {
+		tlsConn := tls.Client(raw, &tls.Config{
+			ServerName: hostHeader,
+			MinVersion: tls.VersionTLS12,
+		})
+		if err := tlsConn.HandshakeContext(ctx); err != nil {
+			return "", err
+		}
+		conn = tlsConn
+	}
 	req := fmt.Sprintf(
 		"GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: SiphonGe-Egress\r\nAccept: */*\r\nConnection: close\r\n\r\n",
 		path, hostHeader,
 	)
-	if _, err := raw.Write([]byte(req)); err != nil {
+	if _, err := conn.Write([]byte(req)); err != nil {
 		return "", err
 	}
-	resp, err := http.ReadResponse(bufio.NewReader(raw), &http.Request{Method: http.MethodGet})
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodGet})
 	if err != nil {
 		return "", err
 	}
@@ -961,40 +1161,49 @@ func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader,
 	return string(body), nil
 }
 
-// lookupEgress 让节点自己去问 ip-api「我是谁」：返回体里的 query 字段就是
-// 节点看到的本请求源地址，也就是真正的出口 IP，顺带带回 ISP、机房与代理标记。
+// lookupEgress 让节点自己去问 api.ip.sb「我是谁」：返回体里的 ip 字段就是
+// 节点看到的本请求源地址，也就是真正的出口 IP，顺带带回 ISP/组织/ASN。
 //
-// 不再先打 1.1.1.1/cdn-cgi/trace 拿 IP：不少节点会拒掉裸 IP 的 80 端口，
-// 那一步先失败就把整个查询拖死了。
+// 走 HTTPS 443（与 v2rayNG 的 IP_API_URL 同源）：此前用的 ip-api.com 免费版只有
+// 明文 80 端口，校园网/部分节点会劫持或丢弃 80，导致出口画像与健康探活误报。
+// 不再先打 1.1.1.1/cdn-cgi/trace 拿 IP：不少节点会拒掉裸 IP 的 80 端口。
 func lookupEgress(ctx context.Context, lease *outbound.Lease, timeout time.Duration) map[string]any {
-	body, err := egressGet(ctx, lease, "ip-api.com:80", "ip-api.com",
-		"/json/?fields=status,country,city,isp,org,as,proxy,hosting,query", timeout)
+	body, err := egressGet(ctx, lease, "api.ip.sb:443", "api.ip.sb", "/geoip", timeout, true)
 	if err != nil {
 		return nil
 	}
 	var m struct {
-		Status  string `json:"status"`
-		Query   string `json:"query"`
-		Country string `json:"country"`
-		City    string `json:"city"`
-		ISP     string `json:"isp"`
-		Org     string `json:"org"`
-		AS      string `json:"as"`
-		Proxy   bool   `json:"proxy"`
-		Hosting bool   `json:"hosting"`
+		IP           string `json:"ip"`
+		Country      string `json:"country"`
+		City         string `json:"city"`
+		ISP          string `json:"isp"`
+		Organization string `json:"organization"`
+		ASN          any    `json:"asn"`
+		ASNOrg       string `json:"asn_organization"`
 	}
-	if json.Unmarshal([]byte(body), &m) != nil || m.Status != "success" || m.Query == "" {
+	if json.Unmarshal([]byte(body), &m) != nil || m.IP == "" {
 		return nil
 	}
+	org := m.Organization
+	if org == "" {
+		org = m.ISP
+	}
+	asField := ""
+	if m.ASN != nil {
+		asField = fmt.Sprintf("AS%v %s", m.ASN, m.ASNOrg)
+	} else if m.ASNOrg != "" {
+		asField = m.ASNOrg
+	}
 	return map[string]any{
-		"ip":      m.Query,
+		"ip":      m.IP,
 		"country": m.Country,
 		"city":    m.City,
 		"isp":     m.ISP,
-		"org":     m.Org,
-		"as":      m.AS,
-		"proxy":   m.Proxy,
-		"hosting": m.Hosting,
+		"org":     org,
+		"as":      strings.TrimSpace(asField),
+		// api.ip.sb 不提供 proxy/hosting 标记；EgressProbe 会用 org/asn 关键词补判机房
+		"proxy":   false,
+		"hosting": false,
 	}
 }
 

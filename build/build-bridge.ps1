@@ -41,7 +41,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 Push-Location $BridgeDir
 try {
     Write-Host "[build-bridge] 编译 Android AAR -> $OutAar"
-    & $gomobile bind -v -target="android/arm64" -androidapi=26 -ldflags="-s -w" -o $OutAar .
+    & $gomobile bind -v -target="android/arm64" -androidapi=26 -ldflags="-s -w -X=runtime.godebugDefault=madvdontneed=1" -o $OutAar .
     if ($LASTEXITCODE -ne 0) { throw "gomobile bind 失败 (exit=$LASTEXITCODE)" }
     $size = [math]::Round((Get-Item $OutAar).Length / 1MB, 2)
     Write-Host "[build-bridge] 完成: $OutAar ($size MB)"
