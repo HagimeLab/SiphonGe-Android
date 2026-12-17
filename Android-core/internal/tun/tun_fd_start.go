@@ -14,6 +14,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"time"
 )
 
 // ExternalFD 恒为 true：任何平台都只能通过外部 fd 接入 TUN，
@@ -86,27 +87,60 @@ func Start(cfg Config, h Handler) (*Tun, error) {
 	return t, nil
 }
 
-// Close 拆除：关 NAT 表 → 关栈 → 关 fd → 等所有循环退出。
+// Close 拆除：关 NAT 表 → 关回包队列 → 关栈 → 关设备，并等读写循环退出。
 // 没有路由要删：路由归平台层，内核从来不碰系统路由表。
 func (t *Tun) Close() error {
 	var err error
 	t.once.Do(func() {
 		t.closing.Store(true)
 		close(t.done)
+		if t.cancel != nil {
+			t.cancel()
+		}
+		// 先强行关闭在途 TCP 两端：否则 Bidirectional 会等 15s 宽限期，
+		// handleTCP 协程继续持有旧 *Tun（Router/geoip 索引约 20MB）。
+		t.closeTrackedConns()
+		// 叫醒卡在 ForwarderRequest.CreateEndpoint/performHandshake 的握手协程。
+		// 这些 goroutine 只等 WritableEvents，Abort 的 HUp/Err 不会唤醒它们。
+		for i := 0; i < 20; i++ {
+			if t.wakeHandshakes() == 0 {
+				break
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.waitHandshakesGone(200 * time.Millisecond)
 		// NAT 会话先关：读循环还在往设备写包，fd 关掉之后再写会打一堆错误。
 		if t.nat != nil {
 			t.nat.close()
 		}
+		// 关掉回包队列：writeLoop 阻塞在 ep.ReadContext 上，只有 Close 后才能退出。
+		// done 必须在此之前关闭（上面已关），否则 ReadContext 返回 nil 会被当成伪唤醒空转。
+		// 还漏过这一下：每次切断/重建 TUN 都留下一个 writeLoop 协程，它持有 *Tun →
+		// TUNBridge → 旧 Router/Snapshot/规则与 geoip 索引，多轮操作后堆存活一路涨到数百 MB。
+		if t.ep != nil {
+			t.ep.Close()
+		}
+		// 只 Close 不 Wait：gVisor 的 Stack.Wait 会等待快照里的所有端点收到 HUp；
+		// 但 Close 与转发器并发时，新 accept 的 TCP 端点可能在 Close 之后才注册，
+		// 它不会被 Abort，Wait 就会永久阻塞在事件等待上（真机分应用热重建卡死在 Bridge.stop）。
+		// st.Close 已经 Abort 现有端点，配合 ep.Close + track.CloseAll，协程退出后栈可被 GC。
 		if t.st != nil {
 			t.st.Close()
-			t.st = nil
 		}
 		t.devMu.Lock()
 		dev := t.dev
+		readDone := t.readDone
 		t.dev = nil
+		t.readDone = nil
 		t.devMu.Unlock()
 		if dev != nil {
 			err = dev.Close()
+		}
+		if readDone != nil {
+			<-readDone
+		}
+		if t.writeDone != nil {
+			<-t.writeDone
 		}
 		t.wg.Wait()
 	})

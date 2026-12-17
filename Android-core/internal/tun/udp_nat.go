@@ -572,8 +572,6 @@ func (s *natSess) run() {
 		_ = sess.Close()
 		wg.Wait()
 		release()
-		atomic.AddInt64(&t.up, s.up.Load())
-		atomic.AddInt64(&t.down, s.down.Load())
 	}()
 
 	// 第一次发送在队列里已经拿到，先补上（省一次等待）
@@ -581,6 +579,7 @@ func (s *natSess) run() {
 		return
 	}
 	s.up.Add(int64(len(first.payload)))
+	atomic.AddInt64(&t.up, int64(len(first.payload)))
 	s.touch()
 
 	timer := time.NewTimer(idle)
@@ -604,6 +603,7 @@ func (s *natSess) run() {
 				return
 			}
 			s.up.Add(int64(len(it.payload)))
+			atomic.AddInt64(&t.up, int64(len(it.payload)))
 			s.touch()
 			if !timer.Stop() {
 				select {
@@ -706,6 +706,7 @@ func (s *natSess) readLoop(sess UDPSession) {
 			}
 		}
 		s.down.Add(int64(n))
+		atomic.AddInt64(&t.down, int64(n))
 		gotReply = true
 		s.touch()
 	}

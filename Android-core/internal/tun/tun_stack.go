@@ -43,12 +43,17 @@ var sniffBufPool = sync.Pool{New: func() any {
 // Windows 要先配地址/路由，Android 只需 startNetstack。
 func newTun(cfg Config, h Handler, dev device) *Tun {
 	cfg.fill()
+	ctx, cancel := context.WithCancel(context.Background())
 	t := &Tun{
-		cfg:      cfg,
-		dev:      dev,
-		h:        h,
-		done:     make(chan struct{}),
-		dstCount: make(map[string]int64, 256),
+		cfg:       cfg,
+		dev:       dev,
+		h:         h,
+		done:      make(chan struct{}),
+		ctx:       ctx,
+		cancel:    cancel,
+		pendingHS: make(map[*waiter.Queue]struct{}),
+		conns:     make(map[net.Conn]struct{}),
+		dstCount:  make(map[string]int64, 256),
 	}
 	if a, err := netip.ParseAddr(cfg.Addr); err == nil {
 		t.addr = a
@@ -246,7 +251,11 @@ func (t *Tun) startStack() error {
 	t.readDone = t.startReadLoop(dev, gen)
 	t.devMu.Unlock()
 
-	go t.writeLoop()
+	t.writeDone = make(chan struct{})
+	go func() {
+		defer close(t.writeDone)
+		t.writeLoop()
+	}()
 	return nil
 }
 
@@ -591,14 +600,30 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	// 再调 r.ID() 直接空指针 panic（契约测试踩出来的）。
 	src := t.srcOf(r.ID())
 	var wq waiter.Queue
+	if !t.beginHandshake(&wq) {
+		r.Complete(true)
+		return
+	}
 	ep, gerr := r.CreateEndpoint(&wq)
+	t.endHandshake(&wq)
 	if gerr != nil {
 		r.Complete(true)
 		return
 	}
 	r.Complete(false)
-	local := gonet.NewTCPConn(&wq, ep)
+	local := wrapOnceConn(gonet.NewTCPConn(&wq, ep))
 	_ = local.SetDeadline(time.Time{})
+	if t.closing.Load() {
+		local.Close()
+		return
+	}
+	// 登记并兜底关闭：TUN 拆除时 closeTrackedConns 会立即关掉它；
+	// 正常结束也必须 Close，否则半关闭后端点会一直挂在栈里。
+	t.trackConn(local)
+	defer func() {
+		local.Close()
+		t.untrackConn(local)
+	}()
 
 	// 嗅探：mihomo 的四个开关都在 SniffConfig.wantSniff 里判——
 	// 端口 / skip-src-address / skip-dst-address / force-dns-mapping / parse-pure-ip。
@@ -623,17 +648,25 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	}
 	byHost := host != "" && (fromFake || sn.Override(proto, host))
 
-	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	ctx, cancel := context.WithTimeout(t.ctx, 12*time.Second)
 	defer cancel()
 
 	conn, release, err := t.h.DialTCP(ctx, src, dst, host, byHost)
 	if err != nil {
 		// 明确拒绝：本地直接关掉，别让应用傻等
 		t.logf("[TUN] tcp %s 拨号失败: %v", t.targetOf(dst, host, byHost), err)
-		local.Close()
 		return
 	}
+	conn = wrapOnceConn(conn)
 	defer release()
+	t.trackConn(conn)
+	defer func() {
+		conn.Close()
+		t.untrackConn(conn)
+	}()
+	if t.closing.Load() {
+		return
+	}
 
 	if host != "" && !byHost {
 		t.logf("[TUN] tcp %s（域名 %s 仅用于分流）", t.targetOf(dst, host, byHost), host)
@@ -645,9 +678,41 @@ func (t *Tun) handleTCP(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	if len(prefix) > 0 {
 		upSrc = &prefixConn{Conn: local, prefix: prefix}
 	}
-	up, down := netx.Bidirectional(netx.WithIdle(upSrc, t.tcpIdle()), conn)
-	atomic.AddInt64(&t.up, up)
-	atomic.AddInt64(&t.down, down)
+	// 实时计数：原先等 Bidirectional 返回（连接关闭）才把总字节加到 t.up/t.down，
+	// 长连接/keep-alive 下载期间速率恒 0、累计也不动。这里在客户端侧包一层，
+	// Read=上行、Write=下行，每个数据块到达即累加。
+	tc := &trafficConn{Conn: upSrc, t: t}
+	_, _ = netx.Bidirectional(netx.WithIdle(tc, t.tcpIdle()), conn)
+}
+
+// trafficConn 在转发热路径上实时累计字节数（客户端侧视角）：
+// 从客户端 Read 出来的是上行，写回客户端的是下行。
+type trafficConn struct {
+	net.Conn
+	t *Tun
+}
+
+func (c *trafficConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	if n > 0 {
+		atomic.AddInt64(&c.t.up, int64(n))
+	}
+	return n, err
+}
+
+func (c *trafficConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 {
+		atomic.AddInt64(&c.t.down, int64(n))
+	}
+	return n, err
+}
+
+func (c *trafficConn) CloseWrite() error {
+	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return cw.CloseWrite()
+	}
+	return nil
 }
 
 // sniffHost 从客户端首包里嗅探域名，返回（域名, 已读字节, 协议）。

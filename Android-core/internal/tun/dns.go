@@ -180,6 +180,14 @@ func (t *Tun) answerDNS(q []byte, dst netip.AddrPort) []byte {
 					atomic.AddInt64(&t.fakeHit, 1)
 					return resp
 				}
+			case dnsx.TypeSVCB, dnsx.TypeHTTPS:
+				// 浏览器/App 的 HTTPS/SVCB 辅助查询（type 64/65）只用来拿 ALPN/ECH 等附加信息。
+				// 假 IP 场景下直接回 NODATA，让客户端按 A 记录连接；否则这类查询会落到真实上游，
+				// 上游不可用时每个域名都空等超时并刷「解析失败」日志（而页面其实照常打开）。
+				if resp := dnsx.EmptyAnswer(q, qq.End); resp != nil {
+					atomic.AddInt64(&t.fakeHit, 1)
+					return resp
+				}
 			}
 		}
 	}
@@ -217,14 +225,27 @@ func (t *Tun) handleTCPDNS(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 	t.noteDst(dst)
 
 	var wq waiter.Queue
+	if !t.beginHandshake(&wq) {
+		r.Complete(true)
+		return
+	}
 	ep, gerr := r.CreateEndpoint(&wq)
+	t.endHandshake(&wq)
 	if gerr != nil {
 		r.Complete(true)
 		return
 	}
 	r.Complete(false)
-	local := gonet.NewTCPConn(&wq, ep)
-	defer local.Close()
+	local := wrapOnceConn(gonet.NewTCPConn(&wq, ep))
+	if t.closing.Load() {
+		local.Close()
+		return
+	}
+	t.trackConn(local)
+	defer func() {
+		local.Close()
+		t.untrackConn(local)
+	}()
 	t.serveDNSStream(local, dst)
 }
 

@@ -25,6 +25,7 @@ import (
 
 	"gvisor.dev/gvisor/pkg/tcpip/link/channel"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // 编译期断言：*dnsx.Engine 必须满足 TUN 侧的 Engine 接口（热重载代理同理）。
@@ -146,8 +147,21 @@ type Tun struct {
 	readDone chan struct{}
 
 	// closing 置位后不再接受换设备，Close 等所有循环真正退出后返回。
-	closing atomic.Bool
-	wg      sync.WaitGroup
+	closing   atomic.Bool
+	wg        sync.WaitGroup
+	writeDone chan struct{} // writeLoop 退出信号：Close 必须等它，否则它持有 *Tun 泄漏整棵路由/规则树
+
+	// 连接生命周期：Close 必须主动取消在途握手、关闭在途 TCP 两端，否则
+	// handleTCP 里的 Bidirectional 会等 15s 宽限期甚至永久阻塞，持续持有 *Tun →
+	// Router/geoip/规则快照；多次热重建后堆存活居高不下（BUG-11）。
+	ctx    context.Context
+	cancel context.CancelFunc
+	hsMu   sync.Mutex
+	// pendingHS 记录已启动但尚未走完 3 次握手的 gVisor Forwarder 请求队列。
+	// Close 时对它们 Notify(EventOut)，把阻塞在 performHandshake 的协程叫醒。
+	pendingHS map[*waiter.Queue]struct{}
+	connMu    sync.Mutex
+	conns     map[net.Conn]struct{}
 
 	// TUN 网段与自身地址：用来识别自环目的地址。
 	// 只拒绝"目的地址恰好是 TUN 自己"的包——整段 /16 都拒绝会误伤平台层
