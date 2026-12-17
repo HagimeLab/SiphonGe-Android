@@ -47,12 +47,32 @@ data class VpnState(
     val tick: Long = 0L,
 )
 
+/** 高频实时速率（约 5Hz）。与主 VpnState 分离，避免每次速率刷新把整棵 Compose 树重组一遍。 */
+data class VpnRates(
+    val downRate: Long = 0L,
+    val upRate: Long = 0L,
+)
+
 object VpnStateHolder {
     private val _state = MutableStateFlow(VpnState())
     val state: StateFlow<VpnState> = _state.asStateFlow()
 
+    // 只有实时速率读数（HeroCard）订阅它；主 state 改为 1 秒一拍（tick/累计值），
+    // 之前每 100ms 推一次 state 会让整个 SiphonApp 每秒重组 10 次，开关点下去直接掉帧。
+    private val _rates = MutableStateFlow(VpnRates())
+    val rates: StateFlow<VpnRates> = _rates.asStateFlow()
+
     fun update(transform: (VpnState) -> VpnState) {
         _state.update(transform)
+    }
+
+    fun updateRates(down: Long, up: Long) {
+        val next = VpnRates(down, up)
+        if (_rates.value != next) _rates.value = next
+    }
+
+    fun resetRates() {
+        if (_rates.value != VpnRates()) _rates.value = VpnRates()
     }
 }
 
@@ -179,7 +199,9 @@ rules:
     override fun onCreate() {
         super.onCreate()
         createChannel()
-        Bridge.init(protector, upstreamDns())
+        // 首次 Bridge.init 会加载几十 MB 的 Go 内核 .so：绝不能在主线程做，否则用户点开开关的瞬间卡死。
+        // 排进 worker 队列，天然先于任何 ACTION_START 的 reconcile 执行；startVpn 里还会再 init 一次兜底。
+        runCatching { worker.execute { runCatching { Bridge.init(protector, upstreamDns()) } } }
         Log.i(TAG, "service onCreate")
     }
 
@@ -310,6 +332,7 @@ rules:
         notiTick = 0
         lastNotiText = ""
         statTick = 0L
+        VpnStateHolder.resetRates()
         VpnStateHolder.update {
             it.copy(
                 running = true,
@@ -361,6 +384,7 @@ rules:
         notiTick = 0
         lastNotiText = ""
         statTick = 0L
+        VpnStateHolder.resetRates()
         VpnStateHolder.update {
             it.copy(
                 running = false,
@@ -383,6 +407,7 @@ rules:
 
     private fun finalizeStopped() {
         runCatching { stopForeground(STOP_FOREGROUND_REMOVE) }
+        VpnStateHolder.resetRates()
         VpnStateHolder.update { s ->
             if (s.running || s.connecting || s.desiredRunning) {
                 s.copy(
@@ -417,6 +442,7 @@ rules:
         stopStatsPolling()
         unwatchNetwork()
         Log.e(TAG, "fail: $msg")
+        VpnStateHolder.resetRates()
         VpnStateHolder.update {
             it.copy(
                 running = false,
@@ -451,6 +477,7 @@ rules:
         statExec.shutdownNow()
         runCatching { Bridge.stop() }
         running = false
+        VpnStateHolder.resetRates()
         if (VpnStateHolder.state.value.let { it.running || it.connecting || it.desiredRunning }) {
             VpnStateHolder.update {
                 it.copy(
@@ -486,8 +513,8 @@ rules:
             // 的包会被当自环丢弃。198.18.0.2 在 198.18.0.1/16 里，用它会直接把 DNS 丢掉。
             .addDnsServer("1.1.1.1")
             .setBlocking(false)
-        // 放行自身，否则内核的上游连接会被自己抓回来
-        runCatching { builder.addDisallowedApplication(packageName) }
+        // 分应用代理（配置 tun.include-package / exclude-package）；未配置时与自己放行等价
+        applyPerApp(builder)
         val pfd = builder.establish() ?: return null
         // Android 5+：告诉系统这条 VPN 的底层网络是哪张网卡。
         // 不设的话系统按"默认网络"猜，双卡 / Wi-Fi+蜂窝切换瞬间容易出现短暂路由黑洞；
@@ -496,7 +523,48 @@ rules:
         return pfd
     }
 
-    /** 把 VPN 的底层网络告诉系统；null 表示交回系统默认网络。 */
+    /**
+ * Android 分应用代理：读配置 tun.include-package / exclude-package。
+ *  - include 非空：只代理这些应用（并把自己放进去，保持面板/状态可用）；
+ *    名单里的包名在 Android 11+ 需要 Manifest 可见性，否则 addAllowedApplication 会抛
+ *    NameNotFoundException，这里逐个 runCatching，单个失效不影响其它包。
+ *  - 否则：代理所有应用，按 exclude 放行指定包，并始终放行自身（否则内核上游会被抓回隧道）。
+ *  - 两种模式不能混用 addAllowedApplication / addDisallowedApplication。
+ */
+private fun applyPerApp(builder: Builder) {
+    val cfgPath = configFile(filesDir).absolutePath
+    val raw = runCatching { Bridge.tunPackages(cfgPath) }.getOrNull()
+    if (!raw.isNullOrBlank()) {
+        runCatching {
+            val o = org.json.JSONObject(raw)
+            val inc = o.optJSONArray("include")
+            if (inc != null && inc.length() > 0) {
+                var added = 0
+                for (i in 0 until inc.length()) {
+                    val pkg = inc.optString(i, "").trim()
+                    if (pkg.isEmpty()) continue
+                    if (runCatching { builder.addAllowedApplication(pkg) }.isSuccess) added++
+                }
+                if (added > 0) {
+                    runCatching { builder.addAllowedApplication(packageName) }
+                    return
+                }
+            }
+            val exc = o.optJSONArray("exclude")
+            if (exc != null) {
+                for (i in 0 until exc.length()) {
+                    val pkg = exc.optString(i, "").trim()
+                    if (pkg.isNotEmpty() && pkg != packageName) {
+                        runCatching { builder.addDisallowedApplication(pkg) }
+                    }
+                }
+            }
+        }
+    }
+    runCatching { builder.addDisallowedApplication(packageName) }
+}
+
+/** 把 VPN 的底层网络告诉系统；null 表示交回系统默认网络。 */
     private fun applyUnderlying(net: Network?) {
         runCatching { setUnderlyingNetworks(if (net == null) null else arrayOf(net)) }
     }
@@ -529,6 +597,7 @@ rules:
                     }
                 }
                 lastNetwork = network
+                lastIfName = name
                 // 底层网卡变了立刻同步给系统（回调线程直接调即可，不必排到 worker）
                 applyUnderlying(network)
                 runCatching {
@@ -623,7 +692,7 @@ rules:
                     lastNotiText = MSG_UNHEALTHY
                 }
             }
-        }, 2, 8, TimeUnit.SECONDS)
+        }, 5, 30, TimeUnit.SECONDS)
     }
 
     private fun stopHealthMonitor() {
@@ -671,16 +740,21 @@ rules:
                 val secondBoundary = fastTick % 10L == 0L
                 if (secondBoundary) statTick++
 
-                VpnStateHolder.update {
-                    it.copy(
-                        // 累计值与连接数只在秒边界更新，避免数字滚动动画每 100ms 被打断一次
-                        upBytes = if (secondBoundary) up else it.upBytes,
-                        downBytes = if (secondBoundary) down else it.downBytes,
-                        activeConns = if (secondBoundary) active else it.activeConns,
-                        downRate = dd,
-                        upRate = du,
-                        tick = statTick,
-                    )
+                // 高频速率单独走 rates 流（每 2 个快周期 = 200ms 推一次，供 HeroCard 读数）。
+                if (fastTick % 2L == 0L) VpnStateHolder.updateRates(dd, du)
+
+                // 主状态只在秒边界推进：tick / 累计字节 / 连接数 / 曲线采样点，全 UI 每秒最多重组 1 次。
+                if (secondBoundary) {
+                    VpnStateHolder.update {
+                        it.copy(
+                            upBytes = up,
+                            downBytes = down,
+                            activeConns = active,
+                            downRate = dd,
+                            upRate = du,
+                            tick = statTick,
+                        )
+                    }
                 }
                 notiTick++
                 // 通知栏速率跟随快周期走：每 2 个 100ms 周期推一次，约 0.2 秒。
@@ -709,13 +783,42 @@ rules:
 
     // ---------------- 配置 / 通知 ----------------
 
-    /** 系统 DNS 才是真上游；内核自己劫持 :53 后再转发到这里。 */
+    /** 系统 DNS 才是真上游；内核自己劫持 :53 后再转发到这里。
+     *  VPN 起来后 activeNetwork 会变成 VPN 自己（LinkProperties 里可能没有可用 DNS），
+     *  所以优先用回调记下的底层网络 lastNetwork，切热点/切流量时才能拿到真正的上行 DNS。 */
     private fun upstreamDns(): String {
         val cm = getSystemService(ConnectivityManager::class.java)
-        val dns = cm.activeNetwork?.let { cm.getLinkProperties(it)?.dnsServers }
-            ?.filterIsInstance<Inet4Address>()
-            ?.firstOrNull()
-        return dns?.hostAddress ?: "223.5.5.5"
+        val v4 = LinkedHashSet<String>()
+        val v6 = LinkedHashSet<String>()
+        val networks = listOfNotNull(lastNetwork, cm.activeNetwork).distinct()
+        for (net in networks) {
+            // 绝不能用 VPN 自己的 tun 网络 DNS（1.1.1.1）：那是内核对外宣告的地址，
+            // 拿它当上游会让节点域名解析经 protect 直连境外 DNS，在蜂窝网/热点下
+            // 极慢甚至被丢包，整组节点随之超时。
+            val caps = cm.getNetworkCapabilities(net)
+            if (caps?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true) continue
+            val lp = cm.getLinkProperties(net) ?: continue
+            if (lp.interfaceName?.startsWith("tun") == true) continue
+            for (dns in lp.dnsServers) {
+                val raw = dns.hostAddress?.trim().orEmpty()
+                if (raw.isEmpty() || raw == "0.0.0.0" || raw == "::") continue
+                // IPv6 链路本地地址需要 %接口 作用域；没有作用域则不可用，直接跳过
+                if (raw.startsWith("fe80:", ignoreCase = true) && !raw.contains('%')) continue
+                if (dns is Inet4Address || (!raw.contains(':') && !raw.contains('%'))) {
+                    v4.add(raw.substringBefore('%'))
+                } else {
+                    v6.add(raw)
+                }
+            }
+        }
+        val out = LinkedHashSet<String>()
+        // 系统 IPv4 DNS 优先（默认 Resolver 只用第一个上游），再补公共 IPv4 兜底，
+        // 最后才是 IPv6 DNS；多解析器并发查询时也会合并两边结果。
+        out.addAll(v4.take(2))
+        if (!out.contains("223.5.5.5")) out.add("223.5.5.5")
+        if (!out.contains("119.29.29.29")) out.add("119.29.29.29")
+        out.addAll(v6.take(2))
+        return out.take(4).joinToString(",")
     }
 
     /** 内核运行用的明文配置：优先从加密保险库解密出当前订阅；没有订阅时写默认直连模板。 */

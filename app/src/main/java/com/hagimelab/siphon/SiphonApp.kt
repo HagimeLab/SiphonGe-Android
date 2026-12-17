@@ -54,6 +54,8 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -101,6 +103,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -153,6 +156,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.BinaryBitmap
 import com.google.zxing.DecodeHintType
@@ -164,6 +168,7 @@ import bridge.Bridge
 import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.roundToInt
@@ -198,13 +203,16 @@ data class ProxyGroupUi(
 private data class SpeedReport(val total: Int, val ok: Int, val best: Long)
 
 /**
- * 节点测速的探测目标。
+ * 节点测速的探测目标（按顺序回退）：URL 与超时。
  *
- * 原来用 cp.cloudflare.com，但这个域名在直连和部分线路上解析/握手都不通，
- * 会把本来健康的节点统一判成连接失败。换成国内可达的 204 端点后，
- * 同一批节点立刻能测出延迟。
+ * 首选全球可达的 gstatic 204：海外节点不用再绕回国内，测出的延迟更接近真实值；
+ * 失败再回退到国内可达的 miui 204，避免屏蔽 gstatic 的线路被统一误判成超时。
+ * 注意旧版用 cp.cloudflare.com 有过直连/部分线路不通的问题，不再使用。
  */
-private const val SPEED_TARGET_URL = "http://connect.rom.miui.com/generate_204"
+private val SPEED_TARGET_URLS = listOf(
+    "http://www.gstatic.com/generate_204" to 3500,
+    "http://connect.rom.miui.com/generate_204" to 2000,
+)
 
 /** 直连/拒绝这类成员不参与测速，不能被算进「待测」，否则会一直停在「测速中」。 */
 private fun isBypassType(type: String): Boolean {
@@ -327,7 +335,11 @@ private fun Modifier.sheetDrag(
         onVerticalDrag = { change, dragAmount ->
             change.consume()
             tracker.addPosition(change.uptimeMillis, change.position)
-            offsetY.floatValue = (offsetY.floatValue + dragAmount).coerceAtLeast(0f)
+            val h = heightPx().coerceAtLeast(1f)
+            val next = (offsetY.floatValue + dragAmount).coerceAtLeast(0f)
+            // 拖过 30% 高度后进入橡皮筋阻尼区（阻力 0.4）：越拖越沉，明确告诉用户「拉不掉」
+            val soft = h * 0.3f
+            offsetY.floatValue = if (next <= soft) next else soft + (next - soft) * 0.4f
         },
         onDragEnd = {
             val v = tracker.calculateVelocity().y
@@ -575,7 +587,10 @@ fun SiphonApp(
         refreshGroups()
         if (state.running) {
             refreshSummary()
-            modeIndex = runCatching { modes.indexOf(Bridge.mode()).coerceAtLeast(0) }.getOrDefault(0)
+            val modeIdx = withContext(Dispatchers.IO) {
+                runCatching { modes.indexOf(Bridge.mode()) }.getOrDefault(0)
+            }
+            modeIndex = modeIdx.coerceAtLeast(0)
             while (true) {
                 delay(3000)
                 refreshGroups()
@@ -627,6 +642,8 @@ fun SiphonApp(
     fun cancelSpeedTest() {
         if (testing == null) return
         speedToken++
+        // 先让 Go 侧取消在飞拨号的 ctx：阻塞的 native 调用本身没法被 Job.cancel 打断
+        runCatching { Bridge.cancelSpeedTest() }
         speedJob?.cancel()
         speedJob = null
         testing = null
@@ -649,9 +666,14 @@ fun SiphonApp(
         val token = speedToken + 1
         speedToken = token
         speedJob = scope.launch {
+            // 测速期间暂停内核周期健康检查：16 路并发健康探测 + 测速会把手机上行打满，
+            // 正常节点也会被挤成超时（Go 侧计数式暂停，结束时必须恢复）
+            runCatching { Bridge.beginSpeedTest() }
             try {
-                // 探测目标用国内可达的 204 端点：cp.cloudflare.com 在直连/部分线路上不通，
-                // 会把「节点其实正常」误判成 -1。
+                // 每个节点单独超时（Go 侧整个探测共用一个 deadline），并发 12 路：
+                // 死节点最多占 ~5 秒（gstatic 2.8s + miui 2.2s），不再 5s Dial + 5s 读。
+                // 并发 6 路（对齐 v2rayNG 的测试节奏）：12/16 路并发 TLS 握手在手机热点/蜂窝网上
+                // 会把上行小包队列打满，正常节点也会被测成 1~3s 甚至超时；6 路既够快又不会互相挤。
                 val sem = java.util.concurrent.Semaphore(6)
                 val results = coroutineScope {
                     targets.map { m ->
@@ -662,7 +684,17 @@ fun SiphonApp(
                                 if (speedToken != token) return@async -2L
                                 val ms = try {
                                     runCatching {
-                                        Bridge.testNodeDelay(group.name, m.name, SPEED_TARGET_URL, 5000)
+                                        var r = Bridge.testNodeDelay(
+                                            group.name, m.name, SPEED_TARGET_URLS[0].first, SPEED_TARGET_URLS[0].second
+                                        )
+                                        if (r == -5L && speedToken == token) {
+                                            // -5：节点已连上，只是默认测速目标失败（读超时/重置/状态异常），
+                                            // 换备用目标再测一次；其它负数表示节点本身拨号失败，不必白等第二份超时
+                                            r = Bridge.testNodeDelay(
+                                                group.name, m.name, SPEED_TARGET_URLS[1].first, SPEED_TARGET_URLS[1].second
+                                            )
+                                        }
+                                        r
                                     }.getOrDefault(-9L)
                                 } catch (e: Throwable) { -9L }
                                 // 每测完一个就推给 UI：成功写延迟，失败立刻标「超时」
@@ -689,6 +721,7 @@ fun SiphonApp(
                 )
                 refreshGroups()
             } finally {
+                runCatching { Bridge.endSpeedTest() }
                 if (speedToken == token) {
                     testing = null
                     speedJob = null
@@ -1301,8 +1334,11 @@ private fun RollingNumber(
 ) {
     val roll = if (fast) 80 else 180
     val fade = if (fast) 60 else 130
+    // 高频速率（5Hz）不做容器宽度补间：上一段宽度动画还没跑完下一个读数就来了，
+    // 既会截断文字（「0 .」），又每帧触发布局；秒级数字保留宽度平滑过渡。
+    val sizeMod = if (fast) Modifier else Modifier.animateContentSize(animationSpec = tween(220, easing = EaseOut))
     Row(
-        modifier.animateContentSize(animationSpec = tween(if (fast) 80 else 220, easing = EaseOut)),
+        modifier.then(sizeMod),
         verticalAlignment = Alignment.Bottom,
     ) {
         text.forEachIndexed { i, ch ->
@@ -1404,20 +1440,25 @@ private fun LatencyBadge(delayMs: Long, modifier: Modifier = Modifier) {
     }
 }
 
-/** 呼吸点：连接中 / 实时状态用。 */
+/** 呼吸点：状态刚变化时呼吸 3 拍作为「活起来」的反馈，随后静息。
+ *  不能用无限动画：连接态下会让 Compose 永久 60fps 失效重绘，低端机每帧都超 16ms 且持续耗电。 */
 @Composable
 private fun BreathingDot(color: Color, active: Boolean, size: Dp = 7.dp) {
-    val t = androidx.compose.animation.core.rememberInfiniteTransition(label = "breath")
-    val a by t.animateFloat(
-        initialValue = 1f,
-        targetValue = if (active) 0.28f else 1f,
-        animationSpec = infiniteRepeatable(tween(1200, easing = EaseOut), RepeatMode.Reverse),
-        label = "breathA",
-    )
+    val a = remember { Animatable(1f) }
+    LaunchedEffect(active) {
+        if (!active) {
+            a.snapTo(1f)
+            return@LaunchedEffect
+        }
+        repeat(3) {
+            a.animateTo(0.28f, tween(480, easing = EaseOut))
+            a.animateTo(1f, tween(480, easing = EaseOut))
+        }
+    }
     Box(
         Modifier
             .size(size)
-            .graphicsLayer { alpha = a }
+            .graphicsLayer { alpha = a.value }
             .clip(CircleShape)
             .background(color),
     )
@@ -1451,8 +1492,12 @@ private fun OverviewScreen(
     onSelectMember: (ProxyMemberUi) -> Unit,
 ) {
     val group = groups.firstOrNull()
-    val dns = remember(state.running) {
-        runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1")
+    // JNI 调用放 IO 线程做：之前 remember(state.running) 在主线程直调，
+    // 每次连接/断开状态翻转都会在组合期同步跨一次 JNI，叠加开关动画直接掉帧。
+    val dns by produceState(initialValue = "1.1.1.1", state.running) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1")
+        }
     }
     // 订阅里常混进「剩余流量 / 套餐到期」这类账单条目，它们不是节点：
     // 既不该出现在列表里，也不该成为主卡标题。
@@ -1674,10 +1719,9 @@ private fun HeroCard(
 
     // 采样在 SiphonApp 层维护（TrafficTrend），这里只消费，
     // 否则切到日志页再回来，整条曲线会从零重画
+    // 实时速率不在这里订阅：交给下面的 RateRow 叶子节点，避免整张 HeroCard 每秒重组 5 次
     val downSamples = TrafficTrend.down
     val upSamples = TrafficTrend.up
-    val downRate = state.downRate
-    val upRate = state.upRate
 
     val cardBg by animateColorAsState(
         targetValue = if (connecting) AmberSoft.copy(alpha = 0.55f) else Surface,
@@ -1686,10 +1730,44 @@ private fun HeroCard(
     )
     val shape = RoundedCornerShape(24.dp)
 
+    // ---- 状态机动效：连接成功吉祥物摇摆弹跳 + 卡片落位 pop；断开时轻轻回收 ----
+    val mascotRot = remember { Animatable(0f) }
+    val mascotScale = remember { Animatable(1f) }
+    val cardPop = remember { Animatable(1f) }
+    var wasConnected by remember { mutableStateOf(connected) }
+    LaunchedEffect(connected) {
+        if (connected && !wasConnected) {
+            mascotScale.snapTo(1f)
+            mascotRot.snapTo(0f)
+            launch {
+                mascotScale.animateTo(1.18f, tween(140, easing = PopIn))
+                mascotScale.animateTo(1f, spring(dampingRatio = 0.46f, stiffness = 300f))
+            }
+            launch {
+                mascotRot.animateTo(-11f, tween(90, easing = EaseOut))
+                mascotRot.animateTo(8f, tween(130, easing = EaseOut))
+                mascotRot.animateTo(-4f, tween(110, easing = EaseOut))
+                mascotRot.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = 260f))
+            }
+            cardPop.snapTo(1f)
+            cardPop.animateTo(1.016f, tween(150, easing = PopIn))
+            cardPop.animateTo(1f, spring(dampingRatio = 0.46f, stiffness = 300f))
+        } else if (!connected && wasConnected) {
+            launch { mascotRot.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 300f)) }
+            cardPop.snapTo(0.986f)
+            cardPop.animateTo(1f, spring(dampingRatio = 0.55f, stiffness = 320f))
+        }
+        wasConnected = connected
+    }
+
     Column(Modifier.fillMaxWidth()) {
         Column(
             Modifier
                 .fillMaxWidth()
+                .graphicsLayer {
+                    scaleX = cardPop.value
+                    scaleY = cardPop.value
+                }
                 .drawBehind {
                     val o = 4.dp.toPx()
                     drawRoundRect(
@@ -1706,18 +1784,35 @@ private fun HeroCard(
         ) {
             // ① 吉祥物 + 状态 + 时长 + 开关
             Row(verticalAlignment = Alignment.CenterVertically) {
-                MascotAvatar(size = 44.dp, radius = 15.dp)
+                Box(
+                    Modifier.graphicsLayer {
+                        rotationZ = mascotRot.value
+                        scaleX = mascotScale.value
+                        scaleY = mascotScale.value
+                    },
+                ) { MascotAvatar(size = 44.dp, radius = 15.dp) }
                 Spacer(Modifier.width(11.dp))
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         BreathingDot(statusColor, connected || connecting, size = 8.dp)
                         Spacer(Modifier.width(7.dp))
-                        Text(
-                            statusText,
-                            color = if (connected) Accent else if (connecting) Amber else Text2,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                        AnimatedContent(
+                            targetState = statusText,
+                            transitionSpec = {
+                                (
+                                    fadeIn(tween(180, easing = EaseOut)) +
+                                        slideInVertically(tween(230, easing = PopIn)) { it / 2 }
+                                    ).togetherWith(fadeOut(tween(110)))
+                            },
+                            label = "statusText",
+                        ) { label ->
+                            Text(
+                                label,
+                                color = if (connected) Accent else if (connecting) Amber else Text2,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
                         if (connected && state.desiredRunning) {
                             Spacer(Modifier.width(9.dp))
                             UptimeLabel(running = true)
@@ -1734,7 +1829,41 @@ private fun HeroCard(
                     }
                 }
                 Spacer(Modifier.width(8.dp))
-                IosSwitch(checked = switchOn, onToggle = onToggle)
+                IosSwitch(checked = switchOn, pending = connecting, onToggle = onToggle)
+            }
+
+            // 连接中：一条琥珀扫光在卡片内来回跑，明确告诉用户内核正在起
+            AnimatedVisibility(
+                visible = connecting,
+                enter = fadeIn(tween(160, easing = EaseOut)) + expandVertically(tween(220, easing = EaseOut)),
+                exit = fadeOut(tween(120)) + shrinkVertically(tween(180, easing = EaseOut)),
+            ) {
+                val sweep = androidx.compose.animation.core.rememberInfiniteTransition(label = "connSweep")
+                val sx by sweep.animateFloat(
+                    initialValue = -0.42f,
+                    targetValue = 1.04f,
+                    animationSpec = infiniteRepeatable(tween(1050, easing = LinearEasing)),
+                    label = "connSweepX",
+                )
+                Box(
+                    Modifier
+                        .padding(top = 12.dp)
+                        .fillMaxWidth()
+                        .height(5.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(Surface3),
+                ) {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                translationX = sx * size.width
+                                scaleX = 0.38f
+                            }
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(Amber),
+                    )
+                }
             }
 
             Spacer(Modifier.height(16.dp))
@@ -1820,33 +1949,7 @@ private fun HeroCard(
                 Column {
                     Spacer(Modifier.height(16.dp))
                     // 两侧各占一半：右半边靠右对齐，上传涨到三位数时也不会顶出卡片被裁掉
-                    Row(verticalAlignment = Alignment.Bottom) {
-                        Row(Modifier.weight(1f), verticalAlignment = Alignment.Bottom) {
-                            Text("↓", style = dataStyle(19, if (connected) Accent else Text3, FontWeight.Normal))
-                            Spacer(Modifier.width(6.dp))
-                            RollingNumber(
-                                text = if (connected) byteText(downRate) + "/s" else "--",
-                                style = dataStyle(19, TextMain, FontWeight.Medium),
-                                color = if (connected) TextMain else Text3,
-                                fast = true,
-                            )
-                        }
-                        Row(
-                            Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.End,
-                            verticalAlignment = Alignment.Bottom,
-                        ) {
-                            if (connected) {
-                                Text("↑ ", style = dataStyle(12, Text3, FontWeight.Normal))
-                                RollingNumber(
-                                    text = byteText(upRate) + "/s",
-                                    style = dataStyle(12, Text2, FontWeight.Normal),
-                                    color = Text2,
-                                    fast = true,
-                                )
-                            }
-                        }
-                    }
+                    RateRow(connected)
                     Spacer(Modifier.height(6.dp))
                     Box(Modifier.fillMaxWidth().height(54.dp)) {
                         TrafficChart(
@@ -1869,6 +1972,39 @@ private fun HeroCard(
                 HeroMetric("累计下载", state.downBytes, Modifier.weight(1f))
                 HeroMetric("累计上传", state.upBytes, Modifier.weight(1f))
                 HeroMetric("连接数", state.activeConns, Modifier.weight(1f), isBytes = false)
+            }
+        }
+    }
+}
+
+/** 实时速率叶子节点：自己订阅 5Hz 的 rates 流，重组范围只有这一行，不牵动整张 HeroCard。 */
+@Composable
+private fun RateRow(connected: Boolean) {
+    val rates by VpnStateHolder.rates.collectAsStateWithLifecycle()
+    Row(verticalAlignment = Alignment.Bottom) {
+        Row(Modifier.weight(1f), verticalAlignment = Alignment.Bottom) {
+            Text("↓", style = dataStyle(19, if (connected) Accent else Text3, FontWeight.Normal))
+            Spacer(Modifier.width(6.dp))
+            RollingNumber(
+                text = if (connected) byteText(rates.downRate) + "/s" else "--",
+                style = dataStyle(19, TextMain, FontWeight.Medium),
+                color = if (connected) TextMain else Text3,
+                fast = true,
+            )
+        }
+        Row(
+            Modifier.weight(1f),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.Bottom,
+        ) {
+            if (connected) {
+                Text("↑ ", style = dataStyle(12, Text3, FontWeight.Normal))
+                RollingNumber(
+                    text = byteText(rates.upRate) + "/s",
+                    style = dataStyle(12, Text2, FontWeight.Normal),
+                    color = Text2,
+                    fast = true,
+                )
             }
         }
     }
@@ -2240,27 +2376,77 @@ private fun TrafficChart(
     }
 }
 
+/**
+ * 贴纸风格主开关（mobile-advanced-interaction：Drag Stretch + 提交阈值 OR 判定 + 完成反馈）：
+ * - 点按：按下先蓄力挤压，松手弹簧落位；开态拇指描出对勾，OFF→ON 上升沿从拇指弹出一圈粉色波纹。
+ * - 横向拖拽：拇指 1:1 跟手 + 速度驱动拉伸形变（横向拉长、纵向按体积守恒压扁），
+ *   松手按「行程 ≥ 45% 或 速度 ≥ 500px/s」提交（OR），否则弹簧弹回原位。
+ * - 连接中（pending）：轨道转琥珀、拇指呼吸脉冲。
+ * - 所有动画只写 graphicsLayer / draw，手指拖动期间不做任何重新测量，避免掉帧。
+ */
 @Composable
-private fun IosSwitch(checked: Boolean, onToggle: () -> Unit) {
+private fun IosSwitch(checked: Boolean, pending: Boolean = false, onToggle: () -> Unit) {
     val haptic = LocalHapticFeedback.current
-    val src = remember { MutableInteractionSource() }
-    val pressed by src.collectIsPressedAsState()
-    val thumbW by animateDpAsState(
-        targetValue = if (pressed) 34.dp else 28.dp,
-        animationSpec = spring(dampingRatio = 0.62f, stiffness = 480f),
-        label = "thumbW",
-    )
-    val offset by animateDpAsState(
-        targetValue = when {
-            checked && pressed -> 16.dp
-            checked -> 22.dp
-            else -> 0.dp
-        },
-        animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
-        label = "thumb",
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val maxTravel = 22f // dp：58 - 4*2 - 28
+    val pos = remember { Animatable(if (checked) maxTravel else 0f) }
+    val stretch = remember { Animatable(0f) }
+    val ripple = remember { Animatable(0f) }
+    val check = remember { Animatable(0f) }
+    var pressedLocal by remember { mutableStateOf(false) }
+    var dragging by remember { mutableStateOf(false) }
+    // 拖动期拇指位置直接跟手（无过渡、只写状态不重测）；非拖动期由 pos 弹簧驱动
+    var dragPos by remember { mutableStateOf<Float?>(null) }
+    var dragStretch by remember { mutableFloatStateOf(0f) }
+    var wasChecked by remember { mutableStateOf(checked) }
+    // pointerInput(Unit) 的手势协程不随重组重启：用 rememberUpdatedState 读最新的 checked / onToggle，
+    // 否则拖拽提交会按首次组合时的旧状态做方向判断（拖了却切反 / 不切换）
+    val checkedNow = rememberUpdatedState(checked)
+    val toggleNow = rememberUpdatedState(onToggle)
+
+    // 非拖拽时：checked 变化驱动拇指弹簧落位（允许一次轻微过冲）
+    LaunchedEffect(checked, dragging) {
+        if (dragging) return@LaunchedEffect
+        val target = if (checked) maxTravel else 0f
+        if (abs(pos.value - target) > 0.01f) {
+            pos.animateTo(target, spring(dampingRatio = 0.56f, stiffness = 340f))
+        }
+    }
+    // OFF→ON 上升沿：对勾描出 + 波纹扩散；断开时收起对勾
+    LaunchedEffect(checked) {
+        if (checked && !wasChecked) {
+            check.snapTo(0f)
+            ripple.snapTo(0f)
+            launch { check.animateTo(1f, tween(220, easing = PopIn)) }
+            launch { ripple.animateTo(1f, tween(560, easing = EaseOut)) }
+        } else if (!checked) {
+            check.snapTo(0f)
+        }
+        wasChecked = checked
+    }
+    // 按压蓄力：没开的时候按住先把拇指压扁一点，给「按得动」的预期
+    LaunchedEffect(pressedLocal, dragging) {
+        if (!dragging) {
+            if (pressedLocal && !checked) {
+                stretch.animateTo(0.08f, spring(dampingRatio = 0.7f, stiffness = 640f))
+            } else if (!pressedLocal) {
+                stretch.animateTo(0f, spring(dampingRatio = 0.52f, stiffness = 420f))
+            }
+        }
+    }
+
+    val pressS by animateFloatAsState(
+        targetValue = if (pressedLocal || dragging) 0.95f else 1f,
+        animationSpec = spring(dampingRatio = 0.55f, stiffness = 520f),
+        label = "swPress",
     )
     val track by animateColorAsState(
-        targetValue = if (checked) Pink else Surface3,
+        targetValue = when {
+            pending && !checked -> AmberSoft
+            checked -> Pink
+            else -> Surface3
+        },
         animationSpec = tween(220, easing = EaseOut),
         label = "track",
     )
@@ -2269,29 +2455,135 @@ private fun IosSwitch(checked: Boolean, onToggle: () -> Unit) {
         animationSpec = tween(220, easing = EaseOut),
         label = "thumbColor",
     )
+    // 只有「连接中且尚未亮起」时才挂无限呼吸动画；rememberInfiniteTransition 一旦组合就会永久每帧推进，
+// 常驻挂在这里会让整个开关在空闲/已连接时也 60fps 持续重绘。
+val pendingPulse = if (pending && !checked) {
+        val breath = androidx.compose.animation.core.rememberInfiniteTransition(label = "pendingBreath")
+        val v by breath.animateFloat(
+            initialValue = 0.84f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(tween(520, easing = EaseOut), RepeatMode.Reverse),
+            label = "pendingPulse",
+        )
+        v
+    } else 1f
     val pill = RoundedCornerShape(20.dp)
+    val thumbShape = RoundedCornerShape(13.dp)
+    val slop = with(density) { 6.dp.toPx() }
+
     Box(
         Modifier
             .size(width = 58.dp, height = 38.dp)
-            .pressScale(src, pressedScale = 0.94f)
+            .graphicsLayer {
+                scaleX = pressS
+                scaleY = 1f - (1f - pressS) * 1.35f
+            }
             .clip(pill)
             .background(track)
             .border(2.dp, Ink, pill)
-            .clickable(interactionSource = src, indication = null) {
-                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                onToggle()
+            .drawBehind {
+                // 连接成功波纹：从拇指中心扩散的粉色描边圆环（超出开关边界的部分照常露出，不裁剪）
+                val p = ripple.value
+                if (p > 0f && p < 1f) {
+                    val cx = (18f + (dragPos ?: pos.value)).dp.toPx()
+                    val cy = size.height / 2f
+                    drawCircle(
+                        color = PinkDeep.copy(alpha = 0.5f * (1f - p)),
+                        radius = 15.dp.toPx() + 23.dp.toPx() * p,
+                        center = Offset(cx, cy),
+                        style = Stroke(width = 2.4.dp.toPx()),
+                    )
+                }
             }
-            .padding(4.dp),
+            .pointerInput(Unit) {
+                val tracker = VelocityTracker()
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    pressedLocal = true
+                    tracker.resetTracking()
+                    tracker.addPosition(down.uptimeMillis, down.position)
+                    var totalDx = 0f
+                    var draggingNow = false
+                    var dragStartDp = pos.value
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        val change = ev.changes.firstOrNull { it.id == down.id } ?: break
+                        if (!change.pressed) {
+                            pressedLocal = false
+                            if (draggingNow) {
+                                val vx = tracker.calculateVelocity().x
+                                val progress = ((dragPos ?: pos.value) / maxTravel).coerceIn(0f, 1f)
+                                val curChecked = checkedNow.value
+                                val wantOn = !curChecked
+                                // 行程 45% 或速度 500px/s，满足其一即提交（OR）
+                                val commit = if (wantOn) {
+                                    progress >= 0.45f || vx >= 500f
+                                } else {
+                                    progress <= 0.55f || vx <= -500f
+                                }
+                                if (commit) {
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    toggleNow.value()
+                                }
+                                val target = if (commit) (if (wantOn) maxTravel else 0f) else (if (curChecked) maxTravel else 0f)
+                                val from = dragPos ?: pos.value
+                                dragStretch = 0f
+                                scope.launch {
+                                    pos.snapTo(from)
+                                    dragPos = null
+                                    pos.animateTo(target, spring(dampingRatio = 0.56f, stiffness = 340f))
+                                    stretch.snapTo(0f)
+                                    dragging = false
+                                }
+                            } else if (!change.isConsumed) {
+                                // 点按：立刻切换，拇指动画交给 checked 的 LaunchedEffect
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                toggleNow.value()
+                            }
+                            break
+                        }
+                        val dx = change.position.x - change.previousPosition.x
+                        tracker.addPosition(change.uptimeMillis, change.position)
+                        totalDx += dx
+                        if (!draggingNow && abs(totalDx) > slop) {
+                            draggingNow = true
+                            dragging = true
+                            dragStartDp = pos.value
+                            dragPos = dragStartDp
+                        }
+                        if (draggingNow) {
+                            change.consume()
+                            val cur = dragPos ?: dragStartDp
+                            dragPos = (cur + dx / density.density).coerceIn(0f, maxTravel)
+                            // Drag Stretch：速度越快拉得越长（上限 0.18），方向跟随拖动方向
+                            val v = tracker.calculateVelocity().x
+                            val s = (abs(v) * 0.00022f).coerceIn(0f, 0.18f)
+                            dragStretch = if (v >= 0f) s else -s
+                        }
+                    }
+                }
+            },
         contentAlignment = Alignment.CenterStart,
     ) {
         Box(
             Modifier
-                .offset(x = offset)
-                .size(width = thumbW, height = 26.dp)
-                .clip(RoundedCornerShape(13.dp))
+                .graphicsLayer {
+                    val cur = dragPos ?: pos.value
+                    val st = if (dragPos != null) dragStretch else stretch.value
+                    translationX = (4f + cur).dp.toPx()
+                    scaleX = 1f + st
+                    scaleY = (1f - abs(st) * 0.45f) * pendingPulse
+                }
+                .size(width = 28.dp, height = 26.dp)
+                .clip(thumbShape)
                 .background(thumbColor)
-                .border(1.5.dp, Ink, RoundedCornerShape(13.dp)),
-        )
+                .border(1.5.dp, Ink, thumbShape),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (check.value > 0.01f) {
+                AnimatedCheck(progress = check.value, color = Ink, size = 13.dp)
+            }
+        }
     }
 }
 
@@ -2323,14 +2615,29 @@ private fun ModeSegmented(
         val segW = maxWidth / labels.size
         val x by animateDpAsState(
             targetValue = segW * index,
-            animationSpec = spring(dampingRatio = 0.62f, stiffness = 360f),
+            animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
             label = "modeIndicator",
         )
+        // Radio Migrate + Drag Stretch：换挡瞬间指示块横向拉长、纵向压扁，落位时弹簧回弹
+        val stretch = remember { Animatable(0f) }
+        var segFirst by remember { mutableStateOf(true) }
+        LaunchedEffect(index) {
+            if (segFirst) {
+                segFirst = false
+                return@LaunchedEffect
+            }
+            stretch.snapTo(0.22f)
+            stretch.animateTo(0f, spring(dampingRatio = 0.42f, stiffness = 300f))
+        }
         Box(
             Modifier
-                .offset(x = x)
                 .width(segW)
                 .fillMaxHeight()
+                .graphicsLayer {
+                    translationX = x.toPx()
+                    scaleX = 1f + stretch.value
+                    scaleY = 1f - stretch.value * 0.42f
+                }
                 .clip(RoundedCornerShape(16.dp))
                 .background(Ink),
         )
@@ -2342,12 +2649,14 @@ private fun ModeSegmented(
                     animationSpec = tween(180, easing = EaseOut),
                     label = "modeColor",
                 )
+                val segSrc = remember { MutableInteractionSource() }
                 Box(
                     Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .pressScale(segSrc, 0.93f)
                         .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
+                            interactionSource = segSrc,
                             indication = null,
                         ) { onSelect(i) },
                     contentAlignment = Alignment.Center,
@@ -2993,8 +3302,15 @@ private fun SettingsScreen(
     onToast: (String) -> Unit,
 ) {
     val context = LocalContext.current
-    val dns = remember(state.running) {
-        runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1")
+    val dns by produceState(initialValue = "1.1.1.1", state.running) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { Bridge.upstreamDNS().ifBlank { "1.1.1.1" } }.getOrDefault("1.1.1.1")
+        }
+    }
+    val coreVersion by produceState(initialValue = "—") {
+        value = withContext(Dispatchers.IO) {
+            runCatching { Bridge.version() }.getOrDefault("—")
+        }
     }
     val appVersion = remember {
         runCatching { context.packageManager.getPackageInfo(context.packageName, 0).versionName }.getOrNull() ?: "—"
@@ -3068,7 +3384,7 @@ private fun SettingsScreen(
                 SettingRow(
                     title = "内核版本",
                     subtitle = "单进程 Go 内核 · arm64",
-                    value = Bridge.version(),
+                    value = coreVersion,
                     monoValue = true,
                     showChevron = false,
                     onClick = {},
@@ -3312,12 +3628,28 @@ private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
             val pillW = 56.dp
             val x by animateDpAsState(
                 targetValue = slotW * tab + (slotW - pillW) / 2,
-                animationSpec = spring(dampingRatio = 0.6f, stiffness = 380f),
+                animationSpec = spring(dampingRatio = 0.62f, stiffness = 400f),
                 label = "tabPill",
             )
+            // 胶囊迁移时横向拉伸、纵向压扁，到位后带回弹（Drag Stretch 观感）
+            val pillStretch = remember { Animatable(0f) }
+            var tabFirst by remember { mutableStateOf(true) }
+            LaunchedEffect(tab) {
+                if (tabFirst) {
+                    tabFirst = false
+                    return@LaunchedEffect
+                }
+                pillStretch.snapTo(0.2f)
+                pillStretch.animateTo(0f, spring(dampingRatio = 0.4f, stiffness = 280f))
+            }
             Box(
                 Modifier
-                    .offset(x = x, y = 9.dp)
+                    .graphicsLayer {
+                        translationX = x.toPx()
+                        translationY = 9.dp.toPx()
+                        scaleX = 1f + pillStretch.value
+                        scaleY = 1f - pillStretch.value * 0.5f
+                    }
                     .width(pillW)
                     .height(44.dp)
                     .clip(RoundedCornerShape(17.dp))
@@ -3333,7 +3665,7 @@ private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
                     )
                     val lift by animateFloatAsState(
                         targetValue = if (active) 1f else 0f,
-                        animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
+                        animationSpec = spring(dampingRatio = 0.42f, stiffness = 340f),
                         label = "tabLift",
                     )
                     val src = remember { MutableInteractionSource() }
@@ -3348,8 +3680,11 @@ private fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
                     ) {
                         Box(
                             Modifier.graphicsLayer {
-                                scaleX = 0.97f + 0.05f * lift
-                                scaleY = 0.97f + 0.05f * lift
+                                // 选中图标带过冲弹一下，未选中回落
+                                val sc = 0.9f + 0.15f * lift
+                                scaleX = sc
+                                scaleY = sc
+                                translationY = -1.dp.toPx() * lift
                             },
                         ) { AppIcon(item.icon, contentColor, 19.dp, 2.2.dp) }
                         Spacer(Modifier.height(2.dp))
@@ -3746,7 +4081,11 @@ private fun NodePickerSheet(
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
+                .drawBehind {
+                    // 遮罩透明度跟随拖拽进度渐隐：往下拖得越多背景越透，松手回弹时再压回来
+                    val p = (dragY.floatValue / sheetH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    drawRect(Color.Black.copy(alpha = 0.5f * (1f - p)))
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
@@ -5009,8 +5348,8 @@ private fun SwipeConfirm(enabled: Boolean, onCommit: () -> Unit) {
                 }
             }
             Text(
-                if (progress >= 0.62f) "松手断开" else "滑动断开",
-                color = if (progress >= 0.62f) Red else Text2,
+                if (progress >= 0.85f) "松手断开" else if (progress >= 0.62f) "继续滑动…" else "滑动断开",
+                color = if (progress >= 0.85f) Red else Text2,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Medium,
                 modifier = Modifier
@@ -5021,11 +5360,12 @@ private fun SwipeConfirm(enabled: Boolean, onCommit: () -> Unit) {
                 Modifier
                     .align(Alignment.CenterStart)
                     .padding(start = inset)
-                    .offset { IntOffset(dragX.roundToInt(), 0) }
                     .graphicsLayer {
+                        translationX = dragX
+                        // 拖动中圆形拇指被拉成胶囊（Drag Stretch），纵向略收，松手弹簧回圆
                         val s = 1f + 0.07f * progress
-                        scaleX = s
-                        scaleY = s
+                        scaleX = s * (1f + 0.18f * progress)
+                        scaleY = s * (1f - 0.05f * progress)
                     }
                     .size(thumbSize)
                     .clip(CircleShape)
@@ -5051,7 +5391,11 @@ private fun SwipeDisconnectSheet(onDismiss: () -> Unit, onCommit: () -> Unit) {
         Box(
             Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.5f))
+                .drawBehind {
+                    // 遮罩随拖拽进度渐隐，松手回弹时压回
+                    val p = (dragY.floatValue / sheetH.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    drawRect(Color.Black.copy(alpha = 0.5f * (1f - p)))
+                }
                 .clickable(
                     interactionSource = remember { MutableInteractionSource() },
                     indication = null,
