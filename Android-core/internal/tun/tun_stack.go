@@ -324,6 +324,14 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 				default:
 					continue
 				}
+				// ping（ICMP/ICMPv6 Echo）在 netstack 外面直接回：gVisor 没注册 ICMP 端点，
+				// 不接的话 `ping` 走 TUN 全丢包。回包直接写当前设备，不进 netstack。
+				if rep := buildICMPEchoReply(bufs[i][:sz]); rep != nil {
+					if d := t.currentDev(); d != nil {
+						_, _ = d.Write([][]byte{rep}, 0)
+					}
+					continue
+				}
 				// 非 DNS 的 UDP 走包级 NAT（真 Full-Cone）：不经过 netstack 的五元组端点，
 				// 这样远端从任意地址回包都能交回应用。:53 仍交给 netstack（劫持/缓存/fake-ip）。
 				if proto == header.IPv4ProtocolNumber || proto == header.IPv6ProtocolNumber {
