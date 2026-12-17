@@ -32,7 +32,7 @@ const (
 	defaultProbeInterval = 300 * time.Second
 	defaultProbeTimeout  = 5 * time.Second
 	defaultTolerance     = 50 * time.Millisecond
-	healthConcurrency    = 16
+	healthConcurrency    = 8
 )
 
 // nodeStat 是单个节点的最近一次探测结果。
@@ -132,6 +132,36 @@ func (r *Router) SetHealth(on bool) {
 
 // HealthOn 查询健康检查是否开启。
 func (r *Router) HealthOn() bool { return r.healthOn.Load() }
+
+// PauseHealth / ResumeHealth 暂停 / 恢复周期健康检查。
+// 手动测速期间暂停：16 路并发健康探测 + 手动测速会把手机上行打满，
+// 正常节点也会被挤成超时。计数式，支持嵌套调用。
+func (r *Router) PauseHealth() {
+	r.healthPaused.Add(1)
+	// 不仅拦住下一轮，还把正在跑的这一轮立刻取消：
+	// 连接后的首轮健康检查有 16 路并发在飞，用户点测速时若只剩它继续跑，
+	// 会和 8 路测速叠在一起把上行打满，导致整组超时/延迟虚高。
+	r.healthAbortMu.Lock()
+	if r.healthAbort != nil {
+		r.healthAbort()
+	}
+	r.healthAbortMu.Unlock()
+}
+
+func (r *Router) ResumeHealth() {
+	for {
+		v := r.healthPaused.Load()
+		if v <= 0 {
+			return
+		}
+		if r.healthPaused.CompareAndSwap(v, v-1) {
+			return
+		}
+	}
+}
+
+// HealthPaused 查询健康检查是否被手动测速等流程暂停。
+func (r *Router) HealthPaused() bool { return r.healthPaused.Load() > 0 }
 
 // startHealth 为一份快照启动健康检查循环。快照退休时自行退出。
 func (r *Router) startHealth(s *Snapshot) {
@@ -259,16 +289,34 @@ func (r *Router) healthLoop(s *Snapshot, names []string) {
 	}
 
 	for {
+		// 手动测速进行中：延后到期任务（due 保持过期状态，恢复后立刻补跑）。
+		if r.HealthPaused() {
+			select {
+			case <-time.After(2 * time.Second):
+			case <-s.done:
+				return
+			}
+			continue
+		}
 		now := time.Now()
 		var due []probeJob
+		var dueIdx []int
 		for i := range jobs {
 			if jobs[i].due.IsZero() || !now.Before(jobs[i].due) {
-				jobs[i].due = now.Add(jobs[i].spec.interval)
 				due = append(due, jobs[i])
+				dueIdx = append(dueIdx, i)
 			}
 		}
 		if len(due) > 0 {
-			r.healthRound(s, due, names)
+			aborted := r.healthRound(s, due, names)
+			for _, i := range dueIdx {
+				if aborted {
+					// 被手动测速打断：保留过期状态，恢复后立刻补测
+					jobs[i].due = time.Now()
+				} else {
+					jobs[i].due = now.Add(jobs[i].spec.interval)
+				}
+			}
 		}
 
 		// 睡到最早一条到期为止（没有到期的任务就退化成分钟级轮询）。
@@ -290,8 +338,26 @@ func (r *Router) healthLoop(s *Snapshot, names []string) {
 }
 
 // healthRound 并发探测一批任务（每个任务用自己的 URL / 超时），然后刷新自动选择。
-func (r *Router) healthRound(s *Snapshot, jobs []probeJob, names []string) {
+// 返回 true 表示本轮被 PauseHealth（手动测速）中途取消，调用方不要推进下次到期时间。
+func (r *Router) healthRound(s *Snapshot, jobs []probeJob, names []string) bool {
+	if r.HealthPaused() {
+		return true
+	}
 	start := time.Now()
+	roundCtx, roundCancel := context.WithCancel(context.Background())
+	defer roundCancel()
+	r.healthAbortMu.Lock()
+	if r.healthPaused.Load() > 0 {
+		r.healthAbortMu.Unlock()
+		return true
+	}
+	r.healthAbort = roundCancel
+	r.healthAbortMu.Unlock()
+	defer func() {
+		r.healthAbortMu.Lock()
+		r.healthAbort = nil
+		r.healthAbortMu.Unlock()
+	}()
 	sem := make(chan struct{}, healthConcurrency)
 	var wg sync.WaitGroup
 	probed := 0
@@ -303,20 +369,30 @@ func (r *Router) healthRound(s *Snapshot, jobs []probeJob, names []string) {
 			case <-s.done:
 				// 快照已退休，别再开新探测了。
 				wg.Wait()
-				return
+				return false
+			case <-roundCtx.Done():
+				wg.Wait()
+				return true
 			default:
 			}
 			wg.Add(1)
 			probed++
 			go func(name string) {
 				defer wg.Done()
-				sem <- struct{}{}
+				select {
+				case sem <- struct{}{}:
+				case <-roundCtx.Done():
+					return
+				}
 				defer func() { <-sem }()
-				r.probeOne(s, name, target, path, job.spec.timeout, useTLS, job.spec.key)
+				r.probeOne(roundCtx, s, name, target, path, job.spec.timeout, useTLS, job.spec.key)
 			}(name)
 		}
 	}
 	wg.Wait()
+	if roundCtx.Err() != nil {
+		return true
+	}
 
 	r.applyHealth(s)
 	r.logRound(s, names, probed, time.Since(start))
@@ -331,11 +407,15 @@ func (r *Router) healthRound(s *Snapshot, jobs []probeJob, names []string) {
 		case <-s.done:
 		}
 	}()
+	return false
 }
 
 // probeOne 借一份租约探测单个节点：TCP 建连 + 一个 HTTP 请求，看是否 2xx/204。
 // key 非空表示这批结果属于某个分组专用规格，除了全局统计再单独记一份。
-func (r *Router) probeOne(s *Snapshot, name, target, path string, timeout time.Duration, useTLS bool, key string) {
+func (r *Router) probeOne(parent context.Context, s *Snapshot, name, target, path string, timeout time.Duration, useTLS bool, key string) {
+	if r.HealthPaused() || parent.Err() != nil {
+		return
+	}
 	ob, released := s.leaseOf(name)
 	if ob == nil {
 		released()
@@ -344,17 +424,23 @@ func (r *Router) probeOne(s *Snapshot, name, target, path string, timeout time.D
 	defer released()
 
 	rec := func(ok bool, d time.Duration) {
+		// 被手动测速打断的探测不算数，否则会被误记为"死节点"污染自动选择
+		if parent.Err() != nil {
+			return
+		}
 		r.stat(name).record(ok, d)
 		if key != "" {
 			r.specStat(key, name).record(ok, d)
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// 整个探测共用一个 deadline：不能 Dial 完再新开一个 timeout（最坏翻倍）。
+	deadline := time.Now().Add(timeout)
+	ctx, cancel := context.WithDeadline(parent, deadline)
 	defer cancel()
 
 	t0 := time.Now()
-	conn, err := ob.Dial(ctx, "tcp", target)
+	conn, err := ob.Dial(outbound.WithProbe(ctx), "tcp", target)
 	if err != nil {
 		rec(false, 0)
 		if outbound.Debug {
@@ -363,7 +449,7 @@ func (r *Router) probeOne(s *Snapshot, name, target, path string, timeout time.D
 		return
 	}
 	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(timeout))
+	_ = conn.SetDeadline(deadline)
 
 	host := target
 	if h, _, e := net.SplitHostPort(target); e == nil {

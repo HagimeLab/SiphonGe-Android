@@ -365,9 +365,12 @@ type Router struct {
 	stats sync.Map // 节点名 → *nodeStat，跨重载保留（节点名是最稳定的键）
 	// specStats：分组专用探测规格（自己配了 url / timeout）的结果，键是 "规格\x00节点名"。
 	// 和 stats 分开，是为了"某组测自己的 URL，不把别的组的排序带歪"。
-	specStats sync.Map
-	healthOn  atomic.Bool
-	applyMu   sync.Mutex // 串行化 applyHealth：探测中途就提选择，和轮末那次不能并发改组状态
+	specStats     sync.Map
+	healthOn      atomic.Bool
+	healthPaused  atomic.Int32       // >0 表示手动测速进行中，暂停周期探测（计数式，支持嵌套）
+	healthAbortMu sync.Mutex         // 保护 healthAbort
+	healthAbort   context.CancelFunc // 正在进行的健康探测轮的取消函数（暂停时立刻打断）（占位）
+	applyMu       sync.Mutex         // 串行化 applyHealth：探测中途就提选择，和轮末那次不能并发改组状态
 
 	direct *outbound.Direct
 	reject *outbound.Reject
@@ -884,7 +887,12 @@ func (r *Router) ReloadFromFile(path string, force bool) (*config.Config, error)
 	if r.geoPath != "" {
 		g, _ = rule.LoadGeoIP(r.geoPath)
 	}
-	eng := rule.CompileWithSources(c.Rules, g, r.src)
+	// sub-rules 来自每次重载的配置，数据源里那份可能已过期：临时叠加一层新的
+	src := r.src
+	if len(c.SubRules) > 0 {
+		src = rule.WithSubRules(src, c.SubRules)
+	}
+	eng := rule.CompileWithSources(c.Rules, g, src)
 	g = nil // 原始文件只在编译期用，编译完立刻可回收
 	runtime.GC()
 	if err := r.Reload(c, eng, force); err != nil {
