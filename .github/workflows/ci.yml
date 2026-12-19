@@ -77,11 +77,12 @@ jobs:
           export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           chmod +x build/build-bridge.sh
           ./build/build-bridge.sh
-      - name: Assemble debug & run unit tests
+      - name: Assemble debug & release, run unit tests
         run: |
           # Windows 上提交的 gradlew 没有可执行位，这里补上（仓库索引中也已置 +x）
           chmod +x gradlew
-          ./gradlew --no-daemon :app:assembleDebug :app:testDebugUnitTest
+          # release 一起编译：验证 R8/Proguard 混淆规则，避免仅 debug 通过、发版必崩
+          ./gradlew --no-daemon :app:assembleDebug :app:assembleRelease :app:testDebugUnitTest
       - name: Upload debug APK
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:

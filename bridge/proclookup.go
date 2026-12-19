@@ -43,6 +43,7 @@ const (
 var (
 	procMu       sync.Mutex
 	procLookup   ProcLookup
+	procGen      uint64 // SetProcLookup 每调用一次 +1，在途反查回来若代际已变就不写回新缓存
 	procCacheMu  sync.Mutex
 	procCache    = make(map[procCacheKey]procCacheEnt, 256)
 	procInflight = make(map[procCacheKey]chan struct{})
@@ -57,9 +58,13 @@ var (
 func SetProcLookup(p ProcLookup) {
 	procMu.Lock()
 	procLookup = p
+	procGen++
 	procMu.Unlock()
+	// 缓存与正在等待的 key 一起换代：旧在途反查返回时见代际已变不会写回新缓存；
+	// 旧 channel 仍由原调用方关闭，避免旧等待者永久阻塞。
 	procCacheMu.Lock()
 	procCache = make(map[procCacheKey]procCacheEnt, 256)
+	procInflight = make(map[procCacheKey]chan struct{})
 	procCacheMu.Unlock()
 	if p == nil {
 		log.Printf("[按应用] 进程反查已撤销，按应用规则不再命中")
@@ -99,6 +104,7 @@ func evictProcCacheLocked(now time.Time) {
 func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 	procMu.Lock()
 	p := procLookup
+	gen := procGen
 	procMu.Unlock()
 	if p == nil {
 		// 未注册/已撤销时不查也不写负缓存，避免撤销后留下 2s 的假“查不到”
@@ -110,6 +116,7 @@ func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 	now := time.Now()
 
 	// 命中缓存直接返回；相同 key 正在反查时等待结果，避免并发穿透 JNI。
+	var ch chan struct{}
 	for {
 		procCacheMu.Lock()
 		if e, ok := procCache[key]; ok {
@@ -120,16 +127,31 @@ func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 			}
 			delete(procCache, key)
 		}
-		if ch, waiting := procInflight[key]; waiting {
+		if wait, waiting := procInflight[key]; waiting {
 			procCacheMu.Unlock()
-			<-ch
+			<-wait
 			now = time.Now()
 			continue
 		}
-		procInflight[key] = make(chan struct{})
+		ch = make(chan struct{})
+		procInflight[key] = ch
 		procCacheMu.Unlock()
 		break
 	}
+	// 兜底：JNI 回调若 panic/异常退出，也必须摘掉 inflight 并关闭 channel，
+	// 否则同 key 的等待者会永久卡在 <-wait 上。
+	finished := false
+	defer func() {
+		if finished {
+			return
+		}
+		procCacheMu.Lock()
+		if cur, ok := procInflight[key]; ok && cur == ch {
+			delete(procInflight, key)
+		}
+		close(ch)
+		procCacheMu.Unlock()
+	}()
 
 	pkg := ""
 	uid := p.OwnerUID(udp, src.Addr().Unmap().String(), int32(src.Port()), dst.Addr().Unmap().String(), int32(dst.Port()))
@@ -145,14 +167,21 @@ func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 		ttl = procCacheMissTTL
 	}
 	procCacheMu.Lock()
-	if len(procCache) >= procCacheMax {
-		evictProcCacheLocked(now)
+	if cur, ok := procInflight[key]; ok && cur == ch {
+		delete(procInflight, key)
 	}
-	procCache[key] = procCacheEnt{pkg: pkg, exp: now.Add(ttl)}
-	ch := procInflight[key]
-	delete(procInflight, key)
-	if ch != nil {
-		close(ch)
+	close(ch)
+	finished = true
+	// 持 procCacheMu 期间读代际（锁顺序 procCacheMu→procMu；SetProcLookup 不会反向同时持有两把锁），
+	// 保证 SetProcLookup 换代清表后旧结果不会把脏值写回新缓存。
+	procMu.Lock()
+	sameGen := procGen == gen
+	procMu.Unlock()
+	if sameGen {
+		if len(procCache) >= procCacheMax {
+			evictProcCacheLocked(now)
+		}
+		procCache[key] = procCacheEnt{pkg: pkg, exp: now.Add(ttl)}
 	}
 	procCacheMu.Unlock()
 	return pkg, pkg != ""

@@ -28,6 +28,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 data class VpnState(
     val running: Boolean = false,
@@ -184,9 +185,8 @@ rules:
 
     private val reconcileQueued = AtomicBoolean(false)
 
-    /** 健康探活连续失败次数：healthExec 读写，网络回调线程在 markNetworkLost/Restored 也会重置。 */
-    @Volatile
-    private var healthFailures = 0
+    /** 健康探活连续失败次数：healthExec 自增，网络回调/重载/worker 线程会清零，用原子计数避免自增与清零互相覆盖。 */
+    private val healthFailures = AtomicInteger(0)
 
     /** 当前 TUN 建立时应用的分应用代理签名（Bridge.tunPackages 原始 JSON），用于热重载后判断是否需要重建 TUN。 */
     @Volatile
@@ -374,7 +374,7 @@ rules:
         lastError = ""
         unhealthy = false
         networkLost = false
-        healthFailures = 0
+        healthFailures.set(0)
         clearStatWindow()
         fastTick = 0L
         notiTick = 0
@@ -426,7 +426,7 @@ rules:
         lastError = ""
         unhealthy = false
         networkLost = false
-        healthFailures = 0
+        healthFailures.set(0)
         appliedPerAppSig = ""
         lastIfName = null
         lastNetwork = null
@@ -527,7 +527,7 @@ rules:
         } else {
             runGen++
             unhealthy = false
-            healthFailures = 0
+            healthFailures.set(0)
             VpnStateHolder.update { s ->
                 if (s.message == "节点不可用" || s.lastError == MSG_UNHEALTHY) s.copy(lastError = "", message = "运行中") else s
             }
@@ -570,7 +570,7 @@ rules:
         lastError = ""
         unhealthy = false
         networkLost = false
-        healthFailures = 0
+        healthFailures.set(0)
         clearStatWindow()
         fastTick = 0L
         notiTick = 0
@@ -843,7 +843,7 @@ private fun applyPerApp(builder: Builder) {
         netSwitchTask = null
         networkLost = true
         unhealthy = false
-        healthFailures = 0
+        healthFailures.set(0)
         VpnStateHolder.update {
             it.copy(networkWaiting = true, message = MSG_NETWORK_WAITING, lastError = "")
         }
@@ -854,7 +854,7 @@ private fun applyPerApp(builder: Builder) {
     private fun markNetworkRestored() {
         if (!networkLost) return
         networkLost = false
-        healthFailures = 0
+        healthFailures.set(0)
         unhealthy = false
         VpnStateHolder.update {
             if (it.networkWaiting) it.copy(networkWaiting = false, message = "正在恢复网络…", lastError = "") else it
@@ -912,7 +912,7 @@ private fun applyPerApp(builder: Builder) {
     private fun startHealthMonitor() {
         stopHealthMonitor()
         val gen = runGen
-        healthFailures = 0
+        healthFailures.set(0)
         scheduleHealthProbe(gen, 2000L)
     }
 
@@ -921,7 +921,7 @@ private fun applyPerApp(builder: Builder) {
             if (!running || !desired || destroyed || gen != runGen) return@schedule
             // 物理网络断开期间不做探活：探针必然失败，不能把「断网」升级成「节点不可用」。
             if (networkLost) {
-                healthFailures = 0
+                healthFailures.set(0)
                 scheduleHealthProbe(gen, 2000L)
                 return@schedule
             }
@@ -933,14 +933,14 @@ private fun applyPerApp(builder: Builder) {
             val (ok, group) = probeHealth()
             if (!running || !desired || destroyed || gen != runGen) return@schedule
             if (networkLost) {
-                healthFailures = 0
+                healthFailures.set(0)
                 scheduleHealthProbe(gen, 2000L)
                 return@schedule
             }
             var nextDelay = 15000L
             if (ok) {
-                if (healthFailures > 0 || unhealthy) Log.i(TAG, "health recovered")
-                healthFailures = 0
+                val prevFailures = healthFailures.getAndSet(0)
+                if (prevFailures > 0 || unhealthy) Log.i(TAG, "health recovered")
                 if (unhealthy) {
                     unhealthy = false
                     VpnStateHolder.update { s ->
@@ -948,16 +948,19 @@ private fun applyPerApp(builder: Builder) {
                     }
                 }
             } else {
-                healthFailures++
-                Log.w(TAG, "health probe failed ($healthFailures) group=$group")
-                if (healthFailures == 2 && group.isNotBlank()) {
+                val failures = healthFailures.incrementAndGet()
+                Log.w(TAG, "health probe failed ($failures) group=$group")
+                // 连续失败 >=2 后每次失败都再尝试切换：若上一次切到的新节点同样是坏的，
+                // 计数会继续 3、4、5…，固定 ==2 会永远卡在坏节点上不再切换。
+                // Failover 只在还有已知存活/未探测候选时移动，全部为已知死节点时返回空串。
+                if (failures >= 2 && group.isNotBlank()) {
                     val moved = runCatching { Bridge.failoverGroup(group) }.getOrDefault("")
                     if (moved.isNotBlank()) {
                         Log.i(TAG, "health failover: $group -> $moved")
                         lastNotiText = ""
                     }
                 }
-                if (healthFailures >= 2 && !unhealthy && !networkLost) {
+                if (failures >= 2 && !unhealthy && !networkLost) {
                     unhealthy = true
                     VpnStateHolder.update {
                         if (it.networkWaiting) it
@@ -968,7 +971,7 @@ private fun applyPerApp(builder: Builder) {
                         lastNotiText = MSG_UNHEALTHY
                     }
                 }
-                nextDelay = if (healthFailures < 2) 2000L else 5000L
+                nextDelay = if (failures < 2) 2000L else 5000L
             }
             scheduleHealthProbe(gen, nextDelay)
         }, delayMs, TimeUnit.MILLISECONDS)
