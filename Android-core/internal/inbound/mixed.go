@@ -452,7 +452,10 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 				return nil, fmt.Errorf("没有可用出站")
 			}
 			conn, err := ob.OB.Dial(dctx, network, addr)
-			if err != nil {
+			if err != nil || conn == nil {
+				if err == nil {
+					err = fmt.Errorf("出站返回空连接")
+				}
 				ob.Release()
 				return nil, err
 			}
@@ -533,7 +536,10 @@ func (m *Mixed) tunnel(c net.Conn, br *bufio.Reader, ob outbound.Outbound, targe
 	defer cancel()
 
 	remote, err := ob.Dial(ctx, "tcp", target)
-	if err != nil {
+	if err != nil || remote == nil {
+		if err == nil {
+			err = fmt.Errorf("%s: 出站返回空连接", ob.Tag())
+		}
 		if socks {
 			_, _ = c.Write([]byte{0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0})
 		} else {
@@ -598,3 +604,5 @@ func removeHopByHop(h http.Header) {
 		h.Del(k)
 	}
 }
+
+

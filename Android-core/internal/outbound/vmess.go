@@ -202,6 +202,9 @@ func (v *VMess) dialStream(ctx context.Context) (raw net.Conn, stream net.Conn, 
 		if terr != nil {
 			return nil, nil, fmt.Errorf("%s: %w", v.tag, terr)
 		}
+		if c == nil {
+			return nil, nil, fmt.Errorf("%s: xhttp 返回空连接", v.tag)
+		}
 		return c, c, nil
 	}
 
@@ -279,7 +282,17 @@ func (v *VMess) Dial(ctx context.Context, network, addr string) (net.Conn, error
 		dbg("%s: mux 子连接 #%d → %s", v.tag, s.id, addr)
 		return s, nil
 	}
-	return v.dialCmd(ctx, addr, vmessCmdTCP, false)
+	// 不能直接 `return v.dialCmd(...)`：失败时 dialCmd 返回 (*vmessConn)(nil)，
+	// 直接转成 net.Conn 会得到"动态类型非空、值为 nil"的接口，调用方一旦 Close
+	// 就会在 (*vmessConn).Close 里解引用 nil 崩溃。这里显式收敛成 (nil, err)。
+	c, err := v.dialCmd(ctx, addr, vmessCmdTCP, false)
+	if err != nil {
+		return nil, err
+	}
+	if c == nil {
+		return nil, fmt.Errorf("%s: 拨号返回空连接", v.tag)
+	}
+	return c, nil
 }
 
 // vmessCmdTCP / vmessCmdUDP 是请求头里的命令字。UDP 用 2，Xray 的服务端按

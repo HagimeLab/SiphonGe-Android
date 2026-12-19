@@ -256,6 +256,9 @@ type countConn struct {
 }
 
 func (c *countConn) Read(p []byte) (int, error) {
+	if c == nil || c.Conn == nil {
+		return 0, errors.New("track: 底层连接为空")
+	}
 	n, err := c.Conn.Read(p)
 	if n > 0 {
 		if c.client {
@@ -268,6 +271,9 @@ func (c *countConn) Read(p []byte) (int, error) {
 }
 
 func (c *countConn) Write(p []byte) (int, error) {
+	if c == nil || c.Conn == nil {
+		return 0, errors.New("track: 底层连接为空")
+	}
 	n, err := c.Conn.Write(p)
 	if n > 0 {
 		if c.client {
@@ -279,12 +285,59 @@ func (c *countConn) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// Close 显式实现而不是依赖内嵌 net.Conn 的提升方法：内嵌字段为 nil 时，
+// 提升方法会直接解引用接口 itab（+0x18）触发 SIGSEGV，导致整个进程崩溃。
+func (c *countConn) Close() error {
+	if c == nil || c.Conn == nil {
+		return errors.New("track: 底层连接为空")
+	}
+	return c.Conn.Close()
+}
+
+func (c *countConn) LocalAddr() net.Addr {
+	if c == nil || c.Conn == nil {
+		return nil
+	}
+	return c.Conn.LocalAddr()
+}
+
+func (c *countConn) RemoteAddr() net.Addr {
+	if c == nil || c.Conn == nil {
+		return nil
+	}
+	return c.Conn.RemoteAddr()
+}
+
+func (c *countConn) SetDeadline(t time.Time) error {
+	if c == nil || c.Conn == nil {
+		return errors.New("track: 底层连接为空")
+	}
+	return c.Conn.SetDeadline(t)
+}
+
+func (c *countConn) SetReadDeadline(t time.Time) error {
+	if c == nil || c.Conn == nil {
+		return errors.New("track: 底层连接为空")
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+func (c *countConn) SetWriteDeadline(t time.Time) error {
+	if c == nil || c.Conn == nil {
+		return errors.New("track: 底层连接为空")
+	}
+	return c.Conn.SetWriteDeadline(t)
+}
+
 // CloseWrite 透传半关闭。
 //
 // netx.Bidirectional 用 `a.(closeWriter)` 判断能不能半关闭：包了一层之后这个断言恒为真，
 // 所以底层不支持时必须在这里明确失败（netx 忽略返回值，效果与"没调"一致），
 // 否则会假装半关闭成功，把对端挂到宽限期超时。
 func (c *countConn) CloseWrite() error {
+	if c == nil || c.Conn == nil {
+		return errors.New("track: 底层连接为空")
+	}
 	cw, ok := c.Conn.(interface{ CloseWrite() error })
 	if !ok {
 		return errors.New("track: 底层连接不支持半关闭")
@@ -326,3 +379,5 @@ func (w *countSession) ReadFrom(p []byte) (int, string, error) {
 
 func (w *countSession) SetReadDeadline(t time.Time) error { return w.s.SetReadDeadline(t) }
 func (w *countSession) Close() error                      { return w.s.Close() }
+
+

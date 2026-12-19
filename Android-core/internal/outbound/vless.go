@@ -193,8 +193,11 @@ func (v *VLESS) Dial(ctx context.Context, network, addr string) (net.Conn, error
 			dbg("%s: 第 %d 次重试", v.tag, attempt+1)
 		}
 		conn, err := v.dialOnce(ctx, network, addr)
-		if err == nil {
+		if err == nil && conn != nil {
 			return conn, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("%s: 拨号返回空连接", v.tag)
 		}
 		lastErr = err
 		// 超时/整体 ctx 已到点就别再重试了：多地址并发拨号已经把连接预算用满，
@@ -278,6 +281,9 @@ func (v *VLESS) dialTransport(ctx context.Context) (raw net.Conn, stream net.Con
 		c, terr := v.xhttp.Dial(ctx)
 		if terr != nil {
 			return nil, nil, fmt.Errorf("%s: %w", v.tag, terr)
+		}
+		if c == nil {
+			return nil, nil, fmt.Errorf("%s: xhttp 返回空连接", v.tag)
 		}
 		return c, c, nil
 	}

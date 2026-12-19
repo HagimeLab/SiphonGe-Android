@@ -1039,14 +1039,22 @@ func (x *XHTTP) Dial(ctx context.Context) (net.Conn, error) {
 	sctx, cancel := context.WithCancel(context.Background())
 	conn := &xhttpConn{cancel: cancel, entry: entry, pool: x.pool}
 
+	var (
+		c   net.Conn
+		cerr error
+	)
 	switch x.mode {
 	case "stream-one":
-		return x.dialStreamOne(sctx, conn, entry.tr)
+		c, cerr = x.dialStreamOne(sctx, conn, entry.tr)
 	case "stream-up":
-		return x.dialStreamUp(sctx, conn, entry.tr)
+		c, cerr = x.dialStreamUp(sctx, conn, entry.tr)
 	default:
-		return x.dialPacketUp(sctx, conn, entry.tr)
+		c, cerr = x.dialPacketUp(sctx, conn, entry.tr)
 	}
+	if cerr == nil && c == nil {
+		return nil, fmt.Errorf("%s: xhttp 初始化返回空连接", x.tag)
+	}
+	return c, cerr
 }
 
 func (x *XHTTP) newRequest(ctx context.Context, method, session, seq string, body io.Reader) *http.Request {
