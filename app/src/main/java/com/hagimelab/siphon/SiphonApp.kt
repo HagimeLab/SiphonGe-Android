@@ -610,8 +610,9 @@ fun SiphonApp(
     // activeNode 也进 key：健康检查每轮（约 3 分钟）把「自动选择」切到更快的节点后，
     // 出口 IP 必须跟着换，否则界面还挂着上一个节点的地址。
     val primaryGroup = groups.firstOrNull()?.name.orEmpty()
-    LaunchedEffect(state.running, egressTick, primaryGroup, activeNode) {
-        if (!state.running || primaryGroup.isEmpty()) {
+    // networkWaiting 进 key：断网等待期间清空旧出口画像，网络恢复后立即重查（BUG-13）
+    LaunchedEffect(state.running, state.networkWaiting, egressTick, primaryGroup, activeNode) {
+        if (!state.running || state.networkWaiting || primaryGroup.isEmpty()) {
             egress = null
             egressLoading = false
             return@LaunchedEffect
@@ -1723,21 +1724,26 @@ private fun HeroCard(
     // 开关跟随「用户意图」：点下断开立刻回弹，不再等内核慢吞吞吐完最后一口气
     val switchOn = state.desiredRunning || connecting
     val unauthorized = !connected && !connecting && state.lastError.startsWith("未授权")
+    // 物理网络断开等待恢复：独立于“已连接/连接异常”，顶栏与详情统一为等待重连语义（BUG-13）
+    val waitingNetwork = connected && state.networkWaiting && !stopping
     val statusText = when {
         connecting -> "连接中"
         unauthorized -> "未授权 VPN"
-        connected && state.lastError.isNotBlank() -> "连接异常"
         stopping -> "正在断开"
+        waitingNetwork -> "等待重连"
+        connected && state.lastError.isNotBlank() -> "连接异常"
         connected -> "已连接"
         else -> "未连接"
     }
     val statusColor = when {
+        waitingNetwork -> Amber
         connected && state.lastError.isNotBlank() -> Amber
         connected -> Green
         connecting -> Amber
         else -> Text3
     }
     val detail: Pair<String, Color>? = when {
+        waitingNetwork -> SiphonVpnService.MSG_NETWORK_WAITING to Amber
         state.lastError.isNotBlank() -> state.lastError to Red
         connecting && state.message.isNotBlank() -> state.message to Amber
         connected && state.message.isNotBlank() && state.message != "运行中" -> state.message to Amber
@@ -1751,7 +1757,7 @@ private fun HeroCard(
     val upSamples = TrafficTrend.up
 
     val cardBg by animateColorAsState(
-        targetValue = if (connecting) AmberSoft.copy(alpha = 0.55f) else Surface,
+        targetValue = if (connecting || waitingNetwork) AmberSoft.copy(alpha = 0.55f) else Surface,
         animationSpec = tween(420, easing = EaseOut),
         label = "heroBg",
     )
@@ -1835,12 +1841,17 @@ private fun HeroCard(
                         ) { label ->
                             Text(
                                 label,
-                                color = if (connected) Accent else if (connecting) Amber else Text2,
+                                color = when {
+                                    waitingNetwork -> Amber
+                                    connected -> Accent
+                                    connecting -> Amber
+                                    else -> Text2
+                                },
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold,
                             )
                         }
-                        if (connected && state.desiredRunning) {
+                        if (connected && state.desiredRunning && !waitingNetwork) {
                             Spacer(Modifier.width(9.dp))
                             UptimeLabel(running = true)
                         }
@@ -1959,7 +1970,7 @@ private fun HeroCard(
 
             // 出口 IP 画像：地址、机房/住宅属性、纯净度。只有隧道起来才有意义
             AnimatedVisibility(
-                visible = connected && state.desiredRunning,
+                visible = connected && state.desiredRunning && !state.networkWaiting,
                 enter = fadeIn(tween(220, easing = EaseOut)) +
                     expandVertically(tween(280, easing = EaseOut)),
                 exit = fadeOut(tween(140)) + shrinkVertically(tween(200, easing = EaseOut)),

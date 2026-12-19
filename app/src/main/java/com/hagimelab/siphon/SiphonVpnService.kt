@@ -36,6 +36,8 @@ data class VpnState(
     val desiredRunning: Boolean = false,
     val message: String = "未连接",
     val lastError: String = "",
+    /** 物理网络已丢失、等待重新可用（BUG-13）：期间 UI 固定显示"等待重连"，健康探活暂停 */
+    val networkWaiting: Boolean = false,
     val upBytes: Long = 0L,
     val downBytes: Long = 0L,
     val activeConns: Long = 0L,
@@ -108,6 +110,7 @@ class SiphonVpnService : VpnService() {
         const val KEY_MODE = "route_mode"
         const val MSG_UNHEALTHY = "节点不可用 · 代理无响应，请检查节点或网络"
         const val MSG_UNAUTHORIZED = "未授权 VPN，点开关重试"
+        const val MSG_NETWORK_WAITING = "网络断开，等待重连…"
 
         @Volatile
         var running: Boolean = false
@@ -189,6 +192,10 @@ rules:
     @Volatile
     private var unhealthy = false
 
+    /** 与 VpnState.networkWaiting 对应：物理网络丢失期间暂停健康探活，避免把"断网"误报成"节点不可用"。 */
+    @Volatile
+    private var networkLost = false
+
     /** 每次真正启停内核递增，用于丢弃上一代健康探活的迟到结果。 */
     @Volatile
     private var runGen: Long = 0L
@@ -242,6 +249,7 @@ rules:
                         connecting = !nowRunning,
                         message = if (nowRunning) s.message else "正在启动内核…",
                         lastError = if (nowRunning) s.lastError else "",
+                        networkWaiting = if (nowRunning) s.networkWaiting else false,
                     )
                 }
                 scheduleReconcile()
@@ -346,6 +354,7 @@ rules:
         running = true
         lastError = ""
         unhealthy = false
+        networkLost = false
         healthFailures = 0
         statWindow.clear()
         fastTick = 0L
@@ -360,6 +369,7 @@ rules:
                 desiredRunning = true,
                 message = "运行中",
                 lastError = "",
+                networkWaiting = false,
                 downRate = 0L,
                 upRate = 0L,
                 tick = 0L,
@@ -396,6 +406,7 @@ rules:
         running = false
         lastError = ""
         unhealthy = false
+        networkLost = false
         healthFailures = 0
         appliedPerAppSig = ""
         lastIfName = null
@@ -413,6 +424,7 @@ rules:
                 desiredRunning = false,
                 message = "已断开",
                 lastError = "",
+                networkWaiting = false,
                 upBytes = 0L,
                 downBytes = 0L,
                 activeConns = 0L,
@@ -436,6 +448,7 @@ rules:
                     connecting = false,
                     desiredRunning = false,
                     message = if (s.lastError.isNotBlank()) "启动失败" else "已断开",
+                    networkWaiting = false,
                     upBytes = 0L,
                     downBytes = 0L,
                     activeConns = 0L,
@@ -458,6 +471,7 @@ rules:
         desired = false
         running = false
         unhealthy = false
+        networkLost = false
         runGen++
         stopHealthMonitor()
         stopStatsPolling()
@@ -471,6 +485,7 @@ rules:
                 desiredRunning = false,
                 message = if (msg.startsWith("未授权")) "未授权 VPN" else "启动失败",
                 lastError = msg,
+                networkWaiting = false,
             )
         }
     }
@@ -535,6 +550,7 @@ rules:
         running = true
         lastError = ""
         unhealthy = false
+        networkLost = false
         healthFailures = 0
         statWindow.clear()
         fastTick = 0L
@@ -549,6 +565,7 @@ rules:
                 desiredRunning = true,
                 message = "运行中",
                 lastError = "",
+                networkWaiting = false,
                 upBytes = 0L,
                 downBytes = 0L,
                 activeConns = 0L,
@@ -721,10 +738,23 @@ private fun applyPerApp(builder: Builder) {
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 if (!running || !desired || destroyed) return
+                val recoveredFromLost = networkLost
+                if (recoveredFromLost) {
+                    Log.i(TAG, "network available, resuming")
+                    markNetworkRestored()
+                }
                 val name = cm.getLinkProperties(network)?.interfaceName
                 if (ignoreInitial) {
                     ignoreInitial = false
                     if (network == lastNetwork && name == lastIfName) {
+                        if (recoveredFromLost) {
+                            netSwitchTask?.cancel(false)
+                            netSwitchTask = worker.schedule({
+                                if (!running || !desired || destroyed) return@schedule
+                                Bridge.init(protector, upstreamDns())
+                                resetNetwork()
+                            }, 200L, TimeUnit.MILLISECONDS)
+                        }
                         return
                     }
                 }
@@ -735,6 +765,7 @@ private fun applyPerApp(builder: Builder) {
                 applyUnderlying(network)
                 // 蜂窝↔Wi-Fi 是先连后断的交接，回调可能在 1 秒内连续触发两次；
                 // 与 v2rayNG 一样做 1s 去抖，只执行最后一次且仍然有效的换网动作。
+                // 断网恢复时不等 1s，尽快恢复内核网络栈（bug13 要求 5s 内自动恢复）。
                 netSwitchTask?.cancel(false)
                 netSwitchTask = worker.schedule({
                     if (!running || !desired || destroyed) return@schedule
@@ -745,17 +776,18 @@ private fun applyPerApp(builder: Builder) {
                     } else {
                         replaceFd(name)
                     }
-                }, 1000L, TimeUnit.MILLISECONDS)
+                }, if (recoveredFromLost) 200L else 1000L, TimeUnit.MILLISECONDS)
             }
 
             override fun onLost(network: Network) {
                 if (!running || !desired || destroyed) return
                 if (network == lastNetwork) {
                     Log.i(TAG, "network lost")
-                    // 底层网卡丢了：交回系统默认网络，等 onAvailable 再绑定新网卡
+                    // 底层网卡丢了：交回系统默认网络，等 onAvailable 再绑定新网卡。
+                    // 清空 lastNetwork，确保恢复时即使拿到同一个 Network 对象也走完整重绑流程。
+                    lastNetwork = null
                     applyUnderlying(null)
-                    VpnStateHolder.update { it.copy(message = "网络断开，等待重连…") }
-                    updateNotification("网络断开，等待重连…")
+                    markNetworkLost()
                 }
             }
         }
@@ -775,15 +807,44 @@ private fun applyPerApp(builder: Builder) {
         netCallback = null
     }
 
+    private fun markNetworkLost() {
+        netSwitchTask?.cancel(false)
+        netSwitchTask = null
+        networkLost = true
+        unhealthy = false
+        healthFailures = 0
+        VpnStateHolder.update {
+            it.copy(networkWaiting = true, message = MSG_NETWORK_WAITING, lastError = "")
+        }
+        lastNotiText = MSG_NETWORK_WAITING
+        updateNotification(MSG_NETWORK_WAITING)
+    }
+
+    private fun markNetworkRestored() {
+        if (!networkLost) return
+        networkLost = false
+        healthFailures = 0
+        unhealthy = false
+        VpnStateHolder.update {
+            if (it.networkWaiting) it.copy(networkWaiting = false, message = "正在恢复网络…", lastError = "") else it
+        }
+        lastNotiText = ""
+        updateNotification("正在恢复网络…")
+    }
+
     private fun resetNetwork() {
         if (!running || destroyed) return
         val err = runCatching { Bridge.resetNetwork() }.exceptionOrNull()
         if (err != null) {
+            if (networkLost) return
             val msg = friendlyError(err)
             lastError = msg
             VpnStateHolder.update { it.copy(lastError = msg) }
         } else {
-            VpnStateHolder.update { it.copy(message = "运行中", lastError = "") }
+            VpnStateHolder.update {
+                if (it.networkWaiting) it.copy(message = MSG_NETWORK_WAITING, lastError = "")
+                else it.copy(message = "运行中", lastError = "")
+            }
         }
     }
 
@@ -793,13 +854,17 @@ private fun applyPerApp(builder: Builder) {
         val err = runCatching { Bridge.replaceFD(newFd) }.exceptionOrNull()
         if (err != null) {
             // 同上：replaceFD 失败时内核已负责回收 fd，壳不再二次关闭
+            if (networkLost) return
             val msg = friendlyError(err)
             lastError = msg
             VpnStateHolder.update { it.copy(lastError = msg) }
         } else {
             // 只有替换成功才认新网卡名，否则下一次回调会误走 reset 分支
             lastIfName = ifName
-            VpnStateHolder.update { it.copy(message = "运行中（已切换网络）", lastError = "") }
+            VpnStateHolder.update {
+                if (it.networkWaiting) it.copy(message = MSG_NETWORK_WAITING, lastError = "")
+                else it.copy(message = "运行中（已切换网络）", lastError = "")
+            }
         }
     }
 
@@ -818,6 +883,12 @@ private fun applyPerApp(builder: Builder) {
     private fun scheduleHealthProbe(gen: Long, delayMs: Long) {
         healthTask = healthExec.schedule({
             if (!running || !desired || destroyed || gen != runGen) return@schedule
+            // 物理网络断开期间不做探活：探针必然失败，不能把「断网」升级成「节点不可用」。
+            if (networkLost) {
+                healthFailures = 0
+                scheduleHealthProbe(gen, 2000L)
+                return@schedule
+            }
             // 手动测速期间不抢上行：0.5s 后再查，测速结束立刻恢复常规节奏
             if (speedTestActive) {
                 scheduleHealthProbe(gen, 500L)
@@ -825,6 +896,11 @@ private fun applyPerApp(builder: Builder) {
             }
             val (ok, group) = probeHealth()
             if (!running || !desired || destroyed || gen != runGen) return@schedule
+            if (networkLost) {
+                healthFailures = 0
+                scheduleHealthProbe(gen, 2000L)
+                return@schedule
+            }
             var nextDelay = 15000L
             if (ok) {
                 if (healthFailures > 0 || unhealthy) Log.i(TAG, "health recovered")
@@ -832,7 +908,7 @@ private fun applyPerApp(builder: Builder) {
                 if (unhealthy) {
                     unhealthy = false
                     VpnStateHolder.update { s ->
-                        if (s.lastError == MSG_UNHEALTHY || s.message == "节点不可用") s.copy(lastError = "", message = "运行中") else s
+                        if (!s.networkWaiting && (s.lastError == MSG_UNHEALTHY || s.message == "节点不可用")) s.copy(lastError = "", message = "运行中") else s
                     }
                 }
             } else {
@@ -845,11 +921,16 @@ private fun applyPerApp(builder: Builder) {
                         lastNotiText = ""
                     }
                 }
-                if (healthFailures >= 2 && !unhealthy) {
+                if (healthFailures >= 2 && !unhealthy && !networkLost) {
                     unhealthy = true
-                    VpnStateHolder.update { it.copy(lastError = MSG_UNHEALTHY, message = "节点不可用") }
-                    updateNotification(MSG_UNHEALTHY)
-                    lastNotiText = MSG_UNHEALTHY
+                    VpnStateHolder.update {
+                        if (it.networkWaiting) it
+                        else it.copy(lastError = MSG_UNHEALTHY, message = "节点不可用")
+                    }
+                    if (!networkLost) {
+                        updateNotification(MSG_UNHEALTHY)
+                        lastNotiText = MSG_UNHEALTHY
+                    }
                 }
                 nextDelay = if (healthFailures < 2) 2000L else 5000L
             }
@@ -929,7 +1010,11 @@ private fun applyPerApp(builder: Builder) {
                 // 通知栏速率跟随快周期走：每 2 个 100ms 周期推一次，约 0.2 秒。
                 // 但只在文本真的变了才 notify——流量平稳时反复提交同一条通知纯属浪费。
                 if (notiTick % 2 == 0) {
-                    val text = if (unhealthy) MSG_UNHEALTHY else "↓ ${rateText(dd)} · ↑ ${rateText(du)} · $active 连接"
+                    val text = when {
+                        networkLost -> MSG_NETWORK_WAITING
+                        unhealthy -> MSG_UNHEALTHY
+                        else -> "↓ ${rateText(dd)} · ↑ ${rateText(du)} · $active 连接"
+                    }
                     if (text != lastNotiText) {
                         lastNotiText = text
                         updateNotification(text)
