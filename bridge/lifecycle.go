@@ -1,0 +1,201 @@
+//go:build android
+
+package bridge
+
+import (
+	"context"
+	"errors"
+	"github.com/HagimeLab/SiphonGe/internal/core"
+	"github.com/HagimeLab/SiphonGe/internal/netx"
+	"github.com/HagimeLab/SiphonGe/internal/tun"
+	"log"
+	"net"
+	"path/filepath"
+	"runtime"
+	"runtime/debug"
+	"strings"
+	"time"
+)
+
+// Init 注册 fd 保护回调与上游 DNS。可重复调用（换网后 DNS 会变）。
+func Init(p Protector, dnsUpstream string) {
+	mu.Lock()
+	defer mu.Unlock()
+	protect = p
+	// dnsUpstream 可能是逗号分隔的多个上游（给 netx 多解析器并发用），
+	// 但内核 Options.DefaultDNS 只接受单个地址：喂给它整串会拼出
+	// "udp://a,b,c" 这种非法上游，导致 VPN 的 DNS 引擎整体失效、打不开外网。
+	dnsAddr = ""
+	if p != nil {
+		netx.SetProtect(func(fd int) bool { return p.Protect(int32(fd)) })
+	}
+	if dnsUpstream != "" {
+		netx.SetDNSServer(dnsUpstream)
+		first := dnsUpstream
+		if i := strings.IndexAny(first, ",; "); i >= 0 {
+			first = first[:i]
+		}
+		first = strings.TrimSpace(first)
+		if first != "" {
+			if ip := net.ParseIP(first); ip != nil && strings.Contains(first, ":") && !strings.HasPrefix(first, "[") {
+				first = "[" + first + "]:53"
+			}
+			dnsAddr = first
+		}
+	}
+	// 底层网络切换（Wi-Fi ↔ 热点/蜂窝）后，旧网络解析出来的节点 IP 可能已经
+	// 不可达，继续用缓存会让整组节点在几十秒内持续超时，这里必须整体作废。
+	netx.ClearResolveCache()
+	lastErr = ""
+}
+
+// AttachFD 把一个已经 detach 的 TUN fd 交给内核。
+func AttachFD(fd int32) error {
+	mu.Lock()
+	defer mu.Unlock()
+	if err := tun.AttachFD(int(fd)); err != nil {
+		lastErr = err.Error()
+		return err
+	}
+	lastErr = ""
+	return nil
+}
+
+// Start 启动内核并接管传入的 TUN fd。cfgPath 指向应用私有目录里的 config.yaml。
+func Start(cfgPath string, fd int32) error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	if cfgPath == "" {
+		err := errors.New("配置文件路径为空")
+		lastErr = err.Error()
+		return err
+	}
+	if fd < 0 {
+		err := errors.New("TUN fd 非法")
+		lastErr = err.Error()
+		return err
+	}
+
+	if inst != nil {
+		_ = inst.Close()
+		inst = nil
+		runCfgPath = ""
+	}
+
+	// 首次启动时设定 Go 运行时的内存策略（GOGC / 软内存上限）。
+	tuneRuntime()
+
+	opts := core.DefaultOptions(cfgPath)
+	opts.TunEnable = true
+	opts.TunIPv6 = true // 接管 IPv6，避免双栈网络下 v6 绕过隧道
+	opts.TunFD = int(fd)
+	opts.APIAddr = "127.0.0.1:9090"
+	// 配置里没写 dns: 段时，内核至少要有一条能用的直连上游；
+	// 这里把平台给的系统 DNS（Wi-Fi/蜂窝的实际解析服务器）注入进去。
+	opts.DefaultDNS = dnsAddr
+	// Android 上 loopback 不按应用隔离：控制面必须带随机 secret，
+	// 否则同机任意应用都能改配置、切节点、读日志。
+	opts.Secret = randomSecret()
+
+	started, err := core.Start(context.Background(), opts)
+	if err != nil {
+		lastErr = err.Error()
+		runCfgPath = ""
+		return err
+	}
+	inst = started
+	if p, aerr := filepath.Abs(cfgPath); aerr == nil {
+		runCfgPath = filepath.Clean(p)
+	} else {
+		runCfgPath = filepath.Clean(cfgPath)
+	}
+	lastErr = ""
+	// core.Start 已经把 log 接到 logbuf 了，这行会出现在 App 的「日志」页里，便于确认策略生效。
+	log.Printf("[内存] Go 运行时策略：GOGC=50，软上限=%dMB", rtMemMB)
+	return nil
+}
+
+// ReplaceFD 换网后替换数据面 fd，同时断开旧网络上的在途连接并重置持久出站。
+func ReplaceFD(fd int32) error {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil {
+		err := errors.New("内核未运行")
+		setLastErr(err.Error())
+		return err
+	}
+	if err := cur.ReplaceFD(int(fd), true); err != nil {
+		setLastErr(err.Error())
+		return err
+	}
+	setLastErr("")
+	return nil
+}
+
+// ResetNetwork 清连接并重绑数据面（同网卡换网时用）。
+func ResetNetwork() error {
+	mu.Lock()
+	cur := inst
+	mu.Unlock()
+	if cur == nil {
+		err := errors.New("内核未运行")
+		setLastErr(err.Error())
+		return err
+	}
+	netx.ClearResolveCache() // 换了底层网络，节点域名解析结果全部作废
+	cur.ResetNetwork()
+	setLastErr("")
+	return nil
+}
+
+// Stop 优雅关闭内核并释放所有端口与 TUN 设备。
+func Stop() {
+	mu.Lock()
+	cur := inst
+	inst = nil
+	runCfgPath = ""
+	mu.Unlock()
+	if cur != nil {
+		_ = cur.Close()
+	}
+	netx.ClearResolveCache()
+	// 内核对象虽然都释放了，但 Go 运行时只会让后台 scavenger 慢慢把空闲页还回去，
+	// 实测断开后 Native Heap 还挂着 50MB 上下。这里隔半秒主动 GC + 归还（等残余
+	// 协程收尾）；期间如果用户又点了连接，就不插手新实例的堆。
+	go func() {
+		time.Sleep(500 * time.Millisecond)
+		mu.Lock()
+		running := inst != nil
+		mu.Unlock()
+		if !running {
+			debug.FreeOSMemory()
+			var ms runtime.MemStats
+			runtime.ReadMemStats(&ms)
+			log.Printf("[内存] 内核已停止并归还空闲页：堆存活 %dMB，运行时保留 %dMB（其中已归还 OS %dMB），协程 %d",
+				ms.HeapAlloc>>20, ms.Sys>>20, ms.HeapReleased>>20, runtime.NumGoroutine())
+		}
+	}()
+}
+
+// IsRunning 返回内核是否处于运行态。
+func IsRunning() bool {
+	mu.Lock()
+	defer mu.Unlock()
+	return inst != nil
+}
+
+// LastError 最近一次失败原因，UI 展示用。
+func LastError() string {
+	mu.Lock()
+	defer mu.Unlock()
+	return lastErr
+}
+
+// UpstreamDNS 回显当前上游 DNS，便于排查。
+func UpstreamDNS() string {
+	mu.Lock()
+	defer mu.Unlock()
+	return dnsAddr
+}
