@@ -76,9 +76,9 @@ func TestHysteria2ResetNetworkKeepsUsable(t *testing.T) {
 	ob.ResetNetwork() // 幂等
 
 	ob.mu.Lock()
-	sess, epoch := ob.sess, ob.epoch
+	cli, epoch := ob.client, ob.epoch
 	ob.mu.Unlock()
-	if sess != nil {
+	if cli != nil {
 		t.Error("ResetNetwork 后不该保留 QUIC 会话")
 	}
 	if epoch == 0 {
