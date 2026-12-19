@@ -132,11 +132,24 @@ func (r *Router) Failover(group string) string {
 		return ""
 	}
 	g, ok := s.groups[group]
-	if !ok || len(g.Members) == 0 || g.Type == "select" || strings.EqualFold(g.Type, "relay") {
-		// select 组是用户手选节点，不能被后台探测擅自改选；relay 组则不是普通选路组。
+	if !ok || len(g.Members) == 0 || strings.EqualFold(g.Type, "relay") {
+		// relay 组是固定链，不是普通选路组。
 		return ""
 	}
 	cur := g.Pick()
+	if g.Type == "select" {
+		// select 组平时不受周期健康检查支配（healthTargets/probeJobs 均跳过 select），
+		// 用户手选的节点会被健康检查保留。但这里是「真实出口连续探测失败」的应急路径：
+		// 若当前选中的就是某个直连节点，允许换成本组下一个已知存活的直连节点并更新钉住；
+		// 当前是子分组时交回子分组自己的健康检查（避免把「自动选择」钉死成单个节点），
+		// 当前显式选 DIRECT/REJECT 时也不覆盖用户意图。
+		if cur == "DIRECT" || cur == "REJECT" {
+			return ""
+		}
+		if _, isNode := s.nodes[cur]; !isNode {
+			return ""
+		}
+	}
 	if cur != "" && cur != "DIRECT" && cur != "REJECT" {
 		r.stat(cur).record(false, 0)
 		if g.probeKey != "" {
@@ -175,15 +188,16 @@ func (r *Router) Failover(group string) string {
 			}
 		}
 	}
-	if best == "" {
-		return ""
-	}
-	if g.Type == "select" || g.Type == "relay" {
+	// 组内只剩已知死节点时不假装切换成功（留空让壳层维持「节点不可用」提示）。
+	if best == "" || bestScore <= 0 {
 		return ""
 	}
 	r.selMu.Lock()
-	_, pinned := r.sel[group]
-	if pinned {
+	if g.Type == "select" {
+		// select 组的 Pick 只认 cur，不走 auto；切换必须写 cur 并同步钉住表，重载后才保留。
+		g.set(best)
+		r.sel[group] = best
+	} else if _, pinned := r.sel[group]; pinned {
 		g.set(best)
 		r.sel[group] = best
 	} else {

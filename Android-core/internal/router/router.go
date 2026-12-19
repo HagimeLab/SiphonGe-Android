@@ -762,6 +762,15 @@ func (r *Router) Order() []string {
 	return nil
 }
 
+// PrimaryGroup 返回规则/全局模式默认使用的主策略组名（与 fallbackName 同口径）。
+// 供热查探活/故障切换定位"实际在用的分组"，不能简单取 order[0]（有的配置首组是 url-test）。
+func (r *Router) PrimaryGroup() string {
+	if s := r.cur.Load(); s != nil {
+		return s.fallbackName()
+	}
+	return ""
+}
+
 func (r *Router) Engine() *rule.Engine {
 	if s := r.cur.Load(); s != nil {
 		return s.engine

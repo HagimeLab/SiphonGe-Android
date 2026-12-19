@@ -80,6 +80,18 @@ func ProxiesJSON() string {
 	return string(b)
 }
 
+// PrimaryGroup 返回当前路由默认使用的主策略组名（与内核 fallbackName 同口径），
+// 供健康探活与故障切换定位真正在用的分组，而不是盲取分组列表第一项。
+func PrimaryGroup() string {
+	mu.RLock()
+	defer mu.RUnlock()
+	cur := inst
+	if cur == nil || cur.Router() == nil {
+		return ""
+	}
+	return cur.Router().PrimaryGroup()
+}
+
 // SelectProxy 在指定策略组中切换当前选中节点（运行期热生效）。
 func SelectProxy(group string, member string) error {
 	mu.RLock()

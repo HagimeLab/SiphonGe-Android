@@ -979,10 +979,15 @@ private fun applyPerApp(builder: Builder) {
         healthTask = null
     }
 
-    private fun currentGroupName(): String = runCatching {
-        val arr = JSONArray(Bridge.proxiesJSON())
-        if (arr.length() > 0) arr.getJSONObject(0).optString("name") else ""
-    }.getOrDefault("")
+    private fun currentGroupName(): String {
+        // 优先问内核主策略组（与 fallbackName 同口径）；只有旧版绑定缺失时才退回分组列表首项。
+        val primary = runCatching { Bridge.primaryGroup() }.getOrDefault("").trim()
+        if (primary.isNotBlank() && primary != "DIRECT" && primary != "REJECT") return primary
+        return runCatching {
+            val arr = JSONArray(Bridge.proxiesJSON())
+            if (arr.length() > 0) arr.getJSONObject(0).optString("name") else ""
+        }.getOrDefault("")
+    }
 
     /** 走当前策略组做一次真实 HTTPS 204 探测；返回 (是否可用, 分组名)。 */
     private fun probeHealth(): Pair<Boolean, String> {
