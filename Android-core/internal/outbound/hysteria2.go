@@ -42,7 +42,7 @@ import (
 //  2. 节点域名走 netx 解析（同上，避免 DNS 进 TUN 递归）；
 //  3. 证书钉（fingerprint）校验沿用原逻辑，默认软失败。
 const (
-	hy2MaxAttempt  = 3
+	hy2MaxAttempt    = 3
 	hy2UDPDefaultMTU = 1200 - 3
 )
 
@@ -64,10 +64,10 @@ type Hysteria2 struct {
 	cwnd    int
 	profile string
 
-	mu     sync.Mutex
-	client *hy2.Client
+	mu      sync.Mutex
+	client  *hy2.Client
 	pending *hy2Dial
-	epoch  uint64
+	epoch   uint64
 }
 
 // hy2Dial 是一次进行中的建连，多个调用方共享结果（singleflight）。
@@ -245,14 +245,19 @@ func (h *Hysteria2) resetClient(c *hy2.Client) {
 	_ = c.CloseWithError(nil)
 }
 
+// hy2ServerSocksaddr 构造 Hysteria2 客户端的服务器地址。
+// 必须用 ParseSocksaddrHostPort 而不是 SocksaddrFrom(ParseAddr(host), port)：
+// 后者只认 IP 字面量，域名会得到零值 netip.Addr，Socksaddr 变成只有端口没有主机
+// （":35000"），随后 quicDialer 解析空域名报 `lookup : no such host`，导致所有
+// 域名形式的 hy2 节点（包括端口跳跃节点）100% 建连失败。
+func hy2ServerSocksaddr(host string, port int) M.Socksaddr {
+	return M.ParseSocksaddrHostPort(host, uint16(port))
+}
+
 // newClient 组装 sing-quic 的 hysteria2 客户端。
 func (h *Hysteria2) newClient() (*hy2.Client, error) {
 	serverPort := h.pickPort()
-	serverAddr := M.SocksaddrFrom(M.ParseAddr(h.server), uint16(serverPort))
-	if ip := net.ParseIP(h.server); ip == nil {
-		// 域名交给解析层：与下面 QuicDialer 里的解析保持同一套 TUN 安全逻辑。
-		serverAddr = M.SocksaddrFrom(M.ParseAddr(h.server), uint16(serverPort))
-	}
+	serverAddr := hy2ServerSocksaddr(h.server, serverPort)
 
 	tlsCfg := &mtls.Config{
 		ServerName:         h.sni,
@@ -275,17 +280,17 @@ func (h *Hysteria2) newClient() (*hy2.Client, error) {
 	}
 
 	opts := hy2.ClientOptions{
-		Context:        context.Background(),
-		QuicDialer:     h.quicDialer(),
-		PacketListener: h.packetDialer(),
-		Logger:         logger.NOP(),
-		ServerAddress:  serverAddr,
-		Password:       h.password,
-		TLSConfig:      tlsCfg,
-		QUICConfig:     &quic.Config{},
-		SendBPS:        h.up,
-		ReceiveBPS:     h.rx,
-		UdpMTU:         hy2UDPDefaultMTU,
+		Context:          context.Background(),
+		QuicDialer:       h.quicDialer(),
+		PacketListener:   h.packetDialer(),
+		Logger:           logger.NOP(),
+		ServerAddress:    serverAddr,
+		Password:         h.password,
+		TLSConfig:        tlsCfg,
+		QUICConfig:       &quic.Config{},
+		SendBPS:          h.up,
+		ReceiveBPS:       h.rx,
+		UdpMTU:           hy2UDPDefaultMTU,
 		HandshakeTimeout: 12 * time.Second,
 	}
 	if h.obfs == "salamander" {
@@ -358,6 +363,11 @@ func (h *Hysteria2) quicDialer() qtls.QuicDialer {
 
 // udpAddr 解析节点地址；域名解析走 netx（TUN 下不能进系统解析器）。
 func (h *Hysteria2) udpAddr(ctx context.Context, host string, port int) (*net.UDPAddr, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		// 空域名会立刻返回 0ms `lookup : no such host`，还会污染解析缓存与健康检查日志。
+		return nil, fmt.Errorf("%s: 节点服务器地址为空", h.tag)
+	}
 	if ip := net.ParseIP(host); ip != nil {
 		return &net.UDPAddr{IP: ip, Port: port}, nil
 	}
