@@ -137,8 +137,40 @@ func normalizeB64(t string) string {
 	return sb.String()
 }
 
+// defaultSplitRules 是裸链接订阅（订阅源只给节点、没带任何规则）时"规则模式"的默认分流。
+//
+// 以前这里只有一条 MATCH → 节点选择，等于把"规则模式"做成了全局代理：
+// 抖音/微博等国内 App 被绕去境外出口后直接"网络错误 / 视频黑屏"，
+// 局域网设备（路由器/NAS/打印机）也被发进隧道。现在按 Clash 的常规分流顺序补齐：
+//
+//	私人域名/国内域名 → DIRECT；已知境外域名 → 节点；私人 IP → DIRECT；国内 IP → DIRECT；其余 → 节点
+//
+// 顺序有讲究：域名类规则全部排在 IP 类规则前面 —— TUN + fake-ip 路径上，
+// 命中规则前面只要出现过 IP 类规则（IP-CIDR / GEOIP），就得先做一次真实 DNS 解析
+// 才能定路（见 router.TUNBridge.route）。把域名规则放前面，被墙域名和国内域名
+// 都能一次命中、零 DNS 等待；只有两边都没收录的域名才会走 DNS + GEOIP 兜底。
+var defaultSplitRules = []string{
+	"DOMAIN-SUFFIX,cn,DIRECT",
+	"GEOSITE,private,DIRECT",
+	"GEOSITE,cn,DIRECT",
+	"GEOSITE,geolocation-!cn,🚀节点选择",
+	// 局域网 / 回环 / 链路本地：直连，不进代理
+	"IP-CIDR,127.0.0.0/8,DIRECT",
+	"IP-CIDR,10.0.0.0/8,DIRECT",
+	"IP-CIDR,100.64.0.0/10,DIRECT",
+	"IP-CIDR,169.254.0.0/16,DIRECT",
+	"IP-CIDR,172.16.0.0/12,DIRECT",
+	"IP-CIDR,192.168.0.0/16,DIRECT",
+	"IP-CIDR6,::1/128,DIRECT",
+	"IP-CIDR6,fc00::/7,DIRECT",
+	"IP-CIDR6,fe80::/10,DIRECT",
+	// 国内 IP 兜底（geosite 没收的国内 CDN / 直连 IP 的应用）
+	"GEOIP,CN,DIRECT",
+	"MATCH,🚀节点选择",
+}
+
 // buildFromURIs 把链接列表包装成一份可直接运行的 Config：
-// 一个 selector + 一个 url-test + 一条 MATCH，保证"导进来就能用"。
+// 一个 selector + 一个 url-test + 一套默认规则（国内直连、其余走节点）。
 func buildFromURIs(text, ref string) (*config.Config, error) {
 	proxies, warns, err := ParseURIList(text)
 	if err != nil {
@@ -168,11 +200,11 @@ func buildFromURIs(text, ref string) (*config.Config, error) {
 				Timeout:  5000,
 			},
 		},
-		Rules: []string{"MATCH,🚀节点选择"},
+		Rules: append([]string(nil), defaultSplitRules...),
 	}
 	c.Stats.Proxies = len(proxies)
 	c.Stats.Groups = len(c.ProxyGroups)
-	c.Stats.Rules = 1
+	c.Stats.Rules = len(c.Rules)
 	c.Stats.Warnings = append(c.Stats.Warnings, warns...)
 	return c, nil
 }
