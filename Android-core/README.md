@@ -1265,7 +1265,8 @@ SiphonGe/
 订阅链接丢 grpc 的 `serviceName`、xhttp 的 `mode`/`path`/`extra`、`alpn`、ss 的 `plugin`（URI 订阅里的 grpc/xhttp 节点基本连不上）；
 `DST-PORT` 不支持范围、`IP-SUFFIX`/`SUB-RULE` 未实现；`router.resolve` 对未知节点名静默回落 DIRECT；
 keyword/regex 全量线性扫描且 regex 不 break、`/rules` 每次请求重新解析全部规则；
-`hy2MaxDatagram=1100` 偏保守、`hy2UDP.Close()` 后 readLoop 最多再活 60s、`tuic.go` 用 `context.Background()` 开流无超时。
+`tuic.go` 用 `context.Background()` 开流无超时。
+（2026-12-18 更新：Hysteria2 的 UDP 已按官方 core/v2 重写为单读循环 `hy2UDPManager`、SessionID 顺序分配、官方式分片，旧的 `hy2MaxDatagram=1100` 写死分片与多 readLoop 抢包问题已不存在。）
 
 > 其中 `dialer-proxy`、订阅链接参数、`DST-PORT` 范围、ss `plugin` 四项已在同日第 9 节补齐。
 
