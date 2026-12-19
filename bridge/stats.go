@@ -8,9 +8,9 @@ import (
 )
 
 func TrafficJSON() string {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil {
 		return `{"up":0,"down":0,"active":0}`
 	}

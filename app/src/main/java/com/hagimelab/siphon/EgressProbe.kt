@@ -44,6 +44,12 @@ private val DC_KEYWORDS = listOf(
     "colocrossing", "quadranet", "bandwagon", "ionos",
 )
 
+/** 按词边界匹配，避免 "aws" 命中 "laws" 这类子串误判 */
+private val DC_REGEX = Regex(
+    "\\b(" + DC_KEYWORDS.joinToString("|") { Regex.escape(it) } + ")\\b",
+    RegexOption.IGNORE_CASE,
+)
+
 /**
  * 查一次当前出口 IP。必须在 IO 线程调用；失败返回 null，UI 那边按「未知」处理。
  *
@@ -54,7 +60,8 @@ private val DC_KEYWORDS = listOf(
 fun probeEgress(group: String): EgressInfo? = runCatching {
     // 内核侧会分两轮：首轮六成预算快速试探，失败后立刻重试并给满。
     val raw = Bridge.egressJSON(group, 7000)
-    android.util.Log.i("SiphonEgress", "group=$group raw=$raw")
+    // 出口 IP / 城市 / ISP 属于敏感网络指纹，仅 Debug 构建输出到 logcat
+    if (BuildConfig.DEBUG) android.util.Log.i("SiphonEgress", "group=$group raw=$raw")
     val o = JSONObject(raw)
     if (o.has("error")) return@runCatching null
 
@@ -67,7 +74,7 @@ fun probeEgress(group: String): EgressInfo? = runCatching {
         o.optString("as"),
     ).joinToString(" ").lowercase(Locale.US)
 
-    val hosting = o.optBoolean("hosting", false) || DC_KEYWORDS.any { orgLine.contains(it) }
+    val hosting = o.optBoolean("hosting", false) || DC_REGEX.containsMatchIn(orgLine)
     val proxy = o.optBoolean("proxy", false)
 
     var score = 100

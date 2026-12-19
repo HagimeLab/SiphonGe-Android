@@ -5,6 +5,7 @@ package bridge
 import (
 	"log"
 	"net/netip"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -25,7 +26,7 @@ type ProcLookup interface {
 
 type procCacheKey struct {
 	udp      bool
-	src, dst string
+	src, dst netip.AddrPort
 }
 
 type procCacheEnt struct {
@@ -40,11 +41,12 @@ const (
 )
 
 var (
-	procMu      sync.Mutex
-	procLookup  ProcLookup
-	procCacheMu sync.Mutex
-	procCache   = make(map[procCacheKey]procCacheEnt, 256)
-	procHitOnce atomic.Bool // 首次成功反查到包名时打一条日志，便于真机确认按应用分流链路生效
+	procMu       sync.Mutex
+	procLookup   ProcLookup
+	procCacheMu  sync.Mutex
+	procCache    = make(map[procCacheKey]procCacheEnt, 256)
+	procInflight = make(map[procCacheKey]chan struct{})
+	procHitOnce  atomic.Bool // 首次成功反查到包名时打一条日志，便于真机确认按应用分流链路生效
 )
 
 // SetProcLookup 注册/撤销 Android 进程反查实现（nil 表示撤销）。
@@ -69,28 +71,73 @@ func SetProcLookup(p ProcLookup) {
 	procinfo.SetConnLookup(lookupProc)
 }
 
-func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
-	key := procCacheKey{udp: network == "udp", src: src.String(), dst: dst.String()}
-	now := time.Now()
-	procCacheMu.Lock()
-	if e, ok := procCache[key]; ok && now.Before(e.exp) {
-		procCacheMu.Unlock()
-		return e.pkg, e.pkg != ""
+// evictProcCacheLocked 在缓存写满时先清过期项，仍满再淘汰约 1/8；
+// 不再整表清空，避免大量并发连接同时穿透到 JNI 反查（惊群）。
+// 调用方需持有 procCacheMu。
+func evictProcCacheLocked(now time.Time) {
+	for k, e := range procCache {
+		if !now.Before(e.exp) {
+			delete(procCache, k)
+		}
 	}
-	procCacheMu.Unlock()
+	if len(procCache) < procCacheMax {
+		return
+	}
+	drop := len(procCache) / 8
+	if drop < 1 {
+		drop = 1
+	}
+	for k := range procCache {
+		delete(procCache, k)
+		drop--
+		if drop <= 0 {
+			break
+		}
+	}
+}
 
+func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 	procMu.Lock()
 	p := procLookup
 	procMu.Unlock()
+	if p == nil {
+		// 未注册/已撤销时不查也不写负缓存，避免撤销后留下 2s 的假“查不到”
+		return "", false
+	}
+
+	udp := strings.HasPrefix(network, "udp")
+	key := procCacheKey{udp: udp, src: src, dst: dst}
+	now := time.Now()
+
+	// 命中缓存直接返回；相同 key 正在反查时等待结果，避免并发穿透 JNI。
+	for {
+		procCacheMu.Lock()
+		if e, ok := procCache[key]; ok {
+			if now.Before(e.exp) {
+				pkg := e.pkg
+				procCacheMu.Unlock()
+				return pkg, pkg != ""
+			}
+			delete(procCache, key)
+		}
+		if ch, waiting := procInflight[key]; waiting {
+			procCacheMu.Unlock()
+			<-ch
+			now = time.Now()
+			continue
+		}
+		procInflight[key] = make(chan struct{})
+		procCacheMu.Unlock()
+		break
+	}
+
 	pkg := ""
-	if p != nil {
-		uid := p.OwnerUID(key.udp, src.Addr().Unmap().String(), int32(src.Port()), dst.Addr().Unmap().String(), int32(dst.Port()))
-		if uid >= 0 {
-			pkg = p.PackageName(uid)
-		}
-		if pkg != "" && procHitOnce.CompareAndSwap(false, true) {
-			log.Printf("[按应用] 进程反查生效：首次命中 uid=%d → %s（%s %s → %s）", uid, pkg, network, src, dst)
-		}
+	uid := p.OwnerUID(udp, src.Addr().Unmap().String(), int32(src.Port()), dst.Addr().Unmap().String(), int32(dst.Port()))
+	if uid >= 0 {
+		pkg = p.PackageName(uid)
+	}
+	if pkg != "" && procHitOnce.CompareAndSwap(false, true) {
+		log.Printf("[按应用] 进程反查生效：首次命中 uid=%d → %s（%s %s → %s）", uid, pkg, network, src, dst)
 	}
 
 	ttl := procCacheHitTTL
@@ -99,9 +146,14 @@ func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 	}
 	procCacheMu.Lock()
 	if len(procCache) >= procCacheMax {
-		procCache = make(map[procCacheKey]procCacheEnt, 256)
+		evictProcCacheLocked(now)
 	}
 	procCache[key] = procCacheEnt{pkg: pkg, exp: now.Add(ttl)}
+	ch := procInflight[key]
+	delete(procInflight, key)
+	if ch != nil {
+		close(ch)
+	}
 	procCacheMu.Unlock()
 	return pkg, pkg != ""
 }

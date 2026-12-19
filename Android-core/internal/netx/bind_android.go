@@ -80,6 +80,18 @@ func SetDNSServer(addr string) {
 	}
 }
 
+// ClearDNSServer 清空平台注入的上游 DNS（回到 dnsServerList 的默认兜底）。
+// Init 收到空 dnsUpstream 时调用，避免沿用上一个网络已失效的 DNS。
+func ClearDNSServer() {
+	dnsMu.Lock()
+	changed := len(dnsSrvs) > 0
+	dnsSrvs = nil
+	dnsMu.Unlock()
+	if changed {
+		ClearResolveCache()
+	}
+}
+
 func dnsServerList() []string {
 	dnsMu.RLock()
 	out := append([]string(nil), dnsSrvs...)

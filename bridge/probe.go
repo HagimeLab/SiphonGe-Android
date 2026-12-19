@@ -20,9 +20,9 @@ import (
 // 不再复用 EgressJSON：出口画像查询依赖第三方 geo 服务（api.ip.sb），
 // 用它做 15s 一次的存活判断既容易被限流又把“节点可用”绑死在第三方身上。
 func ProbeHealth(group string, timeoutMs int32) bool {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil || cur.Router() == nil {
 		return false
 	}
@@ -30,13 +30,15 @@ func ProbeHealth(group string, timeoutMs int32) bool {
 		timeoutMs = 6000
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	// 跟随内核生命周期：Stop 取消 lifeCtx 时探测立即返回，不阻塞关闭流程
+	ctx, cancel := context.WithTimeout(lifeCtx, timeout)
 	defer cancel()
 	lease := cur.Router().ResolveLease(strings.TrimSpace(group))
-	if lease == nil || lease.OB == nil {
-		if lease != nil {
-			lease.Release()
-		}
+	if lease == nil {
+		return false
+	}
+	if lease.OB == nil {
+		lease.Release()
 		return false
 	}
 	defer lease.Release()
@@ -45,9 +47,9 @@ func ProbeHealth(group string, timeoutMs int32) bool {
 }
 
 func EgressJSON(group string, timeoutMs int32) string {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil || cur.Router() == nil {
 		return `{"error":"vpn-down"}`
 	}
@@ -56,6 +58,7 @@ func EgressJSON(group string, timeoutMs int32) string {
 	}
 	budget := time.Duration(timeoutMs) * time.Millisecond
 	deadline := time.Now().Add(budget)
+	baseCtx := lifeCtx
 
 	// 冷启动竞态：刚连上那几秒「♻️自动选择」还没跑完健康检查，当前出站停在
 	// Members[0]（机场默认推的 0.1 倍节点，多半是死的）。以前只试两轮、首轮还
@@ -66,6 +69,9 @@ func EgressJSON(group string, timeoutMs int32) string {
 	// ResolveLease，健康检查一换节点，下一回合立刻走新节点成功。
 	const attemptCap = 2200 * time.Millisecond
 	for attempt := 0; attempt < 6; attempt++ {
+		if baseCtx.Err() != nil {
+			return `{"error":"vpn-down"}`
+		}
 		if attempt > 0 {
 			time.Sleep(250 * time.Millisecond)
 		}
@@ -78,10 +84,14 @@ func EgressJSON(group string, timeoutMs int32) string {
 			timeout = attemptCap
 		}
 		lease := cur.Router().ResolveLease(group)
-		if lease == nil || lease.OB == nil {
+		if lease == nil {
 			continue
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		if lease.OB == nil {
+			lease.Release()
+			continue
+		}
+		ctx, cancel := context.WithTimeout(baseCtx, timeout)
 		out := lookupEgress(ctx, lease, timeout)
 		cancel()
 		lease.Release()
@@ -136,7 +146,8 @@ func egressGet(ctx context.Context, lease *outbound.Lease, hostPort, hostHeader,
 		return "", err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
+	// 仅 2xx 视为成功：3xx（认证门户/劫持页/重定向）不能证明节点出口健康
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return "", fmt.Errorf("status %d", resp.StatusCode)
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
@@ -166,7 +177,9 @@ func lookupEgress(ctx context.Context, lease *outbound.Lease, timeout time.Durat
 		ASN          any    `json:"asn"`
 		ASNOrg       string `json:"asn_organization"`
 	}
-	if json.Unmarshal([]byte(body), &m) != nil || m.IP == "" {
+	dec := json.NewDecoder(strings.NewReader(body))
+	dec.UseNumber() // ASN 保持整数文本，避免 any→float64 被格式化成科学计数法
+	if dec.Decode(&m) != nil || m.IP == "" {
 		return nil
 	}
 	org := m.Organization

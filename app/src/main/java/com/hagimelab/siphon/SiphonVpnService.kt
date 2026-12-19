@@ -161,7 +161,10 @@ rules:
     private var healthTask: ScheduledFuture<*>? = null
     @Volatile
     private var netSwitchTask: ScheduledFuture<*>? = null
+    /** 回调线程写、worker/通知线程读，均为跨线程访问，统一 @Volatile 保证可见性。 */
+    @Volatile
     private var lastIfName: String? = null
+    @Volatile
     private var lastNetwork: Network? = null
     private var netCallback: ConnectivityManager.NetworkCallback? = null
     private var notiTick = 0
@@ -181,7 +184,8 @@ rules:
 
     private val reconcileQueued = AtomicBoolean(false)
 
-    /** 健康探活连续失败次数（仅 healthExec 线程读写；重载/重启时重置）。 */
+    /** 健康探活连续失败次数：healthExec 读写，网络回调线程在 markNetworkLost/Restored 也会重置。 */
+    @Volatile
     private var healthFailures = 0
 
     /** 当前 TUN 建立时应用的分应用代理签名（Bridge.tunPackages 原始 JSON），用于热重载后判断是否需要重建 TUN。 */
@@ -199,14 +203,20 @@ rules:
     @Volatile
     private var runGen: Long = 0L
 
-    /** 上一次推到通知栏的文案，用来跳过重复提交 */
+    /** 上一次推到通知栏的文案，用来跳过重复提交；worker、healthExec、statExec 与网络回调共同读写。 */
+    @Volatile
     private var lastNotiText = ""
 
     /** 一个统计快周期的原始计数，用于算窗口平均速率 */
     private data class StatPoint(val at: Long, val up: Long, val down: Long)
 
-    /** 最近 6 个快周期（约 500ms）：够快能反映突变，够长能压住 100ms 粒度噪声 */
+    /** 最近 6 个快周期（约 500ms）：够快能反映突变，够长能压住 100ms 粒度噪声。
+     *  worker/healthExec/callback 会 clear，statExec 每 100ms 读写，所有访问统一走 synchronized。 */
     private val statWindow = ArrayDeque<StatPoint>()
+
+    private fun clearStatWindow() {
+        synchronized(statWindow) { statWindow.clear() }
+    }
 
     /** 100ms 快周期计数；每 10 次推进一个 statTick（1 秒） */
     private var fastTick = 0L
@@ -365,7 +375,7 @@ rules:
         unhealthy = false
         networkLost = false
         healthFailures = 0
-        statWindow.clear()
+        clearStatWindow()
         fastTick = 0L
         notiTick = 0
         lastNotiText = ""
@@ -420,7 +430,7 @@ rules:
         appliedPerAppSig = ""
         lastIfName = null
         lastNetwork = null
-        statWindow.clear()
+        clearStatWindow()
         fastTick = 0L
         notiTick = 0
         lastNotiText = ""
@@ -561,7 +571,7 @@ rules:
         unhealthy = false
         networkLost = false
         healthFailures = 0
-        statWindow.clear()
+        clearStatWindow()
         fastTick = 0L
         notiTick = 0
         lastNotiText = ""
@@ -608,7 +618,8 @@ rules:
         // 先让 worker 把手头的原生调用做完并退出，再兜底停内核：
         // 避免旧实例的清理动作落在新实例已经启动的内核上。
         worker.shutdownNow()
-        runCatching { worker.awaitTermination(4, TimeUnit.SECONDS) }
+        // 主线程不长时间阻塞：Bridge.stop 内部有读写锁 + 生命周期取消，会等在途桥接调用收尾
+        runCatching { worker.awaitTermination(1, TimeUnit.SECONDS) }
         healthExec.shutdownNow()
         statExec.shutdownNow()
         speedTestActive = false
@@ -728,6 +739,9 @@ private fun applyPerApp(builder: Builder) {
             // VPN 起来后 activeNetwork 会变成自己的 tun0；从全部网络中挑一个
             // 非 VPN 的物理网络，否则 lastIfName 被记成 "tun0"，系统回调一到就误判换网。
         }
+        // getAllNetworks 在 API 31+ 被标记 deprecated，但公开 API 没有等价的"列出全部活动网络"方法
+        // （activeNetworks 是 @SystemApi 公开 SDK 不可用），VPN 下仍需用它挑非 VPN 物理网络。
+        @Suppress("DEPRECATION")
         val physical = cm.allNetworks.firstOrNull { n ->
             val c = cm.getNetworkCapabilities(n) ?: return@firstOrNull false
             c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
@@ -776,7 +790,8 @@ private fun applyPerApp(builder: Builder) {
                 }
                 val oldIfName = lastIfName
                 lastNetwork = network
-                lastIfName = name
+                // lastIfName 仅在 replaceFd 成功后更新（见 replaceFd），这里提前写会在
+                // replaceFd 失败时让下一次回调误判网卡已切换，错走 resetNetwork 分支。
                 // 底层网卡变了立刻同步给系统（回调线程直接调即可，不必排到 worker）
                 applyUnderlying(network)
                 // 蜂窝↔Wi-Fi 是先连后断的交接，回调可能在 1 秒内连续触发两次；
@@ -867,9 +882,14 @@ private fun applyPerApp(builder: Builder) {
     private fun replaceFd(ifName: String?) {
         if (!running || !desired || destroyed) return
         val newFd = establish()?.detachFd() ?: return
+        // establish 可能耗时，期间服务可能已被停止/销毁：此时不能让新 fd 进内核
+        if (!running || !desired || destroyed) {
+            runCatching { ParcelFileDescriptor.adoptFd(newFd).close() }
+            return
+        }
         val err = runCatching { Bridge.replaceFD(newFd) }.exceptionOrNull()
         if (err != null) {
-            // 同上：replaceFD 失败时内核已负责回收 fd，壳不再二次关闭
+            // 同上：replaceFD 失败时内核/桥接层已负责回收 fd，壳不再二次关闭
             if (networkLost) return
             val msg = friendlyError(err)
             lastError = msg
@@ -982,7 +1002,7 @@ private fun applyPerApp(builder: Builder) {
             if (!running || destroyed) return@scheduleAtFixedRate
             // 测速期间暂停流量轮询（JNI 调用 + 统计），把 CPU/上行让给测速
             if (speedTestActive) {
-                statWindow.clear()
+                clearStatWindow()
                 return@scheduleAtFixedRate
             }
             runCatching {
@@ -994,9 +1014,11 @@ private fun applyPerApp(builder: Builder) {
                 // 100ms 的单周期增量噪声太大，用最近 6 个快周期（约 500ms）
                 // 的累计差值算平均速率：响应仍然够快，数字不会乱跳。
                 val now = SystemClock.elapsedRealtime()
-                statWindow.addLast(StatPoint(now, up, down))
-                while (statWindow.size > 6) statWindow.removeFirst()
-                val first = statWindow.first()
+                val first = synchronized(statWindow) {
+                    statWindow.addLast(StatPoint(now, up, down))
+                    while (statWindow.size > 6) statWindow.removeFirst()
+                    statWindow.first()
+                }
                 val span = (now - first.at).coerceAtLeast(100L)
                 // 计数器重置（换 fd / 内核重启）时不当成负值
                 val dd = if (down >= first.down) (down - first.down) * 1000L / span else 0L
@@ -1023,9 +1045,9 @@ private fun applyPerApp(builder: Builder) {
                     }
                 }
                 notiTick++
-                // 通知栏速率跟随快周期走：每 2 个 100ms 周期推一次，约 0.2 秒。
-                // 但只在文本真的变了才 notify——流量平稳时反复提交同一条通知纯属浪费。
-                if (notiTick % 2 == 0) {
+                // 通知栏速率改为每秒刷新一次：Android 12+ 对前台服务通知更新有频率限制，
+                // 200ms 一次既耗电又容易被系统限流/丢更新。
+                if (notiTick % 10 == 0) {
                     val text = when {
                         networkLost -> MSG_NETWORK_WAITING
                         unhealthy -> MSG_UNHEALTHY

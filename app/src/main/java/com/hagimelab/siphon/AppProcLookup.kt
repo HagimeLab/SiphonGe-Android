@@ -27,10 +27,14 @@ class AppProcLookup(context: Context) : ProcLookup {
     override fun packageName(uid: Int): String {
         if (uid < 0) return ""
         pkgCache[uid]?.let { return it }
-        val name = runCatching {
+        val result = runCatching {
             app.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty()
-        }.getOrDefault("")
-        // 负结果也缓存（空串），避免反复查 PackageManager；uid 复用后最多错判到进程重启。
+        }
+        // PackageManager 瞬态异常（如 DeadObjectException）不写负缓存，下次仍可恢复查询
+        if (result.isFailure) return ""
+        val name = result.getOrDefault("")
+        // 负结果（该 uid 确实无包）才缓存；容量有上限，避免长期运行无限增长
+        if (pkgCache.size >= MAX_PKG_CACHE) pkgCache.clear()
         pkgCache[uid] = name
         return name
     }
@@ -44,6 +48,8 @@ class AppProcLookup(context: Context) : ProcLookup {
     ): Int {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return -1
         val manager = cm ?: return -1
+        if (srcIP.isBlank() || dstIP.isBlank()) return -1
+        if (srcPort !in 0..65535 || dstPort !in 0..65535) return -1
         return runCatching {
             val protocol = if (udp) IPPROTO_UDP else IPPROTO_TCP
             val local = InetSocketAddress(InetAddress.getByName(srcIP), srcPort)
@@ -55,5 +61,6 @@ class AppProcLookup(context: Context) : ProcLookup {
     private companion object {
         const val IPPROTO_TCP = 6
         const val IPPROTO_UDP = 17
+        const val MAX_PKG_CACHE = 512
     }
 }

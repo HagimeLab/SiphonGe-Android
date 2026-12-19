@@ -7,10 +7,18 @@
 -keep class go.** { *; }
 -keep class bridge.** { *; }
 
-# 不被引用的 native 方法名/签名不能被裁剪（gomobile 绑定用反射 + JNI）
--keepclasseswithmembernames class * {
+# Go 侧会通过 JNI 反向按名调用 Kotlin 实现的回调接口方法（protect / packageName / ownerUID），
+# 实现类被混淆或方法被改名会直接 NoSuchMethodError，必须整体保留。
+-keep class * implements bridge.Protector { *; }
+-keep class * implements bridge.ProcLookup { *; }
+
+# 不被引用的 native 方法及其所属类不能被裁剪/改名（gomobile 绑定用 JNI 按名查找）
+-keepclasseswithmembers class * {
     native <methods>;
 }
+
+# 保留 JNI/序列化需要的泛型签名、内部类、异常与注解元数据
+-keepattributes Signature,InnerClasses,EnclosingMethod,Exceptions,*Annotation*
 
 # ZXing 扫码解码内部通过反射/泛型按类名创建部分解码器实现
 -keep class com.google.zxing.** { *; }

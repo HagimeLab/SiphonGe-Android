@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -42,6 +43,8 @@ func Init(p Protector, dnsUpstream string) {
 			}
 			dnsAddr = first
 		}
+	} else {
+		netx.ClearDNSServer()
 	}
 	// 底层网络切换（Wi-Fi ↔ 热点/蜂窝）后，旧网络解析出来的节点 IP 可能已经
 	// 不可达，继续用缓存会让整组节点在几十秒内持续超时，这里必须整体作废。
@@ -53,6 +56,11 @@ func Init(p Protector, dnsUpstream string) {
 func AttachFD(fd int32) error {
 	mu.Lock()
 	defer mu.Unlock()
+	if fd < 0 {
+		err := errors.New("TUN fd 非法")
+		lastErr = err.Error()
+		return err
+	}
 	if err := tun.AttachFD(int(fd)); err != nil {
 		lastErr = err.Error()
 		return err
@@ -82,6 +90,10 @@ func Start(cfgPath string, fd int32) error {
 		inst = nil
 		runCfgPath = ""
 	}
+	if lifeCancel != nil {
+		lifeCancel()
+	}
+	lifeCtx, lifeCancel = context.WithCancel(context.Background())
 
 	// 首次启动时设定 Go 运行时的内存策略（GOGC / 软内存上限）。
 	tuneRuntime()
@@ -97,7 +109,7 @@ func Start(cfgPath string, fd int32) error {
 	// 这里把平台给的系统 DNS（Wi-Fi/蜂窝的实际解析服务器）注入进去。
 	opts.DefaultDNS = dnsAddr
 
-	started, err := core.Start(context.Background(), opts)
+	started, err := core.Start(lifeCtx, opts)
 	if err != nil {
 		lastErr = err.Error()
 		runCfgPath = ""
@@ -117,15 +129,26 @@ func Start(cfgPath string, fd int32) error {
 
 // ReplaceFD 换网后替换数据面 fd，同时断开旧网络上的在途连接并重置持久出站。
 func ReplaceFD(fd int32) error {
-	mu.Lock()
+	if fd < 0 {
+		err := errors.New("TUN fd 非法")
+		setLastErr(err.Error())
+		return err
+	}
+	mu.RLock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil {
+		mu.RUnlock()
+		// 内核已经停了，没人接管这个新 fd：由桥接层负责关闭，避免 fd 泄漏
+		_ = syscall.Close(int(fd))
 		err := errors.New("内核未运行")
 		setLastErr(err.Error())
 		return err
 	}
-	if err := cur.ReplaceFD(int(fd), true); err != nil {
+	err := cur.ReplaceFD(int(fd), true)
+	mu.RUnlock()
+	if err != nil {
+		// 失败时内核未接管 fd（只有 newFDDevice 构造成功才会进入设备持有），由桥接层关闭
+		_ = syscall.Close(int(fd))
 		setLastErr(err.Error())
 		return err
 	}
@@ -135,66 +158,80 @@ func ReplaceFD(fd int32) error {
 
 // ResetNetwork 清连接并重绑数据面（同网卡换网时用）。
 func ResetNetwork() error {
-	mu.Lock()
+	mu.RLock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil {
+		mu.RUnlock()
 		err := errors.New("内核未运行")
 		setLastErr(err.Error())
 		return err
 	}
 	netx.ClearResolveCache() // 换了底层网络，节点域名解析结果全部作废
 	cur.ResetNetwork()
+	mu.RUnlock()
 	setLastErr("")
 	return nil
 }
 
 // Stop 优雅关闭内核并释放所有端口与 TUN 设备。
 func Stop() {
+	// 先取消在飞测速/探活：它们可能正持读锁做网络 IO，等写锁前必须先打断，
+	// 否则 Stop 会一直等到探测超时。
+	CancelSpeedTest()
+	mu.RLock()
+	cancel := lifeCancel
+	mu.RUnlock()
+	if cancel != nil {
+		cancel()
+	}
 	mu.Lock()
 	cur := inst
 	inst = nil
 	runCfgPath = ""
-	mu.Unlock()
+	if lifeCancel != nil {
+		lifeCancel()
+		lifeCancel = nil
+	}
 	if cur != nil {
 		_ = cur.Close()
+		// 内核对象虽然都释放了，但 Go 运行时只会让后台 scavenger 慢慢把空闲页还回去，
+		// 实测断开后 Native Heap 还挂着 50MB 上下。这里隔半秒主动 GC + 归还（等残余
+		// 协程收尾）；整段在写锁下检查 + 执行，期间用户又点了连接就不插手新实例的堆。
+		// 仅在真正停掉了实例时调度；重复 Stop（shutdownInternal + onDestroy 兜底）不重复触发。
+		go func() {
+			time.Sleep(500 * time.Millisecond)
+			mu.Lock()
+			if inst == nil {
+				debug.FreeOSMemory()
+				var ms runtime.MemStats
+				runtime.ReadMemStats(&ms)
+				log.Printf("[内存] 内核已停止并归还空闲页：堆存活 %dMB，运行时保留 %dMB（其中已归还 OS %dMB），协程 %d",
+					ms.HeapAlloc>>20, ms.Sys>>20, ms.HeapReleased>>20, runtime.NumGoroutine())
+			}
+			mu.Unlock()
+		}()
 	}
+	mu.Unlock()
 	netx.ClearResolveCache()
-	// 内核对象虽然都释放了，但 Go 运行时只会让后台 scavenger 慢慢把空闲页还回去，
-	// 实测断开后 Native Heap 还挂着 50MB 上下。这里隔半秒主动 GC + 归还（等残余
-	// 协程收尾）；期间如果用户又点了连接，就不插手新实例的堆。
-	go func() {
-		time.Sleep(500 * time.Millisecond)
-		mu.Lock()
-		running := inst != nil
-		mu.Unlock()
-		if !running {
-			debug.FreeOSMemory()
-			var ms runtime.MemStats
-			runtime.ReadMemStats(&ms)
-			log.Printf("[内存] 内核已停止并归还空闲页：堆存活 %dMB，运行时保留 %dMB（其中已归还 OS %dMB），协程 %d",
-				ms.HeapAlloc>>20, ms.Sys>>20, ms.HeapReleased>>20, runtime.NumGoroutine())
-		}
-	}()
 }
 
 // IsRunning 返回内核是否处于运行态。
 func IsRunning() bool {
-	mu.Lock()
-	defer mu.Unlock()
+	mu.RLock()
+	defer mu.RUnlock()
 	return inst != nil
 }
 
 // LastError 最近一次失败原因，UI 展示用。
 func LastError() string {
-	mu.Lock()
-	defer mu.Unlock()
+	mu.RLock()
+	defer mu.RUnlock()
 	return lastErr
 }
 
 // UpstreamDNS 回显当前上游 DNS，便于排查。
 func UpstreamDNS() string {
-	mu.Lock()
-	defer mu.Unlock()
+	mu.RLock()
+	defer mu.RUnlock()
 	return dnsAddr
 }

@@ -24,13 +24,16 @@ type proxyGroupDTO struct {
 
 // ProxiesJSON 返回当前策略组与成员节点的 JSON 数组。
 func ProxiesJSON() string {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
-	if cur == nil || cur.Router() == nil {
+	if cur == nil {
 		return "[]"
 	}
 	r := cur.Router()
+	if r == nil {
+		return "[]"
+	}
 	nodes := r.Nodes()
 	order := r.Order()
 	groups := make([]proxyGroupDTO, 0)
@@ -79,9 +82,9 @@ func ProxiesJSON() string {
 
 // SelectProxy 在指定策略组中切换当前选中节点（运行期热生效）。
 func SelectProxy(group string, member string) error {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil || cur.Router() == nil {
 		return errors.New("内核未运行")
 	}
@@ -93,9 +96,9 @@ func SelectProxy(group string, member string) error {
 
 // Mode 返回当前路由模式：rule | global | direct。
 func Mode() string {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil {
 		return "rule"
 	}
@@ -104,9 +107,9 @@ func Mode() string {
 
 // SetMode 运行期切换路由模式，不重启隧道。
 func SetMode(mode string) error {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil {
 		return errors.New("内核未运行")
 	}
@@ -117,5 +120,3 @@ func SetMode(mode string) error {
 	}
 	return cur.SetMode(mode)
 }
-
-// ---- 手动测速的取消 / 与健康检查错峰 ----

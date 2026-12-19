@@ -44,9 +44,9 @@ func unregisterSpeedCancel(id uint64) {
 // BeginSpeedTest 由 UI 在一轮手动测速开始时调用：暂停周期健康检查，
 // 避免 16 路并发探测和测速抢手机上行（会把正常节点也挤成超时）。
 func BeginSpeedTest() {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur != nil && cur.Router() != nil {
 		cur.Router().PauseHealth()
 	}
@@ -54,9 +54,9 @@ func BeginSpeedTest() {
 
 // EndSpeedTest 与 BeginSpeedTest 成对调用，恢复健康检查。
 func EndSpeedTest() {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur != nil && cur.Router() != nil {
 		cur.Router().ResumeHealth()
 	}
@@ -347,9 +347,9 @@ func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeou
 
 // TestGroupDelay 并发测速指定分组内的节点，返回 JSON map {节点名: 延迟ms(-1表示失败)}。
 func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil || cur.Router() == nil {
 		return "{}"
 	}
@@ -380,7 +380,11 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 			continue
 		}
 		lease := r.ResolveLease(member)
-		if lease == nil || lease.OB == nil {
+		if lease == nil {
+			continue
+		}
+		if lease.OB == nil {
+			lease.Release()
 			continue
 		}
 		wg.Add(1)
@@ -412,9 +416,9 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 // 供 UI 逐个节点刷新结果：每测完一个就能立刻显示。
 // 返回值：>0 延迟；-1 连接或响应失败；-2 参数/成员非法；-3 内核未运行；-4 DIRECT/REJECT 跳过。
 func TestNodeDelay(group string, member string, targetURL string, timeoutMs int32) int64 {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil || cur.Router() == nil {
 		return -3
 	}
@@ -449,7 +453,11 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 	timeout := time.Duration(timeoutMs) * time.Millisecond
 
 	lease := r.ResolveLease(member)
-	if lease == nil || lease.OB == nil {
+	if lease == nil {
+		return -1
+	}
+	if lease.OB == nil {
+		lease.Release()
 		return -1
 	}
 	defer lease.Release()
@@ -480,9 +488,9 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 // FailoverGroup 上报分组「真实出口探测失败」：把当前成员标记为不可用并切到组内下一个
 // 已知存活（其次未探测）的节点。返回新选中的成员名；没有可替换成员时返回空串。
 func FailoverGroup(group string) string {
-	mu.Lock()
+	mu.RLock()
+	defer mu.RUnlock()
 	cur := inst
-	mu.Unlock()
 	if cur == nil || cur.Router() == nil || strings.TrimSpace(group) == "" {
 		return ""
 	}

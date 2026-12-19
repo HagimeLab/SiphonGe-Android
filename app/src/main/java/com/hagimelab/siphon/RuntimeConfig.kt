@@ -24,11 +24,16 @@ object RuntimeConfig {
         return runCatching {
             val plain = Vault.readDecrypted(src)
             if (plain.isEmpty()) return false
-            val tmp = File(target.parentFile, target.name + ".tmp")
-            tmp.writeBytes(plain)
-            if (!tmp.renameTo(target)) {
-                target.writeBytes(plain)
-                tmp.delete()
+            // 临时文件用唯一名，避免并发物化/上一次残留互相覆盖
+            val tmp = File.createTempFile(target.name + ".", ".tmp", target.parentFile)
+            try {
+                tmp.writeBytes(plain)
+                if (!tmp.renameTo(target)) {
+                    target.writeBytes(plain)
+                    tmp.delete()
+                }
+            } finally {
+                if (tmp.exists()) tmp.delete()
             }
             Log.i(TAG, "materialized active subscription ${sub.id} (${plain.size} bytes)")
             true
@@ -40,9 +45,15 @@ object RuntimeConfig {
 
     /** 断开/销毁后清理运行时明文与探测残留。 */
     fun cleanup(ctx: Context, filesDir: File) {
+        val cfg = SiphonVpnService.configFile(filesDir)
         runCatching {
-            val f = SiphonVpnService.configFile(filesDir)
-            if (f.exists() && f.delete()) Log.i(TAG, "runtime config cleaned")
+            if (cfg.exists() && cfg.delete()) Log.i(TAG, "runtime config cleaned")
+        }
+        // 物化失败/中断可能留下 config.yaml.<随机>.tmp，一并清掉
+        runCatching {
+            filesDir.listFiles { file ->
+                file.isFile && file.name.startsWith(cfg.name + ".") && file.name.endsWith(".tmp")
+            }?.forEach { it.delete() }
         }
         runCatching {
             ctx.cacheDir.listFiles { file ->
@@ -56,7 +67,8 @@ object RuntimeConfig {
         val f = configFile(ctx)
         if (f.exists() && f.length() > 0L) {
             val raw = runCatching { Bridge.configSummary(f.absolutePath) }.getOrNull()
-            if (raw != null && !raw.contains("\"error\"")) return raw
+            val obj = raw?.let { runCatching { org.json.JSONObject(it) }.getOrNull() }
+            if (raw != null && obj != null && !obj.has("error")) return raw
         }
         val active = SubscriptionStore.active(ctx) ?: return ""
         return org.json.JSONObject().apply {

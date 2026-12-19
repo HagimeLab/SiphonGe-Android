@@ -8,6 +8,7 @@
 package bridge
 
 import (
+	"context"
 	"fmt"
 	"github.com/HagimeLab/SiphonGe/internal/core"
 	"os"
@@ -23,11 +24,17 @@ type Protector interface {
 }
 
 var (
-	mu      sync.Mutex
+	// mu 保护内核实例生命周期：Start/Stop 持写锁，其余使用 inst 的操作持读锁，
+	// 避免"解锁后继续调用 cur.*"时被并发 Stop→Close 释放（use-after-close）。
+	mu      sync.RWMutex
 	inst    *core.Instance
 	protect Protector
 	dnsAddr string
 	lastErr string
+	// lifeCtx 跟随当前内核实例生命周期：Stop 时取消，进行中的探活/出口查询等
+	// 网络操作会立即返回，从而尽快释放读锁让 Stop 拿到写锁。
+	lifeCtx    context.Context = context.Background()
+	lifeCancel context.CancelFunc
 	// runCfgPath 是当前运行内核实际加载的配置文件绝对路径。
 	// ImportConfig 只有在写入路径与它一致时才允许热重载——校验/探测用的临时文件
 	// （cacheDir/sub_probe_*.yaml）绝不能把正在运行的配置顶掉。
