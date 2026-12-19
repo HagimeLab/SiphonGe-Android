@@ -98,7 +98,6 @@ func Copy(dst io.Writer, src io.Reader) (int64, error) {
 }
 
 // 半关闭后的收尾宽限期。
-//
 // 一个方向结束后我们只 ClosWrite 对端，等对端把尾巴吐完再退出；但代理里
 // 大量对端是 keep-alive 的 HTTP 服务，收到 FIN 也不会马上关，结果是客户端
 // 早走了、服务端这两个 goroutine 还挂着（Windows 上表现为 CloseWait 不消失，
@@ -155,3 +154,5 @@ func Bidirectional(a, b net.Conn) (up, down int64) {
 	}
 	return
 }
+
+
