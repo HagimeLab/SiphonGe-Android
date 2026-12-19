@@ -12,7 +12,9 @@
 - Android 壳 `AppProcLookup.kt`：`Build.VERSION.SDK_INT >= Q (29)` 才调用系统 API；任何异常返回 `-1` / 空串，内核降级为“无进程信息”，规则不命中但不影响其余分流；包名按 uid 在进程内缓存。
 - `SiphonVpnService`：`bridgeInit()` 统一 `Bridge.init + Bridge.setProcLookup(procLookup)`（4 处 init 调用点全部替换）；`onDestroy` 里 `Bridge.setProcLookup(null)` 撤销。
 
-未验证：真机上 `getConnectionOwnerUid` 对 VPN 虚拟地址（198.18.0.1）的命中率与 JNI 调用耗时（本机无真机/模拟器）。若命中率低可回退为 `VpnService` 侧按端口/uid 记录，或改用 `trafficStats` 方案。
+真机验证（2026-12-19，M600 Pro / Android 11 SDK 30 / arm64）：日志页出现 `[按应用] 进程反查回调已注册`；随后首条 TUN 流量命中 `[按应用] 进程反查生效：首次命中 uid=10118 → com.feimi.browser（tcp 198.18.0.1:54262 → 211.95.34.139:80）`，另一次连接命中 `uid=10103 → com.huawei.hwid`；断开连接时输出 `[按应用] 进程反查已撤销，按应用规则不再命中`。说明 `getConnectionOwnerUid` 在本机 VPN 虚拟地址（198.18.0.1）上可正常反查并映射包名。
+
+仍未端到端验证：带 `PROCESS-NAME` / `PROCESS-PATH` 规则的配置下按应用实际分流（测试订阅未含进程规则）；如需可再导入含规则配置补测。JNI 调用耗时未单独计时（缓存命中 10s / 未命中 2s，正常流量下每次连接最多一次跨 JNI）。
 
 ## M4.2 TUN / gVisor 参数（MTU 已可配置）
 
@@ -26,7 +28,8 @@
   - `tcp.NewForwarder(st, 8<<20, MaxTCP, ...)` 接收窗口上限 8MB；
   - 读缓冲 `32*MTU` 单槽位批读；
   - Go 运行时 `GOGC=50`，`GOMEMLIMIT` 按 `MemTotal/64` 夹在 64–192MB（`bridge/bridge.go:tuneRuntime`）。
-- 未验证：吞吐/PSS/耗电对比基准（需要真机 `dumpsys meminfo` / `iperf3` 实测，本环境无设备）。
+- 真机验证（2026-12-19）：默认订阅连接后 `ip addr show tun0` 为 `mtu 1500`；把运行配置临时换成含 `tun: { mtu: 1400 }` 的单节点 YAML 后重连，`tun0` 变为 `mtu 1400` 且日志输出 `[TUN] 按配置 tun.mtu=1400 生效`；随后断开、删除临时配置并重连，自动从保险库物化原订阅，`tun0` 恢复 `mtu 1500`。
+- 未验证：吞吐/PSS/耗电对比基准（需要真机 `dumpsys meminfo` / `iperf3` 实测）。
 
 ## M4.3 FakeIP 持久化与控制面收敛
 
@@ -38,3 +41,13 @@
 - `go mod why -m golang.zx2c4.com/wintun`：`bridge → internal/outbound → golang.zx2c4.com/wireguard/device → golang.zx2c4.com/wireguard/tun → golang.zx2c4.com/wintun`。
 - `GOOS=android GOARCH=arm64 go list -deps .` 结果不含 `golang.zx2c4.com/wintun`（仅 Windows 文件 `tun_windows.go` 引用），Android 产物无该代码。
 - 无法在不 fork/替换 `golang.zx2c4.com/wireguard` 模块的情况下把它从 `go.mod/go.sum` 模块图中移除（Go 1.17+ 要求主模块记录所有平台的可导入包提供者）；当前代价仅为两个模块各 2 行 `go.sum` 哈希，保留即可。
+
+## 真机烟测记录（2026-12-19，M600 Pro / Android 11 / arm64，debug 包）
+
+- M4.3：日志页出现 `控制面 API 未启用（DisableAPI），external-controller 不监听`；`/proc/net/tcp` 无 9090（0x2382）监听项。
+- 冷启动 → 密文订阅物化：断开状态删除 `files/config.yaml` 后重连，`ensureConfig` 从 vault 重新物化原订阅（33600 字节，64 节点），无需手动操作。
+- 节点切换：在节点页选中 `🇸🇬新加坡 | 高速专线-hy2`，概览立即切换出口（77ms，出口 IP 变为节点侧地址）并完成出口画像。
+- 测速：在节点页点测速，63 项约 25s 内全部出结果；本机所在 Wi-Fi 下 AWS 日本 01–10 全部成功且 79–93ms，hy2 新加坡 73–100ms，台湾 92–391ms；美国圣何塞/洛杉矶部分节点 TCP 预检 1s 超时，Cloudflare 前置域名（unamecf*/downloadcfpro*）出现 `connection reset by peer` / TLS 握手超时，日志有逐条失败原因（属当前网络环境，非测速逻辑卡死）。
+- 换网：关闭 Wi-Fi 后概览显示“网络断开，等待重连…”且 VPN 不崩溃；4s 后 Wi-Fi 恢复，日志出现 `[TUN] 换网：已断开 8 条挂在旧网络上的连接，等待应用重拨` 与 `[TUN] 换网：已重置 64 个带持久连接的出站`，出口 IP 与连接状态自动恢复（本次连接计时未中断）。测试机无 SIM（`gsm.sim.state=ABSENT`），Wi-Fi↔蜂窝切换未实测。
+- 断开：tun0 消失，`files/config.yaml` 被删除；logcat 近 2 万行中未出现订阅链接 token，订阅 URL 日志已脱敏。
+- 已知观察项（未处理）：冷启动健康检查期间偶发 2 条 `[DNS]  解析失败(0ms): lookup : no such host`（空主机名解析请求，来源未定位）；`进程反查回调已注册` 日志在连接时打印两次（`bridgeInit()` 有多个调用点，SetProcLookup 幂等，仅重复日志与清空一次缓存）。

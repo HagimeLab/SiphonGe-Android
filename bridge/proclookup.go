@@ -3,8 +3,10 @@
 package bridge
 
 import (
+	"log"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/HagimeLab/SiphonGe/internal/procinfo"
@@ -42,6 +44,7 @@ var (
 	procLookup  ProcLookup
 	procCacheMu sync.Mutex
 	procCache   = make(map[procCacheKey]procCacheEnt, 256)
+	procHitOnce atomic.Bool // 首次成功反查到包名时打一条日志，便于真机确认按应用分流链路生效
 )
 
 // SetProcLookup 注册/撤销 Android 进程反查实现（nil 表示撤销）。
@@ -57,9 +60,12 @@ func SetProcLookup(p ProcLookup) {
 	procCache = make(map[procCacheKey]procCacheEnt, 256)
 	procCacheMu.Unlock()
 	if p == nil {
+		log.Printf("[按应用] 进程反查已撤销，按应用规则不再命中")
 		procinfo.SetConnLookup(nil)
 		return
 	}
+	log.Printf("[按应用] 进程反查回调已注册，PROCESS-NAME/PROCESS-PATH 规则可按 uid 命中")
+	procHitOnce.Store(false)
 	procinfo.SetConnLookup(lookupProc)
 }
 
@@ -81,6 +87,9 @@ func lookupProc(network string, src, dst netip.AddrPort) (string, bool) {
 		uid := p.OwnerUID(key.udp, src.Addr().Unmap().String(), int32(src.Port()), dst.Addr().Unmap().String(), int32(dst.Port()))
 		if uid >= 0 {
 			pkg = p.PackageName(uid)
+		}
+		if pkg != "" && procHitOnce.CompareAndSwap(false, true) {
+			log.Printf("[按应用] 进程反查生效：首次命中 uid=%d → %s（%s %s → %s）", uid, pkg, network, src, dst)
 		}
 	}
 
