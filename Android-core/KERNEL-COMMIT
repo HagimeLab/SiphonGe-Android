@@ -1,4 +1,8 @@
-source=D:\desktop\代理组件\SiphonGe\SiphonGe-core
+# 上游内核来源标识（不写本机绝对路径）
+upstream=HagimeLab/SiphonGe/SiphonGe-core
 commit=15971ef
 dirty=False
 synced_at=2026-12-12 21:18:33
+# 自 2026-12-12 起 Android 端已在 Android-core/ 内独立迭代（sing-quic、splice、BUG-13 等），
+# 不再与上游逐提交对齐；mode=diverged 表示本目录已分叉。
+mode=diverged

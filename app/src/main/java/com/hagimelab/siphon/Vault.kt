@@ -29,17 +29,23 @@ object Vault {
     private const val IV_LEN = 12
     private const val TAG_BITS = 128
 
-    private fun isMagic(blob: ByteArray): Boolean {
-        if (blob.size < MAGIC.size + IV_LEN + TAG_BITS / 8) return false
+    private const val MIN_BLOB_LEN = 4 + IV_LEN + TAG_BITS / 8
+
+    /** 是否以密文魔数开头（不检查长度）。 */
+    private fun hasMagicPrefix(blob: ByteArray): Boolean {
+        if (blob.size < MAGIC.size) return false
         for (i in MAGIC.indices) if (blob[i] != MAGIC[i]) return false
         return true
     }
+
+    private fun isMagic(blob: ByteArray): Boolean =
+        blob.size >= MIN_BLOB_LEN && hasMagicPrefix(blob)
 
     /** 文件是否已经是保险库密文格式。 */
     fun isEncrypted(file: File): Boolean = runCatching {
         file.inputStream().use { ins ->
             val head = ByteArray(MAGIC.size)
-            ins.read(head) == MAGIC.size && head.contentEquals(MAGIC)
+            ins.read(head) == MAGIC.size && hasMagicPrefix(head)
         }
     }.getOrDefault(false)
 
@@ -97,7 +103,13 @@ object Vault {
     /** 读明文内容：密文自动解密；旧版本遗留的明文文件原样返回（调用方随后可迁移加密）。 */
     fun readDecrypted(file: File): ByteArray {
         val raw = file.readBytes()
-        return if (isMagic(raw)) decrypt(raw) else raw
+        if (isMagic(raw)) return decrypt(raw)
+        if (hasMagicPrefix(raw)) {
+            // 以密文魔数开头但长度不足：说明密文被截断/损坏，不能静默当明文返回
+            Log.w(TAG, "保险库密文损坏：文件长度=${raw.size}，最小应为 $MIN_BLOB_LEN")
+            throw IllegalStateException("保险库密文损坏，请重新导入订阅")
+        }
+        return raw
     }
 
     }

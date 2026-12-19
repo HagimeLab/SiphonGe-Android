@@ -12,22 +12,29 @@ SiphonGe-Android/
 │   ├── bridge.go                Init/Start/ReplaceFD/ResetNetwork/Stop/ImportConfig/ProxiesJSON/SelectProxy/TestGroupDelay
 │   └── go.mod
 ├── app/
-│   ├── build.gradle.kts
-│   └── src/main/
-│       ├── AndroidManifest.xml
-│       ├── java/com/hagimelab/siphon/
-│       │   ├── MainActivity.kt         VpnService 授权、通知权限、FLAG_SECURE 与首屏装配
-│       │   ├── SiphonApp.kt            四页控制台（概览 / 节点 / 日志 / 设置 + 浮动 TabBar）
-│       │   ├── Theme.kt                手绘贴纸设计 token（奶油纸 / 墨色描边 / 粉与琥珀点缀）
-│       │   ├── SiphonVpnService.kt     VpnService 壳：意图驱动启停收敛、健康探活与切网热替换
-│       │   ├── SubscriptionStore.kt    多订阅档案（密文落盘、探测/激活/刷新）
-│       │   ├── Vault.kt                Android Keystore AES-256-GCM 订阅保险库
-│       │   ├── RuntimeConfig.kt        运行时明文 config.yaml 生命周期（运行期生成、断开即清理）
-│       │   └── FriendlyError.kt        底层异常 → 中文语义错误映射
-│       └── res/
+│   ├── build.gradle.kts         版本号唯一来源（versionName；BuildConfig / ldflags 均取自这里）
+│   └── src/
+│       ├── main/
+│       │   ├── AndroidManifest.xml
+│       │   ├── java/com/hagimelab/siphon/
+│       │   │   ├── MainActivity.kt         VpnService 授权、通知权限、FLAG_SECURE 与首屏装配
+│       │   │   ├── SiphonApp.kt            四页控制台（概览 / 节点 / 日志 / 设置 + 浮动 TabBar）
+│       │   │   ├── Theme.kt                手绘贴纸设计 token（奶油纸 / 墨色描边 / 粉与琥珀点缀）
+│       │   │   ├── SiphonVpnService.kt     VpnService 壳：意图驱动启停收敛、健康探活与切网热替换
+│       │   │   ├── SubscriptionStore.kt    多订阅档案（密文落盘、探测/激活/刷新）
+│       │   │   ├── Vault.kt                Android Keystore AES-256-GCM 订阅保险库
+│       │   │   ├── RuntimeConfig.kt        运行时明文 config.yaml 生命周期（运行期生成、断开即清理）
+│       │   │   ├── EgressProbe.kt          出口画像探测（出口 IP / 地区 / 纯净度）
+│       │   │   ├── LogRedact.kt            日志脱敏（订阅 URL 只留 scheme://host 与长度）
+│       │   │   └── FriendlyError.kt        底层异常 → 中文语义错误映射
+│       │   └── res/
+│       └── test/java/com/hagimelab/siphon/ JVM 单测（LogRedactTest / FriendlyErrorTest）
 ├── build/
 │   ├── build-bridge.ps1         Windows 生成 app/libs/bridge.aar
 │   └── build-bridge.sh          Linux/macOS 生成 app/libs/bridge.aar
+├── gradle/wrapper/              Gradle 8.9 Wrapper（gradlew / gradlew.bat）
+├── gradlew / gradlew.bat
+├── LICENSE                      GPL-3.0（与 Android-core/LICENSE 一致）
 ├── settings.gradle.kts
 └── gradle.properties
 ```
@@ -43,28 +50,42 @@ SiphonGe-Android/
 ### Windows (PowerShell)
 
 ```powershell
-$env:JAVA_HOME = "D:\toolchains\jdk\jdk-17.0.21.1+2"
+$env:JAVA_HOME = "<JDK17 安装目录>"
 $env:ANDROID_HOME = "$env:LOCALAPPDATA\Android\Sdk"
+$env:ANDROID_NDK_HOME = "$env:LOCALAPPDATA\Android\Sdk\ndk\<版本>"
 .\build\build-bridge.ps1
-gradle --no-daemon assembleDebug
+.\gradlew.bat --no-daemon assembleDebug
 adb install -r app\build\outputs\apk\debug\app-debug.apk
 ```
 
 ### Linux / macOS
 
 ```bash
+export JAVA_HOME=<JDK17 安装目录>
+export ANDROID_NDK_HOME=<NDK 目录>
 chmod +x build/build-bridge.sh
 ./build/build-bridge.sh
-gradle wrapper --gradle-version 8.9
-./gradlew assembleDebug
+./gradlew --no-daemon assembleDebug
 ```
 
 生成的安装包位于 `app/build/outputs/apk/debug/app-debug.apk`，可通过 `adb install -r app/build/outputs/apk/debug/app-debug.apk` 安装到手机。
 
+单元测试：
+
+```bash
+./gradlew :app:testDebugUnitTest          # Kotlin 侧 JVM 单测
+cd Android-core && go test ./...          # Go 内核单测
+```
+
+### 版本号与构建变量
+
+- 版本号只在 `app/build.gradle.kts` 的 `versionName` 维护一处：界面/UA 通过 `BuildConfig.VERSION_NAME` 读取，桥接层 `Version()` 由 `build-bridge` 脚本用 `-ldflags -X=.../bridge.buildVersion=<version>-core` 注入（裸跑 Go 时为 `dev`）。
+- 两个 `build-bridge` 脚本默认只编 `android/arm64`；需要多 ABI 时设 `TARGET_ABIS=android/arm64,android/amd64`。
+
 ### 已知坑
 
-- 工程路径含中文时 AGP 会报 `non-ASCII characters`，`gradle.properties` 里已加 `android.overridePathCheck=true`。
-- `gomobile bind` 必须在 `bridge` 目录内执行，且依赖 `GOSUMDB=off`、`GOFLAGS=-mod=mod`、`JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8`（javac 默认按 GBK 读源码，中文注释会报 illegal character）。
+- 工程路径含中文时 AGP 会报 `non-ASCII characters`，`gradle.properties` 里已加 `android.overridePathCheck=true`。另：`testDebugUnitTest` 在中文路径下还会因 Gradle worker classpath argfile（UTF-8 写入 / JDK 17 按 GBK 读）报 `ClassNotFoundException`，把工程放在纯英文路径、或用目录联接（`mklink /J D:\siphon-ge <工程目录>`）后在该路径跑测试即可。
+- `gomobile bind` 必须在 `bridge` 目录内执行，且依赖 `GOSUMDB=off`、`GOFLAGS=-mod=mod`、`JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8`（javac 默认按 GBK 读源码，中文注释会报 illegal character）。脚本已默认设置这些变量；需要严格校验依赖校验和时在环境里设 `SIPHON_STRICT_SUMDB=1`。
 - `app/libs/*.aar` 不入库，首次克隆后必须先跑一遍 `build-bridge.ps1`，否则 `assembleDebug` 会因为找不到 `bridge` 包失败。
 - 配置里不写 `dns:` 段时，内核的默认上游是 `tunnel://` + 系统 DNS + 两个 IP-DoH（`https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`）并发竞速（`opts.DefaultDNS` 由壳注入），全部失败再退回明文 UDP `223.5.5.5 / 119.29.29.29` 兜底。只剩 `tunnel://` 一条时，节点不可用会让整机解析全挂，表现为"开关亮着、流量恒为 0"。
 

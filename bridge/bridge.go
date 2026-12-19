@@ -125,8 +125,13 @@ func tuneRuntime() {
 	})
 }
 
+// buildVersion 由 build/build-bridge.{sh,ps1} 通过
+// -ldflags "-X=github.com/HagimeLab/SiphonGe/bridge.buildVersion=<version>-core" 注入；
+// 裸跑 go test/build 时保留 dev 兜底值。
+var buildVersion = "dev"
+
 // Version 供 UI 显示桥接层版本。
-func Version() string { return "0.6.2-core" }
+func Version() string { return buildVersion }
 
 // Init 注册 fd 保护回调与上游 DNS。可重复调用（换网后 DNS 会变）。
 func Init(p Protector, dnsUpstream string) {
@@ -901,7 +906,7 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 		return "{}"
 	}
 	if targetURL == "" {
-		targetURL = "http://cp.cloudflare.com/generate_204"
+		targetURL = "https://cp.cloudflare.com/generate_204"
 	}
 	if timeoutMs <= 0 {
 		timeoutMs = 5000
@@ -979,7 +984,7 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 		return -4
 	}
 	if targetURL == "" {
-		targetURL = "http://cp.cloudflare.com/generate_204"
+		targetURL = "https://cp.cloudflare.com/generate_204"
 	}
 	if timeoutMs <= 0 {
 		timeoutMs = 5000

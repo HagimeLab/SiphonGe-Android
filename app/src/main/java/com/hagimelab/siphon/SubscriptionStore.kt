@@ -71,7 +71,8 @@ object SubscriptionStore {
     private const val DIR = "subscriptions"
     private const val INDEX = "index.json"
     private const val KEY_ACTIVE = "active_subscription"
-    private const val DEFAULT_UA = "SiphonGe/0.6.2 (Android)"
+    // 版本号统一来源：app/build.gradle.kts 的 versionName（经 BuildConfig 注入）
+    private val DEFAULT_UA = "SiphonGe/${BuildConfig.VERSION_NAME} (Android)"
 
     private fun dir(ctx: Context): File = File(ctx.filesDir, DIR).apply { if (!exists()) mkdirs() }
 

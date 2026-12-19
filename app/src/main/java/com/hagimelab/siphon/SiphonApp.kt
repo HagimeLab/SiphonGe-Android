@@ -3502,7 +3502,7 @@ private fun PrivacyOverlay(onDismiss: () -> Unit) {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("生效版本：v0.6.2（2026-12-17）", style = metaStyle(Text3))
+                    Text("生效版本：v${BuildConfig.VERSION_NAME}（2026-12-17）", style = metaStyle(Text3))
                     Text("SiphonGe 是一款本地运行的个人代理客户端。我们不设账号体系，不收集、不上传、不共享你的浏览记录、代理流量内容、通讯录、位置或设备标识。", style = bodyStyle(Text2))
 
                     Text("1. 本地存储与加密", style = bodyMedium(TextMain))
@@ -4884,7 +4884,7 @@ private fun ImportSheet(
                         FormField(
                             label = "User Agent",
                             value = ua,
-                            placeholder = "选填，默认 SiphonGe/0.6.2 (Android)",
+                            placeholder = "选填，默认 SiphonGe/${BuildConfig.VERSION_NAME} (Android)",
                             required = false,
                             enabled = !busy && !done,
                             onValueChange = { ua = it },
@@ -5222,14 +5222,14 @@ private fun KindTabs(kind: String, enabled: Boolean, onSelect: (String) -> Unit)
 /** 订阅二维码识别：机场的二维码常写成 clash://install-config?url=… 的协议形式，这里把真正的订阅地址剥出来。 */
 private fun extractSubUrl(raw: String): String? {
     val t = raw.trim()
-    if (t.startsWith("http://") || t.startsWith("https://")) return t
+    if (t.startsWith("http://", ignoreCase = true) || t.startsWith("https://", ignoreCase = true)) return t
     val q = t.substringAfter('?', "")
     if (q.isEmpty() || q == t) return null
     for (kv in q.split('&')) {
         val k = kv.substringBefore('=')
         if (!k.equals("url", ignoreCase = true)) continue
         val v = kv.substringAfter('=', "")
-        if (!v.startsWith("http")) continue
+        if (!v.startsWith("http", ignoreCase = true)) continue
         return runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
     }
     return null
