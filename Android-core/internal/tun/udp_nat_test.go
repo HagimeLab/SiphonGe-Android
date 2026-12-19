@@ -2,6 +2,7 @@ package tun
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/netip"
@@ -80,6 +81,39 @@ func TestBuildUDPReply(t *testing.T) {
 	ph[39] = protoUDP
 	if onesSum(ph[:], p6[40:]) != 0xffff {
 		t.Fatalf("IPv6 UDP 校验和不正确")
+	}
+
+	// 复用缓冲：同一块 scratch 连发两包后，第二包的 IP/UDP 校验和仍必须正确。
+	// 旧实现没清零校验和字段，第二包起把上一包的校验和又算进去，内核直接丢包——
+	// 表现就是 TUN 下每条 UDP 会话只有第一个回包能到应用（QUIC 握手卡死）。
+	shared := make([]byte, 1600)
+	_ = buildUDPReplyInto(shared, peer, app, 443, 50000, []byte("first-reply"))
+	p2 := buildUDPReplyInto(shared, peer, app, 443, 50000, make([]byte, 1280))
+	if p2 == nil {
+		t.Fatal("复用缓冲构造第二包失败")
+	}
+	if ipChecksum(p2[:20]) != 0 {
+		t.Fatalf("复用缓冲第二包 IPv4 头校验和不对: %#x", ipChecksum(p2[:20]))
+	}
+	var ph4 [12]byte
+	copy(ph4[0:4], p2[12:16])
+	copy(ph4[4:8], p2[16:20])
+	ph4[9] = protoUDP
+	ph4[10], ph4[11] = byte((len(p2)-20)>>8), byte(len(p2)-20)
+	if onesSum(ph4[:], p2[20:]) != 0xffff {
+		t.Fatal("复用缓冲第二包 IPv4 UDP 校验和不对")
+	}
+	p2v6 := buildUDPReplyInto(shared, netip.MustParseAddr("2001:db8::1"), netip.MustParseAddr("2001:db8::2"), 443, 50000, make([]byte, 1280))
+	if p2v6 == nil {
+		t.Fatal("复用缓冲构造 IPv6 第二包失败")
+	}
+	var ph6 [40]byte
+	copy(ph6[0:16], p2v6[8:24])
+	copy(ph6[16:32], p2v6[24:40])
+	binary.BigEndian.PutUint32(ph6[32:36], uint32(len(p2v6)-40))
+	ph6[39] = protoUDP
+	if onesSum(ph6[:], p2v6[40:]) != 0xffff {
+		t.Fatal("复用缓冲第二包 IPv6 UDP 校验和不对")
 	}
 
 	// 地址族不一致必须放弃

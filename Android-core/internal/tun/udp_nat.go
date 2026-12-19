@@ -151,12 +151,26 @@ func buildUDPReplyInto(dst []byte, srcIP, dstIP netip.Addr, sport, dport uint16,
 		s4, d4 := srcIP.As4(), dstIP.As4()
 		copy(pkt[12:16], s4[:])
 		copy(pkt[16:20], d4[:])
+		// 复用缓冲里残留着上一包的校验和，必须先清零再算，否则从第二包起
+		// IP 校验和永远错，内核会无声丢掉之后的所有回包（表现为“只有首个 UDP 包能通”）。
+		pkt[10], pkt[11] = 0, 0
 		binary.BigEndian.PutUint16(pkt[10:12], ipChecksum(pkt[:20]))
 		binary.BigEndian.PutUint16(pkt[20:22], sport)
 		binary.BigEndian.PutUint16(pkt[22:24], dport)
 		binary.BigEndian.PutUint16(pkt[24:26], uint16(ul))
+		pkt[26], pkt[27] = 0, 0
 		copy(pkt[28:], payload)
-		// IPv4 的 UDP 校验和置 0 是合法的（表示不校验），省掉一次全包求和。
+		// UDP 校验和按 RFC 768 计算（0 表示不校验，但部分内核/中间层会直接丢弃 0 校验和）。
+		var ph4 [12]byte
+		copy(ph4[0:4], s4[:])
+		copy(ph4[4:8], d4[:])
+		ph4[9] = protoUDP
+		binary.BigEndian.PutUint16(ph4[10:12], uint16(ul))
+		cs := ^onesSum(ph4[:], pkt[20:28], payload)
+		if cs == 0 {
+			cs = 0xffff
+		}
+		binary.BigEndian.PutUint16(pkt[26:28], cs)
 		return pkt
 	}
 	if srcIP.Is6() && dstIP.Is6() {
@@ -174,6 +188,7 @@ func buildUDPReplyInto(dst []byte, srcIP, dstIP netip.Addr, sport, dport uint16,
 		binary.BigEndian.PutUint16(pkt[40:42], sport)
 		binary.BigEndian.PutUint16(pkt[42:44], dport)
 		binary.BigEndian.PutUint16(pkt[44:46], uint16(ul))
+		pkt[46], pkt[47] = 0, 0
 		copy(pkt[48:], payload)
 		// IPv6 必须带校验和：伪头部 = src(16) + dst(16) + len(4) + 0(3) + next(1)
 		var ph [40]byte
@@ -482,7 +497,10 @@ func (s *natSess) sniffQUIC(dst netip.AddrPort, nt *natTarget, payload []byte, f
 		return
 	}
 	nt.host = r.Host
-	nt.byHost = fakeHost != "" || sn.Override("quic", r.Host)
+	// 真 IP 进来的会话保持按原始 IP 拨号：中途把目标改成域名会让同一条 NAT 会话
+	// 在不同 VLESS flow 之间切换（首包按 IP、后续包按域名），服务端无法归并。
+	// 只有 fake-ip 目标必须走域名（假 IP 拨不出去）。
+	nt.byHost = fakeHost != ""
 	if t.cfg.Verbose {
 		tag := quicVersionLabel(r.QUICVersion)
 		if r.Reassembled {
