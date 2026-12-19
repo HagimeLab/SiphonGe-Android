@@ -71,6 +71,48 @@ func TestURLTestToleranceDoesNotFlap(t *testing.T) {
 	}
 }
 
+// 回归：同档次节点（80~120ms）来回跳会让出口 IP 变化，
+// YouTube/Google 会判定「会话 IP 不一致」并回"异常流量 / 视频无法播放"。
+// 迟滞必须挡住同档抖动，但当前节点挂掉或明显更慢时仍要切。
+func TestURLTestStickyAmongSimilarNodes(t *testing.T) {
+	g := &Group{Name: "auto", Type: "url-test", Members: []string{"A", "B", "C"}}
+	r, s := testRouter(g)
+	mark(r, "A", 88, true)
+	mark(r, "B", 90, true)
+	mark(r, "C", 92, true)
+	r.applyHealth(s)
+	if g.Pick() != "A" {
+		t.Fatalf("首轮应选 A，实际 %s", g.Pick())
+	}
+	// 抖动：A 120 / B 88，差值在「快一倍」以内 → 不该跳
+	mark(r, "A", 120, true)
+	mark(r, "B", 88, true)
+	r.applyHealth(s)
+	if g.Pick() != "A" {
+		t.Fatalf("同档次节点抖动不该切换，实际 %s", g.Pick())
+	}
+	// 超过 50ms 迟滞但没到「快一倍」：120 vs 70 → 仍不跳
+	mark(r, "A", 120, true)
+	mark(r, "B", 70, true)
+	r.applyHealth(s)
+	if g.Pick() != "A" {
+		t.Fatalf("未明显更快（120 vs 70）不应切换，实际 %s", g.Pick())
+	}
+	// A 挂掉 → 立刻切到最快的 B
+	mark(r, "A", 0, false)
+	r.applyHealth(s)
+	if g.Pick() != "B" {
+		t.Fatalf("当前节点挂掉应切到 B，实际 %s", g.Pick())
+	}
+	// 复活后 A 明显更快（40 vs 300）→ 切回 A
+	mark(r, "A", 40, true)
+	mark(r, "B", 300, true)
+	r.applyHealth(s)
+	if g.Pick() != "A" {
+		t.Fatalf("A 明显更快应切回，实际 %s", g.Pick())
+	}
+}
+
 func TestFallbackKeepsMemberOrder(t *testing.T) {
 	g := &Group{Name: "fb", Type: "fallback", Members: []string{"A", "B", "C"}}
 	r, s := testRouter(g)

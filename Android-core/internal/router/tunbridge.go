@@ -177,9 +177,13 @@ func (b *TUNBridge) DialTCP(ctx context.Context, src, dst netip.AddrPort, host s
 		return nil, nil, fmt.Errorf("没有可用出站")
 	}
 	conn, err := ls.OB.Dial(ctx, "tcp", targetOf(dst, host, byHost))
-	if err != nil {
+	if err != nil || conn == nil {
+		tag := ls.OB.Tag()
+		if err == nil {
+			err = fmt.Errorf("出站返回空连接")
+		}
 		ls.Release()
-		return nil, nil, fmt.Errorf("%s: %w", ls.OB.Tag(), err)
+		return nil, nil, fmt.Errorf("%s: %w", tag, err)
 	}
 	tc := track.Default().Add(track.Meta{
 		Network:  "tcp",

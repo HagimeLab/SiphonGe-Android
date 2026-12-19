@@ -626,14 +626,36 @@ func (r *Router) applyHealth(s *Snapshot) {
 			}
 			sort.SliceStable(alive, func(i, j int) bool { return delayOf(g, alive[i]) < delayOf(g, alive[j]) })
 			best := alive[0]
-			// 迟滞：当前那个没比最优慢出 tolerance，就不抖。
 			cur := g.Pick()
 			tol := defaultTolerance
 			if g.Tolerance > 0 {
 				tol = time.Duration(g.Tolerance) * time.Millisecond
 			}
-			if cur != "" && cur != best && delayOf(g, cur) <= delayOf(g, best)+tol {
-				best = cur
+			if cur != "" && cur != best {
+				curAlive := false
+				for _, m := range alive {
+					if m == cur {
+						curAlive = true
+						break
+					}
+				}
+				// 粘性：只要当前节点还活着，就要求新节点"明显更快"才切换 ——
+				// 差值既要超出迟滞 tolerance，又要至少快一倍（best + max(tol, best)）。
+				// 起因：64 个节点延迟都在 80~120ms 时 50ms 迟滞挡不住抖动，
+				// url-test 每轮健康检查都可能换节点（新加坡2↔新加坡4…），
+				// 出口 IP 跟着变 → YouTube/Google 判定会话 IP 不一致，直接回
+				// "异常流量 / 视频无法播放"（实测 146.235.17.47 ≠ 13.197.74.146）。
+				if curAlive {
+					bestD := delayOf(g, best)
+					curD := delayOf(g, cur)
+					margin := tol
+					if bestD > margin {
+						margin = bestD
+					}
+					if curD <= bestD+margin {
+						best = cur
+					}
+				}
 			}
 			g.setAuto(best)
 
