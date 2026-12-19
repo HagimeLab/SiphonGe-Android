@@ -8,17 +8,23 @@ Android 客户端：`VpnService` 壳 + `gomobile` 桥接 + Jetpack Compose 界�
 ```
 SiphonGe-Android/
 ├── Android-core/                Android Go 内核（internal/core 为 CLI 与移动端共用入口）
-├── bridge/                      gomobile bind 入口（replace 到 ../Android-core）
-│   ├── bridge.go                Init/Start/ReplaceFD/ResetNetwork/Stop/ImportConfig/ProxiesJSON/SelectProxy/TestGroupDelay
+├── bridge/                      gomobile bind 入口（replace 到 ../Android-core，同包多文件）
+│   ├── bridge.go                包说明 + 共享状态（锁/实例/Protector/samePath/tuneRuntime/Version）
+│   ├── lifecycle.go             Init/AttachFD/Start/ReplaceFD/ResetNetwork/Stop/IsRunning/LastError/UpstreamDNS
+│   ├── config.go                ReloadConfig/ImportConfig/ConfigSummary/TunPackages
+│   ├── nodes.go                 ProxiesJSON/SelectProxy/Mode/SetMode
+│   ├── speedtest.go             Begin/End/CancelSpeedTest、precheck/measureDelayNamed、TestGroupDelay/TestNodeDelay/FailoverGroup
+│   ├── probe.go                 ProbeHealth/EgressJSON/egressGet/lookupEgress
+│   ├── stats.go                 TrafficJSON/LogsJSON
 │   └── go.mod
 ├── app/
 │   ├── build.gradle.kts         版本号唯一来源（versionName；BuildConfig / ldflags 均取自这里）
+│   ├── proguard-rules.pro       release 混淆预留规则（当前未启用 minify）
 │   └── src/
 │       ├── main/
 │       │   ├── AndroidManifest.xml
 │       │   ├── java/com/hagimelab/siphon/
 │       │   │   ├── MainActivity.kt         VpnService 授权、通知权限、FLAG_SECURE 与首屏装配
-│       │   │   ├── SiphonApp.kt            四页控制台（概览 / 节点 / 日志 / 设置 + 浮动 TabBar）
 │       │   │   ├── Theme.kt                手绘贴纸设计 token（奶油纸 / 墨色描边 / 粉与琥珀点缀）
 │       │   │   ├── SiphonVpnService.kt     VpnService 壳：意图驱动启停收敛、健康探活与切网热替换
 │       │   │   ├── SubscriptionStore.kt    多订阅档案（密文落盘、探测/激活/刷新）
@@ -26,15 +32,32 @@ SiphonGe-Android/
 │       │   │   ├── RuntimeConfig.kt        运行时明文 config.yaml 生命周期（运行期生成、断开即清理）
 │       │   │   ├── EgressProbe.kt          出口画像探测（出口 IP / 地区 / 纯净度）
 │       │   │   ├── LogRedact.kt            日志脱敏（订阅 URL 只留 scheme://host 与长度）
-│       │   │   └── FriendlyError.kt        底层异常 → 中文语义错误映射
+│       │   │   ├── FriendlyError.kt        底层异常 → 中文语义错误映射
+│       │   │   └── ui/                     Compose 界面（同 package，按职责拆分）
+│       │   │       ├── SiphonApp.kt            顶层入口/导航/TabBar 宿主与全局状态
+│       │   │       ├── Models.kt               UI 数据模型、常量与解析/格式化工具
+│       │   │       ├── MotionComponents.kt     Modifier、图标、动效与贴纸组件
+│       │   │       ├── CommonComponents.kt     通用按钮/胶囊/输入框/空态等
+│       │   │       ├── Charts.kt               吞吐曲线、开关与模式分段
+│       │   │       ├── Overlays.kt             DockTabBar、Toast、测速报告、滑动确认/确认弹窗
+│       │   │       ├── HomeScreen.kt           概览页（HeroCard/EgressBlock/ConfigPanel 等）
+│       │   │       ├── NodesScreen.kt          节点行、节点选择面板、订阅面板
+│       │   │       ├── LogsScreen.kt           日志页
+│       │   │       ├── SettingsScreen.kt       设置页与隐私政策浮层
+│       │   │       ├── ImportDialogs.kt        导入浮层与表单控件
+│       │   │       └── QrScanSheet.kt          ZXing 扫码导入
 │       │   └── res/
 │       └── test/java/com/hagimelab/siphon/ JVM 单测（LogRedactTest / FriendlyErrorTest）
+├── docs/                        设计与问题记录
 ├── build/
 │   ├── build-bridge.ps1         Windows 生成 app/libs/bridge.aar
 │   └── build-bridge.sh          Linux/macOS 生成 app/libs/bridge.aar
 ├── gradle/wrapper/              Gradle 8.9 Wrapper（gradlew / gradlew.bat）
 ├── gradlew / gradlew.bat
+├── .github/workflows/ci.yml     Go vet/test + Android 构建与单测
 ├── LICENSE                      GPL-3.0（与 Android-core/LICENSE 一致）
+├── NOTICE.md                    第三方代码声明
+├── PRIVACY.md                   隐私政策
 ├── settings.gradle.kts
 └── gradle.properties
 ```
@@ -94,7 +117,7 @@ cd Android-core && go test ./...          # Go 内核单测
 纸白贴纸风格：`#F7F2E8` 奶油纸画布、`#FFFDF8` 卡片、`#1B1A18` 墨色粗描边与硬阴影、`#F3A9AD` 粉与 `#F2B84B` 琥珀点缀；语义色只做小面积表意，且保证 4.5:1 对比度。
 
 - 概览：路由标记 + 词标的顶栏 → 连接仪表卡（状态点 + 青柠开关、出口节点、延迟、最近 20 秒吞吐曲线与当前下行速率、下载/上传/连接数三列）→ 规则/全局/直连三档分段（墨色滑块 + 持久化）→ 运行配置面板（节点/分组/规则三列统计、上游 DNS 与 FakeIP）→ 横向快速切换节点卡片（选中卡片为墨色填充，末尾露出下一张卡片提示可滑动）。
-- 节点：分组胶囊筛选 + 搜索框（节点多时出现）+ 列表行；选中行墨色填充并带对勾，行间发丝线分隔；测速时行内显示脉冲“测速中”。
+- 节点：搜索框 + 分组胶囊筛选 + 列表行；选中行墨色填充并带对勾，行间发丝线分隔；测速时行内显示脉冲“测速中”。
 - 日志：级别筛选胶囊、最新在上、本地时区时间、一键复制；每条日志独立圆角卡片。
 - 设置：分「配置 / 连接 / 关于」三组卡片，含订阅更新、配置热重载、DNS 复制、重绑、滑动确认断开与版本信息。
 - 底部为停靠式 TabBar（非悬浮），选中项为滑动的墨色填充胶囊，内容区与导航互不遮挡。
