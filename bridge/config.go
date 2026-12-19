@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/HagimeLab/SiphonGe/internal/config"
 	"github.com/HagimeLab/SiphonGe/internal/netx"
 	"github.com/HagimeLab/SiphonGe/internal/sub"
 	"io"
@@ -149,4 +150,16 @@ func TunPackages(cfgPath string) string {
 	}
 	b, _ := json.Marshal(res)
 	return string(b)
+}
+
+// TunMTU 返回配置里 tun.mtu 的生效值（未配置或非法时为 1500），
+// 供 VpnService.Builder.setMtu() 与内核 MTU 保持一致（M4.2）。
+func TunMTU(cfgPath string) int32 {
+	cfg, err := sub.Load(context.Background(), cfgPath)
+	if err == nil && cfg != nil {
+		if mtu, present, valid := config.TunMTU(cfg); present && valid {
+			return int32(mtu)
+		}
+	}
+	return config.DefaultTunMTU
 }

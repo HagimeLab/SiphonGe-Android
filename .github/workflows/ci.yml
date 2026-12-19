@@ -49,9 +49,14 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
-      - uses: android-actions/setup-android@v3
       - name: Install Android SDK & NDK
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
+        run: |
+          # 直接用 runner 预装的 SDK 与 sdkmanager（android-actions/setup-android@v3
+          # 在新版 cmdline-tools 上跑 --licenses 会进入交互/崩溃，这里显式 yes 接受后安装）
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then SDKMANAGER="$(command -v sdkmanager)"; fi
+          yes | "$SDKMANAGER" --licenses > /dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
       - name: Install gomobile
         run: |
           go install golang.org/x/mobile/cmd/gomobile@latest
@@ -59,10 +64,9 @@ jobs:
           gomobile init
       - uses: gradle/actions/setup-gradle@v4
       - name: Build bridge.aar
-        env:
-          # app/libs/*.aar 不入库，先编出桥接产物
-          ANDROID_NDK_HOME: ${{ env.ANDROID_SDK_ROOT }}/ndk/27.2.12479018
+        # app/libs/*.aar 不入库，先编出桥接产物
         run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/27.2.12479018"
           chmod +x build/build-bridge.sh
           ./build/build-bridge.sh
       - name: Assemble debug & run unit tests

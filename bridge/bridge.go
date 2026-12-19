@@ -8,8 +8,6 @@
 package bridge
 
 import (
-	"crypto/rand"
-	"encoding/hex"
 	"fmt"
 	"github.com/HagimeLab/SiphonGe/internal/core"
 	"os"
@@ -18,15 +16,6 @@ import (
 	"strings"
 	"sync"
 )
-
-// randomSecret 给控制面生成一次性口令。UI 走桥接方法，不需要 REST。
-func randomSecret() string {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return ""
-	}
-	return hex.EncodeToString(b)
-}
 
 // Protector 由 Kotlin 侧实现，内部转 VpnService.protect(fd)。
 type Protector interface {

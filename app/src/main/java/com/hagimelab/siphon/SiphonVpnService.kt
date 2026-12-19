@@ -129,7 +129,6 @@ class SiphonVpnService : VpnService() {
         private const val DEFAULT_CONFIG = """mode: rule
 mixed-port: 7890
 allow-lan: false
-external-controller: 127.0.0.1:9090
 dns:
   enable: true
   enhanced-mode: fake-ip
@@ -216,12 +215,22 @@ rules:
         override fun protect(fd: Int): Boolean = this@SiphonVpnService.protect(fd)
     }
 
+    /** M4.1 规则级按应用分流：uid 反查 + 包名映射（首次使用时才建，避免服务创建时碰系统服务）。 */
+    private val procLookup by lazy { AppProcLookup(this) }
+
+    /** 初始化桥接层并注入进程反查实现（PROCESS-NAME / PROCESS-PATH 规则生效）。 */
+    private fun bridgeInit() {
+        Bridge.init(protector, upstreamDns())
+        runCatching { Bridge.setProcLookup(procLookup) }
+            .onFailure { Log.w(TAG, "setProcLookup failed: ${it.message}") }
+    }
+
     override fun onCreate() {
         super.onCreate()
         createChannel()
         // 首次 Bridge.init 会加载几十 MB 的 Go 内核 .so：绝不能在主线程做，否则用户点开开关的瞬间卡死。
         // 排进 worker 队列，天然先于任何 ACTION_START 的 reconcile 执行；startVpn 里还会再 init 一次兜底。
-        runCatching { worker.execute { runCatching { Bridge.init(protector, upstreamDns()) } } }
+        runCatching { worker.execute { runCatching { bridgeInit() } } }
         Log.i(TAG, "service onCreate")
     }
 
@@ -314,7 +323,7 @@ rules:
         Log.i(TAG, "startVpn: begin")
         VpnStateHolder.update { it.copy(connecting = true, message = "正在启动内核…", lastError = "") }
 
-        Bridge.init(protector, upstreamDns())
+        bridgeInit()
         val cfg = ensureConfig(filesDir)
         if (destroyed || !desired) {
             Log.i(TAG, "startVpn: cancelled before establish")
@@ -603,6 +612,7 @@ rules:
         healthExec.shutdownNow()
         statExec.shutdownNow()
         speedTestActive = false
+        runCatching { Bridge.setProcLookup(null) }
         runCatching { Bridge.stop() }
         running = false
         VpnStateHolder.resetRates()
@@ -629,9 +639,15 @@ rules:
     // ---------------- TUN & 换网 ----------------
 
     private fun establish(): ParcelFileDescriptor? {
+        // M4.2：TUN MTU 跟随配置 tun.mtu（未配置/非法时 1500），与内核 tun.Config.MTU 保持一致，
+        // 避免系统侧按 1500 收包而内核按别的 MTU 组装导致大包截断。
+        val cfgPath = configFile(filesDir).absolutePath
+        val mtu = runCatching { Bridge.tunMTU(cfgPath).toInt() }
+            .getOrDefault(1500)
+            .let { if (it in 576..9000) it else 1500 }
         val builder = Builder()
             .setSession("SiphonGe")
-            .setMtu(1500)
+            .setMtu(mtu)
             .addAddress("198.18.0.1", 16)
             // IPv6 也整段接进来：内核已支持 v6 转发，不加 v6 路由会让双栈流量绕过隧道
             .addAddress("fd00:1::1", 64)
@@ -751,7 +767,7 @@ private fun applyPerApp(builder: Builder) {
                             netSwitchTask?.cancel(false)
                             netSwitchTask = worker.schedule({
                                 if (!running || !desired || destroyed) return@schedule
-                                Bridge.init(protector, upstreamDns())
+                                bridgeInit()
                                 resetNetwork()
                             }, 200L, TimeUnit.MILLISECONDS)
                         }
@@ -770,7 +786,7 @@ private fun applyPerApp(builder: Builder) {
                 netSwitchTask = worker.schedule({
                     if (!running || !desired || destroyed) return@schedule
                     if (network != lastNetwork) return@schedule
-                    Bridge.init(protector, upstreamDns())
+                    bridgeInit()
                     if (name == null || name == oldIfName) {
                         resetNetwork()
                     } else {

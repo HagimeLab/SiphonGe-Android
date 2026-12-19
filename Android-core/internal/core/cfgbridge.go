@@ -38,7 +38,14 @@ func ResolveTunOverrides(cfg *config.Config, flagIPv6, flagFakeIP bool, flagFake
 }
 
 // ConfigAudit 列出“配置里写了、但当前内核不会照做”的字段。
+// apiEnabled 为 false（Options.DisableAPI）时不再对 external-controller 做开放面告警，
+// 因为控制面根本没启动。ConfigAudit 保留旧签名等价于 apiEnabled=true。
 func ConfigAudit(cfg *config.Config, o tunOverrides) []string {
+	return ConfigAuditWith(cfg, o, true)
+}
+
+// ConfigAuditWith 同 ConfigAudit，可指定本次启动是否启用 HTTP 控制面。
+func ConfigAuditWith(cfg *config.Config, o tunOverrides, apiEnabled bool) []string {
 	if cfg == nil {
 		return nil
 	}
@@ -66,8 +73,11 @@ func ConfigAudit(cfg *config.Config, o tunOverrides) []string {
 	if cfg.AllowLan && cfg.Secret == "" && len(cfg.Authentication) == 0 {
 		out = append(out, "allow-lan: true 且 secret / authentication 都为空：同网段任何人都能直接使用这个代理（开放代理），建议至少配置入站 authentication")
 	}
-	if publiclyBound(cfg.ExternalController) && cfg.Secret == "" {
+	if apiEnabled && publiclyBound(cfg.ExternalController) && cfg.Secret == "" {
 		out = append(out, fmt.Sprintf("external-controller: %s 监听在非回环地址且没有 secret：控制面 API 对同网段完全开放", cfg.ExternalController))
+	}
+	if !apiEnabled && strings.TrimSpace(cfg.ExternalController) != "" {
+		out = append(out, fmt.Sprintf("external-controller: %s 已配置但本次启动禁用了控制面（DisableAPI），不会监听", cfg.ExternalController))
 	}
 	return out
 }

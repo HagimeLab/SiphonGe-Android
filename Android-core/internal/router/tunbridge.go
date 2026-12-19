@@ -139,11 +139,9 @@ func (b *TUNBridge) route(src, dst netip.AddrPort, host, network string) (*outbo
 			a := src.Addr().As16()
 			c.SrcIP = a[:]
 		}
-		if network == "udp" {
-			if p, ok := procinfo.LookupUDP(src); ok {
-				c.Process = p
-			}
-		} else if p, ok := procinfo.LookupTCP(src); ok {
+		// 平台若注入了完整四元组反查（Android getConnectionOwnerUid），优先用它；
+		// 否则退回按源端点的 LookupTCP/LookupUDP。查不到不影响后续分流。
+		if p, ok := procinfo.LookupConn(network, src, dst); ok {
 			c.Process = p
 		}
 	}

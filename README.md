@@ -105,6 +105,12 @@ cd Android-core && go test ./...          # Go 内核单测
 - 版本号只在 `app/build.gradle.kts` 的 `versionName` 维护一处：界面/UA 通过 `BuildConfig.VERSION_NAME` 读取，桥接层 `Version()` 由 `build-bridge` 脚本用 `-ldflags -X=.../bridge.buildVersion=<version>-core` 注入（裸跑 Go 时为 `dev`）。
 - 两个 `build-bridge` 脚本默认只编 `android/arm64`；需要多 ABI 时设 `TARGET_ABIS=android/arm64,android/amd64`。
 
+### 内核运行时可调项
+
+- `tun.mtu`：TUN MTU（576–9000，默认 1500），内核 `tun.Config.MTU` 与 `VpnService.Builder.setMtu()` 共用同一值；显式命令行 `-tun-mtu` 优先于配置。其余 gVisor / TCP 参数见 [docs/m4-runtime-notes.md](docs/m4-runtime-notes.md)。
+- 控制面收敛：桥接层启动时置 `Options.DisableAPI=true`，Android 端不监听 `127.0.0.1:9090`（全部走 gomobile 进程内调用）。
+- 按应用规则：Android 10+ 通过 `ConnectivityManager.getConnectionOwnerUid` 注入 `procinfo.SetConnLookup`，`PROCESS-NAME` / `PROCESS-PATH` 在 TUN 全局路径生效；低版本或查询失败自动降级为“无进程信息”。
+
 ### 已知坑
 
 - 工程路径含中文时 AGP 会报 `non-ASCII characters`，`gradle.properties` 里已加 `android.overridePathCheck=true`。另：`testDebugUnitTest` 在中文路径下还会因 Gradle worker classpath argfile（UTF-8 写入 / JDK 17 按 GBK 读）报 `ClassNotFoundException`，把工程放在纯英文路径、或用目录联接（`mklink /J D:\siphon-ge <工程目录>`）后在该路径跑测试即可。
@@ -128,6 +134,7 @@ cd Android-core && go test ./...          # Go 内核单测
 ## 隐私与安全（v0.6.2）
 
 - 完整隐私政策与第三方 SDK 清单见 [PRIVACY.md](PRIVACY.md)，应用内「设置 → 关于 → 隐私政策」同步提供入口。
+- Android 端不启用 external-controller HTTP 控制面（`Options.DisableAPI=true`），不监听 9090 端口，所有控制操作经 gomobile 进程内调用。
 - 订阅文件与订阅链接使用 Android Keystore AES-256-GCM 加密落盘（`SPG1` 密文），旧版明文数据首次启动自动加密迁移；运行时 `config.yaml` 仅在隧道存活期间存在，断开即删。
 - 桥接层 `ImportConfig` 仅当写入路径等于当前运行配置路径时才热重载，订阅校验的临时文件不再误替换正在运行的配置。
 - VPN 服务采用「用户意图 → 单 worker 收敛」模型：快速连点只收敛到最终意图，`onDestroy` 先等 worker 退出再兜底停内核，消除启停竞态与残留状态。

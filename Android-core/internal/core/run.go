@@ -123,6 +123,16 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	}
 	loadMS := time.Since(t0).Milliseconds()
 
+	// M4.2：tun.mtu 可配置。优先级：显式命令行 -tun-mtu > 配置 tun.mtu > 默认 1500。
+	if mtu, present, valid := config.TunMTU(cfg); present && !opts.SetFlags["tun-mtu"] {
+		if valid {
+			opts.TunMTU = mtu
+			log.Printf("[TUN] 按配置 tun.mtu=%d 生效", mtu)
+		} else {
+			log.Printf("[配置] tun.mtu 非法（只接受 %d–%d），沿用 %d", config.MinTunMTU, config.MaxTunMTU, opts.TunMTU)
+		}
+	}
+
 	var pm *provider.Manager
 	if len(cfg.ProxyProviders) > 0 {
 		pm = provider.New(cfg.ProxyProviders, filepath.Dir(opts.ConfigPath), log.Printf)
@@ -364,7 +374,7 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 		log.Printf("[配置] TUN 开关按配置文件生效：ipv6=%v fake-ip=%v fake-ip-range=%s",
 			tunOpts.IPv6, tunOpts.FakeIP, tunOpts.FakeIPRange)
 	}
-	logConfigAudit(ConfigAudit(cfg, tunOpts), log.Printf)
+	logConfigAudit(ConfigAuditWith(cfg, tunOpts, !opts.DisableAPI), log.Printf)
 
 	tunCfg := tun.Config{
 		Engine:         dnsEng,
@@ -522,11 +532,17 @@ func Start(parentCtx context.Context, opts Options) (*Instance, error) {
 	as.SetOnReady(func(a net.Addr) {
 		log.Printf("external-controller 已监听 %s（secret=%v）", a, sc != "")
 	})
-	go func() {
-		if err := as.ListenAndServe(); err != nil {
-			log.Printf("API 停止: %v", err)
-		}
-	}()
+	if opts.DisableAPI {
+		// 进程内调用方（gomobile）不需要 HTTP 控制面：不监听任何端口，
+		// as 对象仍保留以复用同一套热重载/TUN 控制钩子。
+		log.Printf("控制面 API 未启用（DisableAPI），external-controller 不监听")
+	} else {
+		go func() {
+			if err := as.ListenAndServe(); err != nil {
+				log.Printf("API 停止: %v", err)
+			}
+		}()
+	}
 
 	if wt != nil {
 		log.Printf("已监听配置文件变化（%s，每 2s 检查）", opts.ConfigPath)

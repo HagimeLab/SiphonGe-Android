@@ -30,6 +30,10 @@ type Options struct {
 	MixedPort int
 	APIAddr   string
 	Secret    string
+	// DisableAPI 为 true 时不启动 external-controller HTTP 控制面（127.0.0.1:9090）。
+	// gomobile 桥接层全部走进程内调用，没有面板依赖 REST，默认应置 true：
+	// 少一个常驻监听端口、少一份端口冲突风险，也避免同机其他应用探测到控制面。
+	DisableAPI bool
 
 	Watch  bool
 	Health bool

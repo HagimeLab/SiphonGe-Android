@@ -90,13 +90,12 @@ func Start(cfgPath string, fd int32) error {
 	opts.TunEnable = true
 	opts.TunIPv6 = true // 接管 IPv6，避免双栈网络下 v6 绕过隧道
 	opts.TunFD = int(fd)
-	opts.APIAddr = "127.0.0.1:9090"
+	// 控制面收敛（M4.3）：App 全部经 gomobile 进程内调用，不依赖 127.0.0.1:9090 REST，
+	// 默认不监听任何控制面端口（此前硬编码 9090 常驻监听，既占端口又多一个同机攻击面）。
+	opts.DisableAPI = true
 	// 配置里没写 dns: 段时，内核至少要有一条能用的直连上游；
 	// 这里把平台给的系统 DNS（Wi-Fi/蜂窝的实际解析服务器）注入进去。
 	opts.DefaultDNS = dnsAddr
-	// Android 上 loopback 不按应用隔离：控制面必须带随机 secret，
-	// 否则同机任意应用都能改配置、切节点、读日志。
-	opts.Secret = randomSecret()
 
 	started, err := core.Start(context.Background(), opts)
 	if err != nil {

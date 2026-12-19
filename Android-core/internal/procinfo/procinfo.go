@@ -14,10 +14,16 @@ import (
 // LookupFunc 按连接四元组的一端（本机地址:端口）反查进程。
 type LookupFunc func(netip.AddrPort) (string, bool)
 
+// ConnLookupFunc 按完整连接（network 为 "tcp"/"udp"，src 为 TUN 侧本机端点，dst 为远端端点）
+// 反查进程。Android 的 ConnectivityManager.getConnectionOwnerUid 必须同时给本机与远端端点，
+// 单参数 LookupFunc 表达不了，所以单独留这一口。
+type ConnLookupFunc func(network string, src, dst netip.AddrPort) (string, bool)
+
 var (
-	mu  sync.RWMutex
-	tcp LookupFunc
-	udp LookupFunc
+	mu         sync.RWMutex
+	tcp        LookupFunc
+	udp        LookupFunc
+	connLookup ConnLookupFunc
 )
 
 // SetLookup 由平台层注入进程反查实现（nil 表示撤销）。
@@ -27,11 +33,35 @@ func SetLookup(t, u LookupFunc) {
 	mu.Unlock()
 }
 
+// SetConnLookup 由平台层注入“完整四元组”反查实现（nil 表示撤销）。
+func SetConnLookup(f ConnLookupFunc) {
+	mu.Lock()
+	connLookup = f
+	mu.Unlock()
+}
+
+// LookupConn 优先用完整四元组实现反查；没注入或没查到（如系统版本低、连接已关闭）时，
+// 退回按源端点的 LookupTCP / LookupUDP（两者都未注入则返回 false）。
+func LookupConn(network string, src, dst netip.AddrPort) (string, bool) {
+	mu.RLock()
+	f := connLookup
+	mu.RUnlock()
+	if f != nil {
+		if p, ok := f(network, src, dst); ok && p != "" {
+			return p, true
+		}
+	}
+	if network == "udp" {
+		return LookupUDP(src)
+	}
+	return LookupTCP(src)
+}
+
 // Available 报告当前是否有进程反查能力（启动日志用它提示"进程规则不会生效"）。
 func Available() bool {
 	mu.RLock()
 	defer mu.RUnlock()
-	return tcp != nil || udp != nil
+	return tcp != nil || udp != nil || connLookup != nil
 }
 
 // LookupTCP 返回该本机 TCP 端点所属的进程路径；没有能力或查不到时返回 ("", false)。
