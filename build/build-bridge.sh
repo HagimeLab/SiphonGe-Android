@@ -6,7 +6,7 @@
 # 可选环境变量：
 #   TARGET_ABIS        默认 android/arm64，多 ABI 时传入如 "android/arm64,android/amd64"
 #   VERSION            默认从 app/build.gradle.kts 的 versionName 读取
-#   SIPHON_STRICT_SUMDB=1 时启用 GOSUMDB 校验（默认本地 off，国内代理校验易 EOF）
+#   SIPHON_ALLOW_SUMDB_OFF=1 时关闭 GOSUMDB 校验（默认启用 sum.golang.org，仅受限网络临时使用）
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,11 +38,11 @@ VERSION="${VERSION:-0.0.0}"
 export PATH="$JAVA_HOME/bin:$PATH"
 export JAVA_TOOL_OPTIONS="${JAVA_TOOL_OPTIONS:--Dfile.encoding=UTF-8}"
 if [ -z "${GOSUMDB:-}" ]; then
-  if [ "${SIPHON_STRICT_SUMDB:-0}" = "1" ]; then
-    export GOSUMDB="sum.golang.org"
-  else
+  if [ "${SIPHON_ALLOW_SUMDB_OFF:-0}" = "1" ]; then
     export GOSUMDB="off"
-    echo "[build-bridge] 提示: 本地默认 GOSUMDB=off（国内代理校验易 EOF）；需要严格校验请设 SIPHON_STRICT_SUMDB=1"
+    echo "[build-bridge] 提示: 已按 SIPHON_ALLOW_SUMDB_OFF=1 关闭 GOSUMDB 校验（仅建议受限网络使用）"
+  else
+    export GOSUMDB="sum.golang.org"
   fi
 fi
 export GOFLAGS="${GOFLAGS:--mod=mod}"

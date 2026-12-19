@@ -4,8 +4,7 @@ $ErrorActionPreference = "Stop"
 # 已实测的必要条件（缺一个都会失败）：
 #   1) JAVA_HOME 必须是 JDK 17（Android Studio 自带的 jbr 是 JDK 25，Gradle/gomobile 都不认）
 #   2) javac 要在 PATH 里，且强制 UTF-8，否则中文注释按 GBK 读会报 illegal character
-#   3) 国内网络下 GOSUMDB 校验容易 EOF（生成空 go.mod），本地默认 GOSUMDB=off；
-#      需要严格校验时设置 SIPHON_STRICT_SUMDB=1
+#   3) 默认启用 GOSUMDB 校验（sum.golang.org）；受限网络下若校验 EOF 可设 SIPHON_ALLOW_SUMDB_OFF=1 临时关闭
 #   4) ANDROID_NDK_HOME 指向 NDK（r26 及以上）
 #
 # 可选环境变量：
@@ -58,11 +57,11 @@ if (-not $Abis) { $Abis = "android/arm64" }
 
 # 下面几个变量是本项目实测定下来的，别省。
 if (-not $env:GOSUMDB) {
-    if ($env:SIPHON_STRICT_SUMDB -eq "1") {
-        $env:GOSUMDB = "sum.golang.org"
-    } else {
+    if ($env:SIPHON_ALLOW_SUMDB_OFF -eq "1") {
         $env:GOSUMDB = "off"
-        Write-Host "[build-bridge] 提示: 本地默认 GOSUMDB=off（国内代理校验易 EOF）；需要严格校验请设 SIPHON_STRICT_SUMDB=1"
+        Write-Host "[build-bridge] 提示: 已按 SIPHON_ALLOW_SUMDB_OFF=1 关闭 GOSUMDB 校验（仅建议受限网络使用）"
+    } else {
+        $env:GOSUMDB = "sum.golang.org"
     }
 }
 if (-not $env:GOFLAGS) { $env:GOFLAGS = "-mod=mod" }

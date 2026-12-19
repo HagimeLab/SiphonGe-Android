@@ -51,3 +51,10 @@
 - 换网：关闭 Wi-Fi 后概览显示“网络断开，等待重连…”且 VPN 不崩溃；4s 后 Wi-Fi 恢复，日志出现 `[TUN] 换网：已断开 8 条挂在旧网络上的连接，等待应用重拨` 与 `[TUN] 换网：已重置 64 个带持久连接的出站`，出口 IP 与连接状态自动恢复（本次连接计时未中断）。测试机无 SIM（`gsm.sim.state=ABSENT`），Wi-Fi↔蜂窝切换未实测。
 - 断开：tun0 消失，`files/config.yaml` 被删除；logcat 近 2 万行中未出现订阅链接 token，订阅 URL 日志已脱敏。
 - 已知观察项（未处理）：冷启动健康检查期间偶发 2 条 `[DNS]  解析失败(0ms): lookup : no such host`（空主机名解析请求，来源未定位）；`进程反查回调已注册` 日志在连接时打印两次（`bridgeInit()` 有多个调用点，SetProcLookup 幂等，仅重复日志与清空一次缓存）。
+## v0.6.3 收尾验证（2026-12-19，本机构建）
+
+- 版本号提升至 `0.6.3`（versionCode 12），`build-bridge.ps1` 默认 `GOSUMDB=sum.golang.org` 下重建 `bridge.aar` 成功（6.99 MB），脚本输出 `version=0.6.3`。
+- `Android-core`：`go test ./...` 全部通过（缓存命中）；`bridge`：`GOOS=android GOARCH=arm64 CGO_ENABLED=0 go build/vet ./...` 通过。
+- Gradle：`:app:testDebugUnitTest`（9 项测试，0 失败）与 `:app:assembleDebug` 成功；`:app:assembleRelease` 在离线跳过 `lintVital*` 后成功，R8 + 资源收缩产出约 22 MB APK（无签名 22.0 MB），`classes.dex` 中确认保留 `bridge/Bridge`、`bridge/ProcLookup`、`go/Seq`、`go/Universe`、`com/google/zxing/Result`，`lib/arm64-v8a/libgojni.so` 在包内。
+- Release 签名配置：以 `SIPHON_KEYSTORE_*` 环境变量注入 `~/.android/debug.keystore` 重新构建 `app-release.apk` 成功，`apksigner verify --print-certs` 通过（CN=Android Debug），仅用于验证签名链路，未在真机安装 release 包。
+- 说明：本机离线 Gradle 缓存缺 `com.android.tools.lint:lint-gradle:31.7.3`，故 `lintVitalAnalyzeRelease` 未在本地执行；CI 目前只跑 `assembleDebug` + 单测，联网环境执行 `assembleRelease` 时会正常触发 lintVital。

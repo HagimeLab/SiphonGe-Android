@@ -15,11 +15,12 @@ SiphonGe-Android/
 │   ├── nodes.go                 ProxiesJSON/SelectProxy/Mode/SetMode
 │   ├── speedtest.go             Begin/End/CancelSpeedTest、precheck/measureDelayNamed、TestGroupDelay/TestNodeDelay/FailoverGroup
 │   ├── probe.go                 ProbeHealth/EgressJSON/egressGet/lookupEgress
+│   ├── proclookup.go            SetProcLookup（ConnectivityManager.getConnectionOwnerUid → 包名）与短 TTL 缓存
 │   ├── stats.go                 TrafficJSON/LogsJSON
 │   └── go.mod
 ├── app/
-│   ├── build.gradle.kts         版本号唯一来源（versionName；BuildConfig / ldflags 均取自这里）
-│   ├── proguard-rules.pro       release 混淆预留规则（当前未启用 minify）
+│   ├── build.gradle.kts         版本号唯一来源（versionName；BuildConfig / ldflags 均取自这里）与 release 混淆/签名配置
+│   ├── proguard-rules.pro       release 混淆与资源收缩规则（已启用 minify）
 │   └── src/
 │       ├── main/
 │       │   ├── AndroidManifest.xml
@@ -104,6 +105,8 @@ cd Android-core && go test ./...          # Go 内核单测
 
 - 版本号只在 `app/build.gradle.kts` 的 `versionName` 维护一处：界面/UA 通过 `BuildConfig.VERSION_NAME` 读取，桥接层 `Version()` 由 `build-bridge` 脚本用 `-ldflags -X=.../bridge.buildVersion=<version>-core` 注入（裸跑 Go 时为 `dev`）。
 - 两个 `build-bridge` 脚本默认只编 `android/arm64`；需要多 ABI 时设 `TARGET_ABIS=android/arm64,android/amd64`。
+- `GOSUMDB` 默认启用（`sum.golang.org`）；国内代理等受限网络下校验报 EOF 时，可临时设 `SIPHON_ALLOW_SUMDB_OFF=1`（或直接设置环境变量 `GOSUMDB=off`）跳过校验。
+- Release 构建：`./gradlew :app:assembleRelease` 默认启用 R8 混淆与资源收缩（规则见 `app/proguard-rules.pro`）。签名配置从仓库根目录未入库的 `keystore.properties`（`storeFile`/`storePassword`/`keyAlias`/`keyPassword`）或环境变量 `SIPHON_KEYSTORE_FILE`/`SIPHON_KEYSTORE_PASSWORD`/`SIPHON_KEY_ALIAS`/`SIPHON_KEY_PASSWORD` 读取；两者都未提供时产出未签名 APK。
 
 ### 内核运行时可调项
 
@@ -114,7 +117,7 @@ cd Android-core && go test ./...          # Go 内核单测
 ### 已知坑
 
 - 工程路径含中文时 AGP 会报 `non-ASCII characters`，`gradle.properties` 里已加 `android.overridePathCheck=true`。另：`testDebugUnitTest` 在中文路径下还会因 Gradle worker classpath argfile（UTF-8 写入 / JDK 17 按 GBK 读）报 `ClassNotFoundException`，把工程放在纯英文路径、或用目录联接（`mklink /J D:\siphon-ge <工程目录>`）后在该路径跑测试即可。
-- `gomobile bind` 必须在 `bridge` 目录内执行，且依赖 `GOSUMDB=off`、`GOFLAGS=-mod=mod`、`JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8`（javac 默认按 GBK 读源码，中文注释会报 illegal character）。脚本已默认设置这些变量；需要严格校验依赖校验和时在环境里设 `SIPHON_STRICT_SUMDB=1`。
+- `gomobile bind` 必须在 `bridge` 目录内执行，且依赖 `GOFLAGS=-mod=mod`、`JAVA_TOOL_OPTIONS=-Dfile.encoding=UTF-8`（javac 默认按 GBK 读源码，中文注释会报 illegal character）；脚本已默认设置并启用 `GOSUMDB=sum.golang.org`。国内网络若校验 EOF，可在环境里设 `SIPHON_ALLOW_SUMDB_OFF=1` 临时关闭（或已有空 go.mod 时清理后重试）。
 - `app/libs/*.aar` 不入库，首次克隆后必须先跑一遍 `build-bridge.ps1`，否则 `assembleDebug` 会因为找不到 `bridge` 包失败。
 - 配置里不写 `dns:` 段时，内核的默认上游是 `tunnel://` + 系统 DNS + 两个 IP-DoH（`https://223.5.5.5/dns-query`、`https://1.12.12.12/dns-query`）并发竞速（`opts.DefaultDNS` 由壳注入），全部失败再退回明文 UDP `223.5.5.5 / 119.29.29.29` 兜底。只剩 `tunnel://` 一条时，节点不可用会让整机解析全挂，表现为"开关亮着、流量恒为 0"。
 
@@ -131,7 +134,7 @@ cd Android-core && go test ./...          # Go 内核单测
 - 内核壳：路由模式持久化（重启/重连后沿用）、前台通知实时显示上下行速率与连接数、自定义通知小图标、网络断开/切换状态回显到界面；桥接层测速支持 HTTPS 目标并走租约机制，新增配置热重载入口。
 - 设置页「断开连接」走 `SwipeConfirm` 滑动确认（阈值 85%）；测速可中途取消；订阅支持手动刷新与删除二次确认；导入表单名称/描述留空自动生成默认值。
 
-## 隐私与安全（v0.6.2）
+## 隐私与安全（v0.6.3）
 
 - 完整隐私政策与第三方 SDK 清单见 [PRIVACY.md](PRIVACY.md)，应用内「设置 → 关于 → 隐私政策」同步提供入口。
 - Android 端不启用 external-controller HTTP 控制面（`Options.DisableAPI=true`），不监听 9090 端口，所有控制操作经 gomobile 进程内调用。
@@ -161,4 +164,12 @@ cd Android-core && go test ./...          # Go 内核单测
 - DNS（BUG-05）：支持 SVCB(64)/HTTPS(65) 记录解析；fake-ip 下对这两类记录直接回 NODATA 并按 TTL 缓存；UDP 53 超时后对同一上游自动做 1500ms 的 TCP 53 回退，成功不记失败日志；仅 UDP/TCP 均不可用时按上游限频输出错误；新增单测 `TestUDPTimeoutFallsBackToSameAddressTCP`。
 - 长会话内存与重建稳定性（BUG-11）：Android 桥接编译期注入 `-X=runtime.godebugDefault=madvdontneed=1`，让 Go 运行时归还的空闲页真正 `MADV_DONTNEED` 释放给系统（断开后 PSS 明显回落，`Unknown` 区域由数百 MB 降至约 10MB）；新增配置热重载/关闭互斥与连接、Hysteria2 会话的幂等关闭包装，快速切换订阅或重建 TUN 不再出现 `Bridge.stop()` 空指针崩溃；新增生命周期与幂等关闭单测。
 - 导入体验（BUG-07）：本地文件选择器选择 `.yaml` 后可解析、校验并落盘为新订阅；粘贴文本入口打开时自动识别剪贴板中的 HTTP(S) 订阅链接、YAML/分享链接/Base64 并预填；扫码导入支持相机与「从相册选二维码」，识别后自动回到导入表单预填订阅地址。
+
+## v0.6.3 工程化摘要（规格书 M1–M4）
+
+- M1 构建与 CI：`build-bridge.sh/.ps1` 行为对齐并默认启用 `GOSUMDB=sum.golang.org`；补齐 Gradle Wrapper、`app/build.gradle.kts` 规范化、仓库合规文件与 GitHub Actions CI（Go vet/test + Android 构建与单测）。
+- M2 版本与文档：版本号单一来源（取自 `app/build.gradle.kts`，注入 BuildConfig 与桥接 ldflags）；清理 `Android-core/KERNEL-COMMIT`；同步 README 目录树、已知坑与隐私说明。
+- M3 职责拆分（零行为变更）：`SiphonApp.kt` 拆为 ui/ 下多个界面文件，`bridge/bridge.go` 拆为 `probe.go`/`stats.go`/`proclookup.go` 等；`bridge` 独立 Go 模块并通过 vet/build。
+- M4 运行时与性能：按应用分流接入 `ConnectivityManager.getConnectionOwnerUid` 进程反查（短 TTL 缓存 + 首次命中日志）；`tun.mtu` 可配置并在真机验证；控制面 9090 收敛关闭；wintun 间接依赖隔离检查。
+- Release 构建：release 默认启用 R8 混淆与资源收缩，签名支持 `keystore.properties` 或 `SIPHON_KEYSTORE_*` 环境变量（均未提供时产出未签名 APK）。
 

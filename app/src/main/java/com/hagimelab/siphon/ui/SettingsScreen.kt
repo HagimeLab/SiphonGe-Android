@@ -355,7 +355,7 @@ internal fun PrivacyOverlay(onDismiss: () -> Unit) {
                         .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Text("生效版本：v${BuildConfig.VERSION_NAME}（2026-12-17）", style = metaStyle(Text3))
+                    Text("生效版本：v${BuildConfig.VERSION_NAME}", style = metaStyle(Text3))
                     Text("SiphonGe 是一款本地运行的个人代理客户端。我们不设账号体系，不收集、不上传、不共享你的浏览记录、代理流量内容、通讯录、位置或设备标识。", style = bodyStyle(Text2))
 
                     Text("1. 本地存储与加密", style = bodyMedium(TextMain))
