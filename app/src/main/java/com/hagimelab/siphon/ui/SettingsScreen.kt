@@ -193,6 +193,8 @@ internal fun SettingsScreen(
     onResetNetwork: () -> Unit,
     onReloadConfig: () -> Unit,
     onRequestDisconnect: () -> Unit,
+    updateChecking: Boolean,
+    onCheckUpdate: () -> Unit,
     onToast: (String) -> Unit,
 ) {
     val context = LocalContext.current
@@ -294,6 +296,15 @@ internal fun SettingsScreen(
                 )
                 SettingDivider()
                 SettingRow(
+                    title = "检查更新",
+                    subtitle = if (updateChecking) "正在检查 GitHub 最新版本…" else "从 GitHub Releases 下载最新安装包",
+                    value = if (updateChecking) "检查中" else "检查",
+                    action = true,
+                    enabled = !updateChecking,
+                    onClick = onCheckUpdate,
+                )
+                SettingDivider()
+                SettingRow(
                     title = "隐私政策",
                     subtitle = "不收集个人数据 · 第三方 SDK 清单",
                     value = "查看",
@@ -362,7 +373,7 @@ internal fun PrivacyOverlay(onDismiss: () -> Unit) {
                     Text("· 订阅配置、节点凭据、订阅链接与自定义 UA 均保存在应用私有目录；自 v0.5.1 起订阅文件与索引中的订阅链接使用 Android Keystore 生成的 AES-256-GCM 密钥加密落盘（密文格式 SPG1），密钥不可导出，卸载应用即销毁。\n· 内核读取的网关配置 config.yaml 仅在隧道运行期间由加密保险库解密生成，断开或销毁服务时立即删除；校验订阅的临时文件同样加密暂存并在完成后清理。\n· 应用已关闭系统备份（allowBackup=false），并启用 FLAG_SECURE 防止截屏与最近任务缩略图泄露节点信息。\n· 诊断日志不记录订阅链接、节点凭据或 UA 原文：导入日志仅输出脱敏后的 scheme://host 与长度。", style = bodyStyle(Text2))
 
                     Text("2. 网络访问", style = bodyMedium(TextMain))
-                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。", style = bodyStyle(Text2))
+                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。\n· 应用内更新会访问 api.github.com 获取最新版本号与更新日志，并在你确认后从 GitHub Releases 下载安装包；不会上传任何本地数据，覆盖安装保留已导入的订阅。", style = bodyStyle(Text2))
 
                     Text("3. 权限说明", style = bodyMedium(TextMain))
                     Text("· INTERNET / ACCESS_NETWORK_STATE：建立代理连接、读取订阅、监听网络切换\n· FOREGROUND_SERVICE / FOREGROUND_SERVICE_SPECIAL_USE：保持 VPN 隧道运行并展示常驻通知\n· POST_NOTIFICATIONS：展示运行状态与速率通知\n· CAMERA：仅在你主动使用「扫码导入」时打开相机，二维码在本地识别，不上传图片\n· BIND_VPN_SERVICE：Android 系统 VPN 服务声明\n应用未申请位置、通讯录、短信、通话记录、存储读取等与功能无关的权限。", style = bodyStyle(Text2))

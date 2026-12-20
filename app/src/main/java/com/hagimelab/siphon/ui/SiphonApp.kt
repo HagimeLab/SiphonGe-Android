@@ -229,8 +229,17 @@ fun SiphonApp(
     // 测速可取消（P2-1）：持有协程 Job 与代次 token，取消后迟到的原生返回不再写 UI
     var speedJob by remember { mutableStateOf<Job?>(null) }
     var speedToken by remember { mutableIntStateOf(0) }
-    // 删除订阅二次确认（P2-1）
-    var pendingDelete by remember { mutableStateOf<Subscription?>(null) }
+    // 删除订阅二次确认（P2-1；支持单条与批量，含当前激活订阅）
+    var pendingDelete by remember { mutableStateOf<List<Subscription>>(emptyList()) }
+    // 应用内更新（GitHub Releases）：检查结果、下载进度、已下载待安装的 APK
+    var updateDialog by remember { mutableStateOf<UpdateInfo?>(null) }
+    var updateChecking by remember { mutableStateOf(false) }
+    var updateBusy by remember { mutableStateOf(false) }
+    var updateProgress by remember { mutableFloatStateOf(-1f) }
+    var updateStatus by remember { mutableStateOf("") }
+    var updateError by remember { mutableStateOf<String?>(null) }
+    var updateApk by remember { mutableStateOf<File?>(null) }
+    val updateMainHandler = remember { Handler(Looper.getMainLooper()) }
     // 设置页「断开连接」走滑动确认（P2-2，SwipeConfirm 不再是死代码）
     var disconnectConfirm by remember { mutableStateOf(false) }
 
@@ -690,7 +699,101 @@ fun SiphonApp(
         }
     }
 
-    val overlayOpen = importKind != null || subsSheetOpen || nodeSheetOpen || qrOpen
+    fun checkUpdate(silent: Boolean) {
+        if (updateChecking || updateBusy) return
+        updateChecking = true
+        scope.launch {
+            val res = withContext(Dispatchers.IO) { runCatching { Updater.checkForUpdate(context) } }
+            updateChecking = false
+            res.onSuccess { info ->
+                if (info == null) {
+                    if (!silent) toast = "当前已是最新版本 v${Updater.currentVersion(context)}"
+                } else {
+                    updateDialog = info
+                    updateError = null
+                    updateApk = null
+                    updateProgress = -1f
+                    updateStatus = ""
+                }
+            }.onFailure { e ->
+                if (!silent) toast = "检查更新失败：${friendlyError(e)}"
+            }
+        }
+    }
+
+    fun startUpdateDownload(info: UpdateInfo) {
+        if (updateBusy) return
+        updateBusy = true
+        updateError = null
+        updateApk = null
+        updateProgress = if (info.apkSize > 0L) 0f else -1f
+        updateStatus = "正在连接 GitHub…"
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching {
+                    Updater.downloadApk(context, info) { done, total ->
+                        updateMainHandler.post {
+                            if (total > 0L) updateProgress = (done.toFloat() / total).coerceIn(0f, 1f)
+                            updateStatus = "正在下载 ${formatBytes(done)}" +
+                                if (total > 0L) " / ${formatBytes(total)}" else ""
+                        }
+                    }
+                }
+            }
+            updateBusy = false
+            res.onSuccess { apk ->
+                updateApk = apk
+                updateProgress = 1f
+                updateStatus = "下载完成 · 点击「安装更新」覆盖安装，已有订阅与设置会自动保留"
+                if (!Updater.canInstall(context)) {
+                    Updater.openUnknownSourcesSettings(context)
+                    toast = "请允许「安装未知应用」，返回后点「安装更新」"
+                } else {
+                    runCatching { Updater.install(context, apk) }.onFailure { e ->
+                        updateError = "拉起系统安装器失败：${friendlyError(e)}"
+                    }
+                }
+            }.onFailure { e ->
+                updateProgress = -1f
+                updateStatus = ""
+                updateError = "下载失败：${friendlyError(e)}"
+            }
+        }
+    }
+
+    fun installDownloadedUpdate() {
+        val apk = updateApk ?: return
+        updateError = null
+        if (!Updater.canInstall(context)) {
+            Updater.openUnknownSourcesSettings(context)
+            toast = "请允许「安装未知应用」，返回后点「安装更新」"
+            return
+        }
+        runCatching { Updater.install(context, apk) }.onFailure { e ->
+            updateError = "拉起系统安装器失败：${friendlyError(e)}"
+        }
+    }
+
+    // 启动后静默检查一次 GitHub 最新 Release；有新版本才弹更新提示（含更新日志）
+    LaunchedEffect(Unit) {
+        delay(1500)
+        if (updateDialog == null && !updateBusy && !updateChecking) {
+            updateChecking = true
+            val res = withContext(Dispatchers.IO) { runCatching { Updater.checkForUpdate(context) } }
+            updateChecking = false
+            res.onSuccess { info ->
+                if (info != null && updateDialog == null) {
+                    updateDialog = info
+                    updateError = null
+                    updateApk = null
+                    updateProgress = -1f
+                    updateStatus = ""
+                }
+            }
+        }
+    }
+
+    val overlayOpen = importKind != null || subsSheetOpen || nodeSheetOpen || qrOpen || updateDialog != null
     val recede by animateFloatAsState(
         targetValue = if (overlayOpen) 1f else 0f,
         animationSpec = spring(dampingRatio = 0.86f, stiffness = 340f),
@@ -810,6 +913,8 @@ fun SiphonApp(
                                 // 走滑动确认（P2-2），避免误触把隧道断掉
                                 if (state.running && state.desiredRunning) disconnectConfirm = true
                             },
+                            updateChecking = updateChecking,
+                            onCheckUpdate = { checkUpdate(silent = false) },
                             onToast = { toast = it },
                         )
                     }
@@ -886,7 +991,8 @@ fun SiphonApp(
                     }
                 },
                 onRefreshSub = { sub -> refreshSub(sub) },
-                onDeleteRequest = { sub -> pendingDelete = sub },
+                onDeleteRequest = { sub -> pendingDelete = listOf(sub) },
+                onDeleteBatchRequest = { list -> if (list.isNotEmpty()) pendingDelete = list },
             )
         }
 
@@ -930,25 +1036,72 @@ fun SiphonApp(
             )
         }
 
-        // 删除订阅二次确认（P2-1）
-        pendingDelete?.let { target ->
+        // 删除订阅二次确认（支持批量与当前激活订阅）：删除前展示影响范围
+        if (pendingDelete.isNotEmpty()) {
+            val targets = pendingDelete
+            val names = targets.joinToString("、") { "「${it.name}」" }
+            val includesActive = targets.any { it.id == activeIdState }
+            val tunnelBusy = state.running || state.desiredRunning || state.connecting
             ConfirmDialog(
-                title = "删除订阅",
-                message = "确定删除「${target.name}」？删除后需要重新导入才能恢复。",
+                title = if (targets.size == 1) "删除订阅" else "删除 ${targets.size} 份订阅",
+                message = buildString {
+                    append(if (targets.size == 1) "确定删除$names？" else "确定删除以下订阅：$names？")
+                    if (includesActive) {
+                        append(if (tunnelBusy) "其中包含当前订阅，删除后会立即断开连接并清除运行时配置；" else "其中包含当前订阅，删除后会清除已保存的运行时配置；")
+                    } else {
+                        append("删除后需要重新导入才能恢复。")
+                    }
+                },
                 confirmLabel = "删除",
                 danger = true,
-                onDismiss = { pendingDelete = null },
+                onDismiss = { pendingDelete = emptyList() },
                 onConfirm = {
-                    pendingDelete = null
+                    pendingDelete = emptyList()
                     scope.launch {
-                        withContext(Dispatchers.IO) { SubscriptionStore.remove(context, target.id) }
+                        val ids = targets.map { it.id }.toSet()
+                        val wasActive = withContext(Dispatchers.IO) {
+                            SubscriptionStore.removeMany(context, ids, configFile)
+                        }
+                        if (wasActive) {
+                            val cur = stateRef.value
+                            if (cur.running || cur.desiredRunning || cur.connecting) onDisconnect()
+                            runCatching { if (configFile.exists()) configFile.delete() }
+                        }
                         subs = withContext(Dispatchers.IO) {
                             runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
                         }
                         activeIdState = SubscriptionStore.activeId(context)
                         refreshSummary()
-                        toast = "已删除 ${target.name}"
+                        refreshGroups()
+                        toast = when {
+                            targets.size == 1 && !wasActive -> "已删除 ${targets.first().name}"
+                            targets.size == 1 -> "已删除当前订阅，连接已断开"
+                            wasActive -> "已删除 ${targets.size} 份订阅（含当前订阅），连接已断开"
+                            else -> "已删除 ${targets.size} 份订阅"
+                        }
                     }
+                },
+            )
+        }
+
+        // 应用内更新浮层：展示更新日志 + 下载进度 / 安装入口
+        updateDialog?.let { info ->
+            val ready = updateApk != null
+            UpdateDialog(
+                info = info,
+                busy = updateBusy,
+                progress = if (ready) 1f else updateProgress,
+                statusText = updateStatus,
+                primaryLabel = when {
+                    ready -> "安装更新"
+                    updateBusy -> "下载中…"
+                    else -> "立即更新"
+                },
+                primaryEnabled = !updateBusy,
+                error = updateError,
+                onDismiss = { if (!updateBusy) updateDialog = null },
+                onPrimary = {
+                    if (ready) installDownloadedUpdate() else startUpdateDownload(info)
                 },
             )
         }

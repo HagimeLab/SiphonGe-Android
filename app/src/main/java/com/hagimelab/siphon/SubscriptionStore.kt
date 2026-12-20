@@ -336,10 +336,31 @@ object SubscriptionStore {
         }
     }
 
-    fun remove(ctx: Context, id: String) {
-        save(ctx, load(ctx).filterNot { it.id == id })
-        runCatching { fileOf(ctx, id).delete() }
-        if (activeId(ctx) == id) setActive(ctx, "")
+    /** 删除订阅，返回删除的订阅里是否包含当前激活项。 */
+    fun remove(ctx: Context, id: String, configFile: File? = null): Boolean =
+        removeMany(ctx, setOf(id), configFile)
+
+    /**
+     * 批量删除订阅（支持包含当前激活项）：
+     * 索引与加密文件同步移除；若删掉了激活项，清空激活标记并删除运行时明文 config.yaml，
+     * 同时清理订阅校验遗留的临时文件，避免已删除订阅的明文残留。
+     */
+    fun removeMany(ctx: Context, ids: Set<String>, configFile: File? = null): Boolean {
+        if (ids.isEmpty()) return false
+        val all = load(ctx)
+        val wasActive = activeId(ctx).let { it.isNotBlank() && it in ids }
+        save(ctx, all.filterNot { it.id in ids })
+        ids.forEach { id -> runCatching { fileOf(ctx, id).delete() } }
+        // 兜底清理不在索引里的残留 .yaml（写入中断等极端情况）
+        ids.forEach { id -> runCatching { File(dir(ctx), "$id.yaml").delete() } }
+        if (wasActive) {
+            setActive(ctx, "")
+            if (configFile != null) runCatching { if (configFile.exists()) configFile.delete() }
+        }
+        runCatching {
+            ctx.cacheDir.listFiles { f -> f.isFile && f.name.startsWith("sub_probe_") }?.forEach { it.delete() }
+        }
+        return wasActive
     }
 
     /** 首次升级时，把已经在用的 config.yaml 登记成一份订阅（加密存档），免得用户丢档。 */

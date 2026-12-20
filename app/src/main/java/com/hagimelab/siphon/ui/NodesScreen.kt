@@ -322,10 +322,18 @@ internal fun SubscriptionSheet(
     onSwitchSub: (Subscription) -> Unit,
     onRefreshSub: (Subscription) -> Unit,
     onDeleteRequest: (Subscription) -> Unit,
+    onDeleteBatchRequest: (List<Subscription>) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
     var shown by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) { shown = true }
+    var manageMode by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(subs) {
+        val valid = subs.map { it.id }.toSet()
+        selectedIds = selectedIds.intersect(valid)
+        if (subs.isEmpty()) manageMode = false
+    }
     val close = {
         scope.launch {
             shown = false
@@ -376,6 +384,7 @@ internal fun SubscriptionSheet(
                         Spacer(Modifier.height(3.dp))
                         Text(
                             when {
+                                manageMode -> "已选 ${selectedIds.size} 份 · 点订阅可多选"
                                 subs.isEmpty() -> "还没有订阅，先导入一份"
                                 activeName != null -> "${subs.size} 份订阅 · 当前 $activeName"
                                 else -> "${subs.size} 份订阅"
@@ -384,6 +393,28 @@ internal fun SubscriptionSheet(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                    }
+                    if (subs.isNotEmpty()) {
+                        val mSrc = remember { MutableInteractionSource() }
+                        Box(
+                            Modifier
+                                .pressScale(mSrc, 0.94f)
+                                .clip(RoundedCornerShape(9.dp))
+                                .background(if (manageMode) Ink else Surface)
+                                .border(1.dp, if (manageMode) Ink else Hairline, RoundedCornerShape(9.dp))
+                                .clickable(interactionSource = mSrc, indication = null) {
+                                    manageMode = !manageMode
+                                    selectedIds = emptySet()
+                                }
+                                .padding(horizontal = 9.dp, vertical = 5.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                if (manageMode) "完成" else "管理",
+                                style = metaMedium(if (manageMode) OnInk else Text2),
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
                     }
                     val xSrc = remember { MutableInteractionSource() }
                     Box(
@@ -422,6 +453,11 @@ internal fun SubscriptionSheet(
                             SubRow(
                                 sub = s,
                                 active = s.id == activeId,
+                                manageMode = manageMode,
+                                selected = s.id in selectedIds,
+                                onToggleSelect = {
+                                    selectedIds = if (s.id in selectedIds) selectedIds - s.id else selectedIds + s.id
+                                },
                                 onSwitch = { onSwitchSub(s) },
                                 onRefresh = if (s.kind == SubscriptionStore.KIND_REMOTE) {
                                     { onRefreshSub(s) }
@@ -433,18 +469,47 @@ internal fun SubscriptionSheet(
                 }
                 Spacer(Modifier.height(16.dp))
                 val ctaSrc = remember { MutableInteractionSource() }
-                Box(
-                    Modifier
-                        .padding(horizontal = 20.dp)
-                        .fillMaxWidth()
-                        .height(50.dp)
-                        .pressScale(ctaSrc, 0.98f)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(Ink)
-                        .clickable(interactionSource = ctaSrc, indication = null, onClick = onImport),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text("导入新订阅", color = OnInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                if (manageMode) {
+                    val canDelete = selectedIds.isNotEmpty()
+                    Box(
+                        Modifier
+                            .padding(horizontal = 20.dp)
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .pressScale(ctaSrc, 0.98f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(if (canDelete) Red else Text3.copy(alpha = 0.35f))
+                            .clickable(
+                                interactionSource = ctaSrc,
+                                indication = null,
+                                enabled = canDelete,
+                            ) {
+                                val targets = subs.filter { it.id in selectedIds }
+                                if (targets.isNotEmpty()) onDeleteBatchRequest(targets)
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            if (canDelete) "删除所选（${selectedIds.size}）" else "请选择要删除的订阅",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                } else {
+                    Box(
+                        Modifier
+                            .padding(horizontal = 20.dp)
+                            .fillMaxWidth()
+                            .height(50.dp)
+                            .pressScale(ctaSrc, 0.98f)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(Ink)
+                            .clickable(interactionSource = ctaSrc, indication = null, onClick = onImport),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text("导入新订阅", color = OnInk, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    }
                 }
             }
         }
@@ -673,6 +738,9 @@ internal fun NodePickerSheet(
 internal fun SubRow(
     sub: Subscription,
     active: Boolean,
+    manageMode: Boolean = false,
+    selected: Boolean = false,
+    onToggleSelect: () -> Unit = {},
     onSwitch: () -> Unit,
     onRefresh: (() -> Unit)?,
     onDelete: () -> Unit,
@@ -683,22 +751,37 @@ internal fun SubRow(
             .fillMaxWidth()
             .pressScale(rowSrc, 0.985f)
             .clip(RoundedCornerShape(16.dp))
-            .background(if (active) PinkSoft else Surface2)
+            .background(if (selected) PinkSoft else if (active) PinkSoft else Surface2)
             .border(
-                if (active) 2.dp else 1.25.dp,
-                if (active) Ink else Ink.copy(alpha = 0.4f),
+                if (active || selected) 2.dp else 1.25.dp,
+                if (active || selected) Ink else Ink.copy(alpha = 0.4f),
                 RoundedCornerShape(16.dp),
             )
-            .clickable(interactionSource = rowSrc, indication = null, onClick = onSwitch)
+            .clickable(interactionSource = rowSrc, indication = null) {
+                if (manageMode) onToggleSelect() else onSwitch()
+            }
             .padding(start = 14.dp, end = 8.dp, top = 11.dp, bottom = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            Modifier
-                .size(7.dp)
-                .clip(CircleShape)
-                .background(if (active) Green else HairlineStrong)
-        )
+        if (manageMode) {
+            Box(
+                Modifier
+                    .size(19.dp)
+                    .clip(CircleShape)
+                    .background(if (selected) Ink else Color.Transparent)
+                    .border(1.5.dp, if (selected) Ink else HairlineStrong, CircleShape),
+                contentAlignment = Alignment.Center,
+            ) {
+                if (selected) AppIcon(IconKind.Check, OnInk, 11.dp, 2.4.dp)
+            }
+        } else {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .clip(CircleShape)
+                    .background(if (active) Green else HairlineStrong)
+            )
+        }
         Spacer(Modifier.width(11.dp))
         Column(Modifier.weight(1f)) {
             Text(
@@ -715,33 +798,36 @@ internal fun SubRow(
                 style = metaStyle(Text3),
             )
         }
-        // 手动刷新（P2-1）：远端订阅随时可重拉，不用等自动刷新间隔
-        if (onRefresh != null) {
-            val refSrc = remember { MutableInteractionSource() }
-            Box(
-                Modifier
-                    .pressScale(refSrc, 0.94f)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(Surface)
-                    .border(1.dp, Hairline, RoundedCornerShape(9.dp))
-                    .clickable(interactionSource = refSrc, indication = null, onClick = onRefresh)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text("刷新", style = metaMedium(Text2))
+        if (!manageMode) {
+            // 手动刷新（P2-1）：远端订阅随时可重拉，不用等自动刷新间隔
+            if (onRefresh != null) {
+                val refSrc = remember { MutableInteractionSource() }
+                Box(
+                    Modifier
+                        .pressScale(refSrc, 0.94f)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Surface)
+                        .border(1.dp, Hairline, RoundedCornerShape(9.dp))
+                        .clickable(interactionSource = refSrc, indication = null, onClick = onRefresh)
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text("刷新", style = metaMedium(Text2))
+                }
+                Spacer(Modifier.width(6.dp))
             }
-            Spacer(Modifier.width(6.dp))
-        }
-        if (active) {
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(Ink)
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
-            ) {
-                Text("当前", color = OnInk, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+            if (active) {
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(Ink)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) {
+                    Text("当前", color = OnInk, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Spacer(Modifier.width(2.dp))
             }
-        } else {
+            // 删除入口对所有订阅开放（包括当前订阅；删除后由上层确认并处理运行时配置）
             val delSrc = remember { MutableInteractionSource() }
             Box(
                 Modifier
