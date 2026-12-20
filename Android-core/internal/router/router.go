@@ -347,6 +347,12 @@ type Router struct {
 	selMu sync.Mutex
 	sel   map[string]string // 分组名 → 成员名，跨重载保留
 
+	// 启动选点偏好：上次关闭前实际使用的叶子节点，以及首轮健康检查前是否仍处于启动阶段。
+	// 启动阶段按「上次节点 → 同国家 → 其他国家」落定，之后恢复常规自动选择。
+	prefMu         sync.RWMutex
+	preferredNode  string
+	startupPending bool
+
 	reloadMu sync.Mutex // 串行化重载，避免两份新配置互相覆盖
 
 	geoPath string // geoip.dat 路径；热重载时按需重新解析，不在内存里常驻 14MB 原始数据
@@ -743,8 +749,15 @@ func (r *Router) SelectGroup(group, member string) bool {
 	}
 	g.set(member)
 	r.selMu.Lock()
+	if r.sel == nil {
+		r.sel = make(map[string]string)
+	}
 	r.sel[group] = member
 	r.selMu.Unlock()
+	// 记下这次用户实际选中的叶子节点，下次启动/故障回退以它为第一优先。
+	if leaf := s.resolveNodeName(member); leaf != "" {
+		r.setPreferredNode(leaf)
+	}
 	return true
 }
 

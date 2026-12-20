@@ -173,18 +173,23 @@ func (r *Router) Failover(group string) string {
 		if _, isNode := s.nodes[m]; !isNode {
 			continue // 跳过子分组等非节点成员
 		}
-		score := 1 // 未探测过
+		// 先看是否已知存活，再在同档里优先当前节点同国家：
+		// 同国家存活 25 > 其它国家存活 20 > 未探测 10(+5) > 已知死节点 0。
+		score := 10 // 未探测过
 		if st := r.statFor(g, m); st != nil {
 			if st.ok.Load() {
-				score = 2
+				score = 20
 			} else {
 				score = 0
 			}
 		}
+		if score > 0 && sameCountry(m, cur) {
+			score += 5
+		}
 		if score > bestScore {
 			best, bestScore = m, score
-			if score == 2 {
-				break // 第一个已知存活节点即可
+			if score == 25 {
+				break // 已是同国家存活节点，不用再找
 			}
 		}
 	}
@@ -193,6 +198,9 @@ func (r *Router) Failover(group string) string {
 		return ""
 	}
 	r.selMu.Lock()
+	if r.sel == nil {
+		r.sel = make(map[string]string)
+	}
 	if g.Type == "select" {
 		// select 组的 Pick 只认 cur，不走 auto；切换必须写 cur 并同步钉住表，重载后才保留。
 		g.set(best)
@@ -205,6 +213,9 @@ func (r *Router) Failover(group string) string {
 		g.clearPin()
 	}
 	r.selMu.Unlock()
+	if leaf := s.resolveNodeName(best); leaf != "" {
+		r.setPreferredNode(leaf)
+	}
 	log.Printf("[故障切换] %s：%s → %s（真实出口不可用）", group, cur, best)
 	return best
 }
@@ -448,10 +459,16 @@ func (r *Router) healthRound(s *Snapshot, jobs []probeJob, names []string) bool 
 	sem := make(chan struct{}, healthConcurrency)
 	var wg sync.WaitGroup
 	probed := 0
+	pref, startup := r.startupPreference()
 	for _, job := range jobs {
 		target, path := splitProbeURL(job.spec.url)
 		useTLS := strings.HasPrefix(strings.ToLower(job.spec.url), "https://")
-		for _, name := range job.names {
+		jobNames := job.names
+		if startup && pref != "" {
+			// 启动首轮把上次选中的节点排到最前，让它的延迟最先出来，也最快确认是否需要回退。
+			jobNames = preferFirstName(jobNames, pref)
+		}
+		for _, name := range jobNames {
 			select {
 			case <-s.done:
 				// 快照已退休，别再开新探测了。
@@ -578,7 +595,9 @@ func (r *Router) probeOne(parent context.Context, s *Snapshot, name, target, pat
 	// 冷启动抢跑：整轮要 7 秒，这期间 url-test 会一直停在 Members[0]（可能是个死节点）。
 	// 第一个探测成功的节点立刻刷新一次选择，让用户从第 1 秒起就走活节点。
 	if s.promoteNode(r, name) {
-		r.applyHealth(s)
+		// 冷启动抢跑只做临时切换，不结束启动选点阶段：
+		// 等整轮探测结束再做「上次节点 → 同国家 → 其他国家」的最终落定。
+		r.applyHealthState(s, false)
 	}
 }
 
@@ -611,6 +630,12 @@ func (s *Snapshot) leaseOf(name string) (outbound.Outbound, func()) {
 
 // applyHealth 把探测结果落成分组选择。每组只看自己规格下的那份统计。
 func (r *Router) applyHealth(s *Snapshot) {
+	r.applyHealthState(s, true)
+}
+
+// applyHealthState 的 final 表示整轮探测是否已经结束：
+// 冷启动抢跑（final=false）只做临时选路，启动偏好的最终落定与 select 兜底要等完整结果。
+func (r *Router) applyHealthState(s *Snapshot, final bool) {
 	r.applyMu.Lock()
 	defer r.applyMu.Unlock()
 	aliveOf := func(g *Group) []string {
@@ -622,36 +647,45 @@ func (r *Router) applyHealth(s *Snapshot) {
 		}
 		return out
 	}
-	delayOf := func(g *Group, name string) time.Duration {
-		if st := r.statFor(g, name); st != nil {
-			if d := st.delay.Load(); d >= 0 {
-				return time.Duration(d) * time.Millisecond
-			}
-		}
-		return time.Duration(1<<62 - 1)
-	}
+	pref, startup := r.startupPreference()
+	anyAlive := false
 
 	for _, g := range s.groups {
 		alive := aliveOf(g)
+		if len(alive) > 0 {
+			anyAlive = true
+		}
 		switch g.Type {
 		case "url-test":
 			if len(alive) == 0 {
 				continue // 全挂就保持上一次的选择，别把用户踢到黑窟窿里
 			}
-			sort.SliceStable(alive, func(i, j int) bool { return delayOf(g, alive[i]) < delayOf(g, alive[j]) })
+			sortAliveByDelay(r, g, alive)
 			best := alive[0]
 			cur := g.Pick()
-			tol := defaultTolerance
-			if g.Tolerance > 0 {
-				tol = time.Duration(g.Tolerance) * time.Millisecond
+			if startup {
+				// 启动首轮：优先关闭前选中的节点；不可用再选同国家最快；最后才看其他国家。
+				ref := pref
+				if ref == "" {
+					ref = cur
+				}
+				best = r.pickAliveByPreference(g, alive, ref)
+				g.setAuto(best)
+				continue
 			}
-			if cur != "" && cur != best {
-				curAlive := false
-				for _, m := range alive {
-					if m == cur {
-						curAlive = true
-						break
-					}
+			curAlive := aliveContains(alive, cur)
+			if !curAlive {
+				// 当前节点挂了：以它的国家为第一顺位找替补（国家识别不出时退回启动偏好），
+				// 同国家没有存活节点再按延迟选其他国家的。
+				ref := cur
+				if nodeCountry(ref) == "" {
+					ref = pref
+				}
+				best = r.pickAliveByPreference(g, alive, ref)
+			} else if cur != "" && cur != best {
+				tol := defaultTolerance
+				if g.Tolerance > 0 {
+					tol = time.Duration(g.Tolerance) * time.Millisecond
 				}
 				// 粘性：只要当前节点还活着，就要求新节点"明显更快"才切换 ——
 				// 差值既要超出迟滞 tolerance，又要至少快一倍（best + max(tol, best)）。
@@ -659,22 +693,45 @@ func (r *Router) applyHealth(s *Snapshot) {
 				// url-test 每轮健康检查都可能换节点（新加坡2↔新加坡4…），
 				// 出口 IP 跟着变 → YouTube/Google 判定会话 IP 不一致，直接回
 				// "异常流量 / 视频无法播放"（实测 146.235.17.47 ≠ 13.197.74.146）。
-				if curAlive {
-					bestD := delayOf(g, best)
-					curD := delayOf(g, cur)
-					margin := tol
-					if bestD > margin {
-						margin = bestD
-					}
-					if curD <= bestD+margin {
-						best = cur
-					}
+				bestD := time.Duration(0)
+				curD := time.Duration(0)
+				if st := r.statFor(g, best); st != nil {
+					bestD = time.Duration(st.delay.Load()) * time.Millisecond
+				}
+				if st := r.statFor(g, cur); st != nil {
+					curD = time.Duration(st.delay.Load()) * time.Millisecond
+				}
+				margin := tol
+				if bestD > margin {
+					margin = bestD
+				}
+				if curD <= bestD+margin {
+					best = cur
 				}
 			}
 			g.setAuto(best)
 
 		case "fallback":
 			if len(alive) == 0 {
+				continue
+			}
+			if startup {
+				// 启动阶段同样优先上次节点 → 同国家存活 → 原顺序首个存活。
+				best := ""
+				if pref != "" && aliveContains(alive, pref) {
+					best = pref
+				} else if pref != "" {
+					for _, m := range alive {
+						if sameCountry(m, pref) {
+							best = m
+							break
+						}
+					}
+				}
+				if best == "" {
+					best = alive[0]
+				}
+				g.setAuto(best)
 				continue
 			}
 			// 保持成员顺序里的第一个活节点（fallback 的语义是优先级，不是速度）。
@@ -694,7 +751,17 @@ func (r *Router) applyHealth(s *Snapshot) {
 				continue
 			}
 			g.setAlive(alive)
+
+		case "select":
+			// 只在启动完整首轮兜底：上次选中的具体节点已确认不可用时，
+			// 先切到同国家存活节点，再退到其他国家存活节点；后续不覆盖用户手动选择。
+			if final && startup && g.Name == s.fallbackName() {
+				r.applyStartupSelectFallback(s, g, pref)
+			}
 		}
+	}
+	if final && startup && anyAlive {
+		r.clearStartupPending()
 	}
 }
 
