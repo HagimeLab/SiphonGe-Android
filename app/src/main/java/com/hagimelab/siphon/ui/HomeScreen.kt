@@ -665,16 +665,13 @@ internal fun HeroCard(
                     Spacer(Modifier.height(16.dp))
                     // 两侧各占一半：右半边靠右对齐，上传涨到三位数时也不会顶出卡片被裁掉
                     RateRow(connected)
-                    Spacer(Modifier.height(6.dp))
-                    Box(Modifier.fillMaxWidth().height(54.dp)) {
-                        TrafficChart(
-                            down = downSamples,
-                            up = upSamples,
-                            active = connected,
-                            modifier = Modifier.fillMaxSize(),
-                            bottomInset = 0.dp,
-                        )
-                    }
+                    Spacer(Modifier.height(10.dp))
+                    TrafficChart(
+                        down = downSamples,
+                        up = upSamples,
+                        active = connected,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
                 }
             }
 

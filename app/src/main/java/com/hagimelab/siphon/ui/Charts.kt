@@ -190,45 +190,33 @@ internal object TrafficTrend {
 
     var down by mutableStateOf(List(N) { 0f })
     var up by mutableStateOf(List(N) { 0f })
-    var lastTick = 0L
 
     fun reset() {
         down = List(N) { 0f }
         up = List(N) { 0f }
-        lastTick = 0L
     }
 
-    /** 一次统计周期结束：窗口左移一格，右端补一个 EMA 平滑后的采样点。 */
-    fun push(rawDown: Float, rawUp: Float, gap: Int) {
-        var d = down
-        var u = up
-        // 统计停摆时 tick 会跳号：补几帧缓降，绝不用 0 填坑，避免曲线被拦腰截断
-        if (lastTick > 0L && gap in 2..8) {
-            repeat(gap - 1) {
-                d = d.drop(1) + (d.lastOrNull() ?: 0f) * 0.6f
-                u = u.drop(1) + (u.lastOrNull() ?: 0f) * 0.6f
-            }
-        }
-        val prevDown = d.lastOrNull() ?: 0f
-        d = d.drop(1) + (if (rawDown <= 0f) prevDown * 0.5f else prevDown * 0.28f + rawDown * 0.72f)
-        val prevUp = u.lastOrNull() ?: 0f
-        u = u.drop(1) + (if (rawUp <= 0f) prevUp * 0.5f else prevUp * 0.28f + rawUp * 0.72f)
-        down = d
-        up = u
+    /**
+     * 每秒推进一格，写入这一秒内 5Hz 速率读数的平均值。
+     * 只做时间窗左移 + 补真实均值：不再做 EMA 平滑或停摆补帧，
+     * 曲线上每一格都对应真实的一秒平均速率，峰值也按真实值等比绘制。
+     */
+    fun push(downRate: Float, upRate: Float) {
+        down = down.drop(1) + max(0f, downRate)
+        up = up.drop(1) + max(0f, upRate)
     }
 }
 
 /**
- * 一段走势的量程：只取窗口峰值再留 15% 余量，并设一个下限。
+ * 纵轴「满格」量程：从 1 KB/s 起按 2 倍档位往上取，保证峰值 ≤ 满格的 ~91%。
  *
- * 这里特意不用均值兜底——均值随窗口滑动每帧都在微变，
- * 量程跟着微变会让整条曲线持续纵向"呼吸"，看起来就是抖。
- * 峰值则是阶跃变化的，配合下面的"升快降慢"就能稳住。
+ * - 固定档位（而不是 max×1.15）避免 3 B/s 的小抖动被拉成顶天立地的大山峰；
+ * - 下行 / 上行共用同一把尺，两条曲线的高低可以直接比较。
  */
-
-internal fun chartPeakOf(values: List<Float>, floor: Float): Float {
-    val mx = values.maxOrNull() ?: 0f
-    return max(mx * 1.15f, floor)
+internal fun nicePeak(v: Float): Float {
+    var p = 1024f
+    while (p < v * 1.10f && p < 1024f * 1024f * 1024f) p *= 2f
+    return p
 }
 
 @Composable
@@ -237,22 +225,9 @@ internal fun TrafficChart(
     up: List<Float>,
     active: Boolean,
     modifier: Modifier = Modifier,
-    bottomInset: Dp = 0.dp,
 ) {
-    // 采样窗口每 tick 整体左移一格、右侧补一个新点。
-    // 关键：不做逐点插值。相邻两帧的同一下标其实是不同采样点，
-    // 插值会让 28 个点同时往左爬、形状互相拉扯，看起来就是在抖。
-    // 改成真正的横向滚动——整条曲线先摆到"上一格"的位置，再滑回来；
-    // 数据本身也正好左移了一格，两者抵消，曲线形状全程冻结，只做平移。
-    //
-    // 偏移量完全由时钟推进，不再用 Animatable + remember(down)：
-    // 那种写法每个 tick 都会重建一个 Animatable(1f)，动画跑到一半就被腰斩；
-    // 而 scheduleAtFixedRate 在 Android 上本来就不精确（GC、JNI 都会让周期抖动）。
-    //
-    // 起点用 remember(down) 同步取 —— 这点很关键：
-    // 换成 LaunchedEffect(down) 的话，它要等这一帧画完才跑，
-    // 于是每格末尾会先按旧起点算出一个已经归零的偏移、再猛地弹回 1，
-    // 就是左侧填满、右侧进新点时看到的那两下顿挫。
+    // 采样窗口每 tick 整体左移一格、右侧补一个新点，用时段平移代替逐点插值：
+    // 整条曲线先停在「上一格」，再在一秒内滑回当前格，与数据左移一格正好抵消。
     val tickAt = remember(down) { System.nanoTime() }
     var prevTickAt by remember { mutableLongStateOf(0L) }
     var tickGap by remember { mutableFloatStateOf(1f) }
@@ -261,12 +236,9 @@ internal fun TrafficChart(
         if (tickAt != prevTickAt) {
             if (prevTickAt != 0L) {
                 val measured = (tickAt - prevTickAt) / 1_000_000_000f
-                // 只接受合理区间，避免统计停摆补帧后的异常间隔把滚动速度带偏
                 if (measured in 0.35f..2.5f) tickGap = measured
             }
             prevTickAt = tickAt
-            // 新数据的这一帧必须立刻站到"上一格"，不能等下一帧 withFrameNanos 再算：
-            // 否则这一帧会拿上一轮归零的偏移去画已经左移过的数据，曲线先左跳一格再弹回来。
             slideNow.floatValue = 1f
         }
     }
@@ -280,140 +252,164 @@ internal fun TrafficChart(
             }
         }
     }
-    val peakDownTarget = remember(down) { chartPeakOf(down, 1024f) }
-    val peakUpTarget = remember(up) { chartPeakOf(up, 48f) }
-    val peakDownAnim = remember { Animatable(1024f) }
-    val peakUpAnim = remember { Animatable(48f) }
-    // 量程升要快，否则突然来一波大流量会把峰削平；
-    // 降要慢，否则尖峰滑出窗口时整条曲线会跟着纵向缩一下。
-    // 上升也别太快：曲线生长期峰值每秒抬一次，200ms 会变成一格一格地弹。
-    LaunchedEffect(peakDownTarget) {
-        val growing = peakDownTarget > peakDownAnim.value
-        peakDownAnim.animateTo(peakDownTarget, tween(if (growing) 420 else 2200, easing = EaseOut))
+    val peakTarget = remember(down, up) {
+        val mx = max(down.maxOrNull() ?: 0f, up.maxOrNull() ?: 0f)
+        if (mx <= 0.5f) 1024f else nicePeak(mx)
     }
-    LaunchedEffect(peakUpTarget) {
-        val growing = peakUpTarget > peakUpAnim.value
-        peakUpAnim.animateTo(peakUpTarget, tween(if (growing) 420 else 2200, easing = EaseOut))
+    val peakAnim = remember { Animatable(1024f) }
+    // 量程升要快（别把新峰削平），降要慢（尖峰滑出窗口时整条曲线别跟着一缩）
+    LaunchedEffect(peakTarget) {
+        val growing = peakTarget > peakAnim.value
+        peakAnim.animateTo(peakTarget, tween(if (growing) 320 else 1800, easing = EaseOut))
     }
-    val peakDown = peakDownAnim.value
-    val peakUp = peakUpAnim.value
-    Canvas(modifier) {
-        val n = down.size
-        if (n < 2) return@Canvas
-        val w = size.width
-        val h = size.height
-        val padTop = 8.dp.toPx()
-        val baseY = h - 2.dp.toPx() - bottomInset.toPx()
-        val span = baseY - padTop
+    val hasData = active && (down.any { it > 0.5f } || up.any { it > 0.5f })
+    val shape = RoundedCornerShape(16.dp)
 
-        // slide 从 1 走到 0：起步时整条曲线停在上一格，收尾时归位到当前格
-        val slideV = slideNow.floatValue
-        fun xAt(i: Int) = w * (i + slideV) / (n - 1).toFloat()
-
-        // 一条 Catmull-Rom 转贝塞尔的平滑器，上下行共用同一套插值，
-        // 保证两条线的曲率语言完全一致，只是量程与线型不同。
-        fun pathOf(values: FloatArray, peak: Float): Path {
-            fun yAt(i: Int) = baseY - (values[i] / peak).coerceIn(0f, 1f) * span
-            val p = Path()
-            p.moveTo(xAt(0), yAt(0))
-            for (i in 0 until n - 1) {
-                val p0x = xAt(max(i - 1, 0)); val p0y = yAt(max(i - 1, 0))
-                val p1x = xAt(i); val p1y = yAt(i)
-                val p2x = xAt(i + 1); val p2y = yAt(i + 1)
-                val p3x = xAt(minOf(i + 2, n - 1)); val p3y = yAt(minOf(i + 2, n - 1))
-                p.cubicTo(
-                    p1x + (p2x - p0x) / 6f, p1y + (p2y - p0y) / 6f,
-                    p2x - (p3x - p1x) / 6f, p2y - (p3y - p1y) / 6f,
-                    p2x, p2y,
-                )
-            }
-            return p
-        }
-
-        val downVals = down.toFloatArray()
-        val upVals = up.toFloatArray()
-        val hasData = active && (downVals.any { it > 0.5f } || upVals.any { it > 0.5f })
-
-        // 基线 + 量程刻度：三条极淡虚线，给曲线一个参考系
-        if (hasData) {
-            drawLine(HairlineStrong, Offset(0f, baseY), Offset(w, baseY), strokeWidth = 1.dp.toPx())
-            repeat(3) { k ->
-                val y = baseY - span * (k + 1) / 4f
-                drawLine(
-                    color = Color.Black.copy(alpha = 0.07f),
-                    start = Offset(0f, y),
-                    end = Offset(w, y),
-                    strokeWidth = 1.dp.toPx(),
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 7.dp.toPx())),
-                )
-            }
-        }
-
-        if (!hasData) {
-            // 没有流量时不画一条看不见的平线，改成区间的虚线占位，明确告诉用户「这里会有走势」
-            val midY = (baseY + padTop) / 2f
-            drawLine(
-                color = Text3.copy(alpha = 0.22f),
-                start = Offset(0f, midY),
-                end = Offset(w, midY),
-                strokeWidth = 1.2.dp.toPx(),
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(5.dp.toPx(), 6.dp.toPx()), 0f),
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(Surface2)
+            .border(1.5.dp, Ink.copy(alpha = 0.78f), shape)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        // 图例 + 满格刻度：两条线共用一把尺，量程直接标出来，不再只靠猜
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(7.dp).clip(CircleShape).background(Ink))
+            Spacer(Modifier.width(5.dp))
+            Text("下载", style = metaStyle(Text2))
+            Spacer(Modifier.width(12.dp))
+            Box(Modifier.size(7.dp).clip(CircleShape).background(PinkDeep))
+            Spacer(Modifier.width(5.dp))
+            Text("上传", style = metaStyle(Text2))
+            Spacer(Modifier.weight(1f))
+            Text(
+                "满格 ${byteText(peakAnim.value.roundToLong())}/s",
+                style = dataStyle(10, Text3, FontWeight.Normal),
+                maxLines = 1,
             )
-            return@Canvas
         }
+        Spacer(Modifier.height(6.dp))
+        Box(Modifier.fillMaxWidth().height(52.dp)) {
+            Canvas(Modifier.fillMaxSize().graphicsLayer { clip = true }) {
+                val n = down.size
+                val w = size.width
+                val h = size.height
+                val padTop = 6.dp.toPx()
+                val baseY = h - 2.dp.toPx()
+                val span = baseY - padTop
 
-        val downPath = pathOf(downVals, peakDown)
-        val upPath = pathOf(upVals, peakUp)
+                // 参考系：三条手绘感虚线 + 一条基线，空数据时也把刻度骨架画出来
+                repeat(3) { k ->
+                    val y = baseY - span * (k + 1) / 4f
+                    drawLine(
+                        color = Ink.copy(alpha = 0.13f),
+                        start = Offset(0f, y),
+                        end = Offset(w, y),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(3.dp.toPx(), 5.dp.toPx())),
+                    )
+                }
+                drawLine(
+                    color = Ink.copy(alpha = 0.38f),
+                    start = Offset(0f, baseY),
+                    end = Offset(w, baseY),
+                    strokeWidth = 1.5.dp.toPx(),
+                )
+                if (!hasData || n < 2) return@Canvas
 
-        // 下行：实线 + 贴着曲线往下铺的一层同色渐变
-        val fill = Path().apply {
-            addPath(downPath)
-            lineTo(xAt(n - 1), baseY)
-            lineTo(xAt(0), baseY)
-            close()
+                val peak = peakAnim.value.coerceAtLeast(1f)
+                val slideV = slideNow.floatValue
+                // 新点落在右缘内 padX 处（而不是滑出画布外）：末端圆点始终完整可见，
+                // 新样本到点后在右缘出现，整条曲线向左推进一格。
+                val padX = 6.dp.toPx()
+                val plotW = w - padX * 2
+                fun xAt(i: Int) = padX + plotW * (i + slideV - 1f) / (n - 1).toFloat()
+                fun yAt(v: Float) = baseY - (v / peak).coerceIn(0f, 1f) * span
+
+                // Catmull-Rom 转贝塞尔：两条线共用同一套插值，曲率语言一致
+                fun pathOf(values: List<Float>): Path {
+                    val p = Path()
+                    p.moveTo(xAt(0), yAt(values[0]))
+                    for (i in 0 until n - 1) {
+                        val p0x = xAt(max(i - 1, 0)); val p0y = yAt(values[max(i - 1, 0)])
+                        val p1x = xAt(i); val p1y = yAt(values[i])
+                        val p2x = xAt(i + 1); val p2y = yAt(values[i + 1])
+                        val p3x = xAt(minOf(i + 2, n - 1)); val p3y = yAt(values[minOf(i + 2, n - 1)])
+                        p.cubicTo(
+                            p1x + (p2x - p0x) / 6f, p1y + (p2y - p0y) / 6f,
+                            p2x - (p3x - p1x) / 6f, p2y - (p3y - p1y) / 6f,
+                            p2x, p2y,
+                        )
+                    }
+                    return p
+                }
+
+                val downPath = pathOf(down)
+                val upPath = pathOf(up)
+
+                // 下载线下方铺一层腮红粉渐变（贴纸色），让主曲线有体积感
+                val fill = Path().apply {
+                    addPath(downPath)
+                    lineTo(xAt(n - 1), baseY)
+                    lineTo(xAt(0), baseY)
+                    close()
+                }
+                drawPath(
+                    fill,
+                    brush = Brush.verticalGradient(
+                        0f to Pink.copy(alpha = 0.50f),
+                        1f to Pink.copy(alpha = 0.04f),
+                    ),
+                )
+
+                // 上传：粉深色实线压在下层；下载：墨色粗实线是主线
+                drawPath(
+                    upPath,
+                    color = PinkDeep,
+                    style = Stroke(width = 2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+                drawPath(
+                    downPath,
+                    color = Ink,
+                    style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+                )
+
+                // 末端标记：白底墨圈圆点（贴纸式）+ 垂到基线的虚线
+                val lastX = xAt(n - 1)
+                if (lastX in -8f..(w + 8f)) {
+                    val upY = yAt(up[n - 1])
+                    drawCircle(Surface, 4.6.dp.toPx(), Offset(lastX, upY))
+                    drawCircle(PinkDeep, 4.6.dp.toPx(), Offset(lastX, upY), style = Stroke(width = 2.dp.toPx()))
+                    drawCircle(PinkDeep, 1.6.dp.toPx(), Offset(lastX, upY))
+
+                    val downY = yAt(down[n - 1])
+                    drawLine(
+                        color = Ink.copy(alpha = 0.20f),
+                        start = Offset(lastX, downY),
+                        end = Offset(lastX, baseY),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 3.dp.toPx())),
+                    )
+                    drawCircle(Surface, 5.4.dp.toPx(), Offset(lastX, downY))
+                    drawCircle(Ink, 5.4.dp.toPx(), Offset(lastX, downY), style = Stroke(width = 2.2.dp.toPx()))
+                    drawCircle(Ink, 2.dp.toPx(), Offset(lastX, downY))
+                }
+            }
+            if (!hasData) {
+                Text(
+                    if (active) "等待流量…" else "未连接",
+                    style = metaStyle(Text3),
+                    modifier = Modifier.align(Alignment.Center),
+                )
+            }
         }
-        drawPath(
-            fill,
-            brush = Brush.verticalGradient(
-                0f to Ink.copy(alpha = 0.18f),
-                1f to Color.Transparent,
-            ),
-        )
-
-        // 上行：细一档的虚线压在下行下面，只交代趋势，不抢主线
-        drawPath(
-            upPath,
-            color = Text2.copy(alpha = 0.55f),
-            style = Stroke(
-                width = 1.6.dp.toPx(),
-                cap = StrokeCap.Round,
-                join = StrokeJoin.Round,
-                pathEffect = PathEffect.dashPathEffect(floatArrayOf(6.dp.toPx(), 5.dp.toPx())),
-            ),
-        )
-        drawPath(
-            downPath,
-            color = Ink,
-            style = Stroke(width = 2.4.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
-        )
-
-        // 末端：上行一枚小灰点，下行白点压黑晕 + 一条垂到基线的虚线
-        // 用 xAt(n-1) 而不是画布右边缘——滚动过程中新点要从右侧滑进来
-        val lastX = xAt(n - 1)
-        val upLastY = baseY - (upVals[n - 1] / peakUp).coerceIn(0f, 1f) * span
-        drawCircle(Text2.copy(alpha = 0.20f), radius = 4.dp.toPx(), center = Offset(lastX, upLastY))
-        drawCircle(Text2, radius = 1.6.dp.toPx(), center = Offset(lastX, upLastY))
-
-        val downLastY = baseY - (downVals[n - 1] / peakDown).coerceIn(0f, 1f) * span
-        drawLine(
-            color = Ink.copy(alpha = 0.16f),
-            start = Offset(lastX, downLastY),
-            end = Offset(lastX, baseY),
-            strokeWidth = 1.dp.toPx(),
-            pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 4.dp.toPx())),
-        )
-        drawCircle(Ink.copy(alpha = 0.22f), radius = 6.dp.toPx(), center = Offset(lastX, downLastY))
-        drawCircle(Color.White, radius = 2.4.dp.toPx(), center = Offset(lastX, downLastY))
+        Spacer(Modifier.height(4.dp))
+        Row(Modifier.fillMaxWidth()) {
+            Text("前 28 秒", style = dataStyle(10, Text3, FontWeight.Normal))
+            Spacer(Modifier.weight(1f))
+            Text("现在", style = dataStyle(10, Text3, FontWeight.Normal))
+        }
     }
 }
 

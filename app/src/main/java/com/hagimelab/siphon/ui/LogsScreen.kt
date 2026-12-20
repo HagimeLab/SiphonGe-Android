@@ -279,55 +279,112 @@ internal fun LogsScreen(state: VpnState, onToast: (String) -> Unit) {
                 }
             }
         } else {
-            itemsIndexed(filtered, key = { _, line -> line.key }) { i, line ->
-                Column(Modifier.padding(horizontal = 20.dp)) {
+            itemsIndexed(filtered, key = { _, line -> line.key }) { _, line ->
+                Box(Modifier.padding(horizontal = 20.dp, vertical = 5.dp)) {
                     LogRow(line)
-                    if (i < filtered.lastIndex) {
-                        Box(
-                            Modifier
-                                .fillMaxWidth()
-                                .padding(start = 70.dp)
-                                .height(1.dp)
-                                .background(Hairline),
-                        )
-                    }
                 }
             }
         }
     }
 }
 
+/**
+ * 单条日志：贴纸小卡片（白底 + 1.5dp 墨描边 + 硬阴影）。
+ * 头部一行放「级别圆点 · 时间 · [模块]标签 · 警告/错误徽章」，正文单独一段。
+ */
 @Composable
 internal fun LogRow(line: LogLine) {
-    val lvColor = when (line.level) {
+    val levelColor = when (line.level) {
         "error" -> Red
         "warning" -> Amber
         else -> Text3
     }
-    Row(Modifier.fillMaxWidth().padding(vertical = 9.dp)) {
+    val levelLabel = when (line.level) {
+        "error" -> "错误"
+        "warning" -> "警告"
+        else -> ""
+    }
+    val levelBg = when (line.level) {
+        "error" -> RedSoft
+        "warning" -> AmberSoft
+        else -> Surface3
+    }
+    // 内核日志常用「[模块] 详情」格式：把模块名拆成小标签，正文单独排版
+    val parsed = remember(line.text) {
+        val m = Regex("^\\[([^\\]]{1,14})]\\s*").find(line.text)
+        if (m != null) m.groupValues[1] to line.text.substring(m.range.last + 1)
+        else null to line.text
+    }
+    val tag = parsed.first
+    val body = parsed.second
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .surfaceCard(
+                radius = 16.dp,
+                // 必须用不透明底色：surfaceCard 的硬阴影画在同一矩形内，半透明底会把墨色透出来发灰
+                color = if (line.level == "error") lerp(Surface, RedSoft, 0.65f) else Surface,
+            )
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier
+                    .size(9.dp)
+                    .clip(CircleShape)
+                    .background(levelColor)
+                    .border(1.5.dp, Ink, CircleShape),
+            )
+            Spacer(Modifier.width(6.dp))
+            Text(
+                line.time,
+                style = dataStyle(11, Text3, FontWeight.Medium),
+                maxLines = 1,
+            )
+            if (tag != null) {
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(Surface2)
+                        .border(1.25.dp, Ink.copy(alpha = 0.82f), RoundedCornerShape(7.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        tag,
+                        color = TextMain,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (levelLabel.isNotEmpty()) {
+                Spacer(Modifier.width(6.dp))
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(levelBg)
+                        .border(1.25.dp, levelColor, RoundedCornerShape(7.dp))
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                ) {
+                    Text(
+                        levelLabel,
+                        color = levelColor,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.height(6.dp))
         Text(
-            line.time,
-            style = dataStyle(11, Text3, FontWeight.Normal),
-            modifier = Modifier.width(62.dp),
-            maxLines = 1,
-        )
-        Spacer(Modifier.width(8.dp))
-        Box(
-            Modifier
-                .padding(top = 3.dp)
-                .width(2.dp)
-                .height(20.dp)
-                .clip(RoundedCornerShape(1.dp))
-                .background(lvColor),
-        )
-        Spacer(Modifier.width(8.dp))
-        Text(
-            line.text,
-            color = if (line.level == "error") TextMain else Text2,
+            body,
+            color = if (line.level == "error" || line.level == "warning") TextMain else Text2,
             fontSize = 13.sp,
-            lineHeight = 20.sp,
-            fontFamily = Mono,
-            modifier = Modifier.weight(1f),
+            lineHeight = 19.sp,
+            fontWeight = if (line.level == "error") FontWeight.Medium else FontWeight.Normal,
         )
     }
 }

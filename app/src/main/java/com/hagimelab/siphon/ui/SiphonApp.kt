@@ -204,6 +204,11 @@ fun SiphonApp(
     var speedReport by remember { mutableStateOf<SpeedReport?>(null) }
     // 本轮已经测完但失败的节点：立即从「测速中」切成「超时」，不必等整组跑完
     var speedFailed by remember { mutableStateOf<Set<String>>(emptySet()) }
+    // 隐藏的单节点测速（开启时 / 打开节点面板时）：只刷新该节点延迟，不展示测速弹窗。
+    var silentPingJob by remember { mutableStateOf<Job?>(null) }
+    var silentPingToken by remember { mutableIntStateOf(0) }
+    var startupPingDone by remember { mutableStateOf(false) }
+    var nodeSheetPinged by remember { mutableStateOf(false) }
     var counts by remember { mutableStateOf(ConfigCounts(0, 0, 0)) }
     var summary by remember { mutableStateOf("—") }
 
@@ -243,16 +248,37 @@ fun SiphonApp(
         modeIndex = modes.indexOf(saved).coerceAtLeast(0)
     }
 
-    // 走势采样挂在页面容器之外：切 tab 只是把概览移出组合树，采样不能停
-    LaunchedEffect(state.tick) {
-        if (!state.running || state.tick <= 0L) return@LaunchedEffect
-        val prev = TrafficTrend.lastTick
-        TrafficTrend.lastTick = state.tick
-        TrafficTrend.push(
-            state.downRate.toFloat(),
-            state.upRate.toFloat(),
-            (state.tick - prev).toInt(),
-        )
+    // 走势采样挂在页面容器之外：切 tab 只是把概览移出组合树，采样不能停。
+    // 以 200ms 节拍读取 5Hz 速率流，累计满 1 秒取平均写入一个采样点：
+    // 每格 = 这一秒的真实平均速率（只取秒边界那一个瞬时值会漏掉突发）。
+    LaunchedEffect(Unit) {
+        var accDown = 0f
+        var accUp = 0f
+        var count = 0
+        var windowStart = 0L
+        while (true) {
+            delay(200)
+            if (!VpnStateHolder.state.value.running) {
+                accDown = 0f
+                accUp = 0f
+                count = 0
+                windowStart = 0L
+                continue
+            }
+            val now = System.nanoTime()
+            if (windowStart == 0L) windowStart = now
+            val r = VpnStateHolder.rates.value
+            accDown += r.downRate.toFloat()
+            accUp += r.upRate.toFloat()
+            count++
+            if ((now - windowStart) / 1_000_000L >= 1000L) {
+                TrafficTrend.push(accDown / count, accUp / count)
+                accDown = 0f
+                accUp = 0f
+                count = 0
+                windowStart = now
+            }
+        }
     }
     LaunchedEffect(state.running) {
         if (state.running) {
@@ -304,6 +330,60 @@ fun SiphonApp(
     }
 
     val stateRef = rememberUpdatedState(state)
+
+    fun cancelSilentPing() {
+        silentPingToken++
+        silentPingJob?.cancel()
+        silentPingJob = null
+    }
+
+    fun testGroupForNode(nodeName: String): String {
+        val groupTypes = setOf("select", "url-test", "fallback", "load-balance", "relay")
+        fun containsAsNode(g: ProxyGroupUi): Boolean = g.members.any {
+            it.name == nodeName && it.type.lowercase(Locale.US) !in groupTypes
+        }
+        val primary = groups.firstOrNull()?.name.orEmpty()
+        val pg = groups.firstOrNull { it.name == primary }
+        if (pg != null && containsAsNode(pg)) return primary
+        return groups.firstOrNull(::containsAsNode)?.name ?: primary
+    }
+
+    // 隐藏测速：只测当前选中的节点并回填延迟，不进入「测速中」整组状态，也不弹测速报告。
+    // 只有用户主动点「测速」才会弹出结果，这两次后台刷新保持静默。
+    fun startSilentPing(groupName: String, nodeName: String) {
+        if (!stateRef.value.running || testing != null) return
+        if (groupName.isBlank() || nodeName.isBlank()) return
+        if (isInfoNode(nodeName)) return
+        if (nodeName.equals("DIRECT", ignoreCase = true) || nodeName.equals("REJECT", ignoreCase = true)) return
+        val kind = groups.asSequence()
+            .flatMap { it.members.asSequence() }
+            .firstOrNull { it.name == nodeName }
+            ?.type?.lowercase(Locale.US).orEmpty()
+        if (kind == "direct" || kind == "reject" || kind in setOf("select", "url-test", "fallback", "load-balance")) return
+        silentPingToken++
+        val token = silentPingToken
+        silentPingJob?.cancel()
+        silentPingJob = scope.launch {
+            val ms = withContext(Dispatchers.IO) {
+                runCatching {
+                    var r = Bridge.testNodeDelay(
+                        groupName, nodeName, SPEED_TARGET_URLS[0].first, SPEED_TARGET_URLS[0].second
+                    )
+                    if (r == -5L && silentPingToken == token) {
+                        r = Bridge.testNodeDelay(
+                            groupName, nodeName, SPEED_TARGET_URLS[1].first, SPEED_TARGET_URLS[1].second
+                        )
+                    }
+                    r
+                }.getOrDefault(-9L)
+            }
+            if (silentPingToken == token && stateRef.value.running && ms > 0L) {
+                delays = delays + (nodeName to ms)
+            }
+            if (silentPingToken == token) silentPingJob = null
+        }
+    }
+
     LaunchedEffect(Unit) {
         // 升级迁移：旧版明文订阅/索引就地加密；断开状态下清掉遗留的运行时明文 config.yaml
         withContext(Dispatchers.IO) {
@@ -392,6 +472,44 @@ fun SiphonApp(
     // activeNode 也进 key：健康检查每轮（约 3 分钟）把「自动选择」切到更快的节点后，
     // 出口 IP 必须跟着换，否则界面还挂着上一个节点的地址。
     val primaryGroup = groups.firstOrNull()?.name.orEmpty()
+    // 开启 VPN 后隐藏测速一次当前选中的节点：只回填延迟，不弹测速菜单/报告。
+    // 等 groups 加载出 activeNode 再触发；每次连接只触发一次。
+    LaunchedEffect(state.running, primaryGroup, activeNode) {
+        if (!state.running) {
+            startupPingDone = false
+            cancelSilentPing()
+            return@LaunchedEffect
+        }
+        if (startupPingDone) return@LaunchedEffect
+        if (primaryGroup.isBlank() || activeNode.isBlank()) return@LaunchedEffect
+        if (isInfoNode(activeNode) ||
+            activeNode.equals("DIRECT", ignoreCase = true) ||
+            activeNode.equals("REJECT", ignoreCase = true)
+        ) {
+            startupPingDone = true
+            return@LaunchedEffect
+        }
+        startupPingDone = true
+        startSilentPing(testGroupForNode(activeNode), activeNode)
+    }
+    // 打开节点面板时同样静默刷新当前节点延迟，节点列表直接显示，不弹测速结果。
+    LaunchedEffect(nodeSheetOpen, state.running, primaryGroup, activeNode) {
+        if (!nodeSheetOpen) {
+            nodeSheetPinged = false
+            return@LaunchedEffect
+        }
+        if (nodeSheetPinged || !state.running) return@LaunchedEffect
+        if (primaryGroup.isBlank() || activeNode.isBlank()) return@LaunchedEffect
+        if (isInfoNode(activeNode) ||
+            activeNode.equals("DIRECT", ignoreCase = true) ||
+            activeNode.equals("REJECT", ignoreCase = true)
+        ) {
+            nodeSheetPinged = true
+            return@LaunchedEffect
+        }
+        nodeSheetPinged = true
+        startSilentPing(testGroupForNode(activeNode), activeNode)
+    }
     // networkWaiting 进 key：断网等待期间清空旧出口画像，网络恢复后立即重查（BUG-13）
     LaunchedEffect(state.running, state.networkWaiting, egressTick, primaryGroup, activeNode) {
         if (!state.running || state.networkWaiting || primaryGroup.isEmpty()) {
@@ -426,6 +544,7 @@ fun SiphonApp(
     fun cancelSpeedTest() {
         if (testing == null) return
         speedToken++
+        cancelSilentPing()
         // 先让 Go 侧取消在飞拨号的 ctx：阻塞的 native 调用本身没法被 Job.cancel 打断
         runCatching { Bridge.cancelSpeedTest() }
         SiphonVpnService.speedTestActive = false
@@ -445,6 +564,8 @@ fun SiphonApp(
             k != "direct" && k != "reject"
         }
         if (targets.isEmpty()) { toast = "没有可测速的节点"; return }
+        // 用户主动测速接管当前节点刷新，隐藏测速的迟到结果直接作废。
+        cancelSilentPing()
         testing = group.name
         speedReport = null
         speedFailed = emptySet()
@@ -695,13 +816,6 @@ fun SiphonApp(
                 }
 
                 ToastHost(toast, Modifier.align(Alignment.TopCenter))
-                SpeedReportHost(
-                    report = speedReport,
-                    onDismiss = { speedReport = null },
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                )
             }
             DockTabBar(tab = tab, onSelect = { tab = it })
         }
@@ -838,6 +952,17 @@ fun SiphonApp(
                 },
             )
         }
+
+        // 测速结果浮层放在所有面板之上：用户点「测速」后即使节点面板仍开着，也能看到结果卡片。
+        // 隐藏测速（开启时/打开节点页）不写 speedReport，所以不会触发这个弹窗。
+        SpeedReportHost(
+            report = speedReport,
+            onDismiss = { speedReport = null },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(horizontal = 16.dp, vertical = 10.dp)
+                .navigationBarsPadding(),
+        )
     }
 }
 
