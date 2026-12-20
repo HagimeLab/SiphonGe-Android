@@ -18,6 +18,11 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 
 class MainActivity : ComponentActivity() {
 
+    companion object {
+        /** 快捷设置磁贴首次连接需要授权时带过来的标记：进前台后自动走授权 + 连接流程。 */
+        const val EXTRA_AUTO_CONNECT = "auto_connect"
+    }
+
     private val consent = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { r ->
         if (r.resultCode == Activity.RESULT_OK) {
             send(SiphonVpnService.ACTION_START)
@@ -57,6 +62,24 @@ class MainActivity : ComponentActivity() {
                 )
             }
         }
+        handleTileAutoConnect(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleTileAutoConnect(intent)
+    }
+
+    /** 消费磁贴带来的 AUTO_CONNECT 标记（只触发一次，避免旋转 / 重建重复连接）。 */
+    private fun handleTileAutoConnect(intent: Intent?) {
+        if (intent?.getBooleanExtra(EXTRA_AUTO_CONNECT, false) != true) return
+        intent.removeExtra(EXTRA_AUTO_CONNECT)
+        // 已在连接 / 已连接时不再叠加第二次请求
+        val cur = VpnStateHolder.state.value
+        android.util.Log.i("SiphonTile", "AUTO_CONNECT consumed (running=${cur.running} connecting=${cur.connecting})")
+        if (cur.running || cur.connecting || SiphonVpnService.running) return
+        requestConnect()
     }
 
     private fun requestConnect() {

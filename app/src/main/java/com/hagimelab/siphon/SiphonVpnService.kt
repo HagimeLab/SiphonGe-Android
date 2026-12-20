@@ -1153,7 +1153,7 @@ private fun applyPerApp(builder: Builder) {
         return NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle("SiphonGe")
             .setContentText(text)
-            .setSmallIcon(R.drawable.ic_stat_siphon)
+            .setSmallIcon(R.drawable.ic_mascot_line)
             .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
