@@ -73,7 +73,13 @@ func EgressJSON(group string, timeoutMs int32) string {
 			return `{"error":"vpn-down"}`
 		}
 		if attempt > 0 {
-			time.Sleep(250 * time.Millisecond)
+			timer := time.NewTimer(250 * time.Millisecond)
+			select {
+			case <-timer.C:
+			case <-baseCtx.Done():
+				timer.Stop()
+				return `{"error":"vpn-down"}`
+			}
 		}
 		remain := time.Until(deadline)
 		if remain <= 0 {

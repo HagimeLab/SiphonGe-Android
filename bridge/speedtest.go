@@ -130,7 +130,7 @@ const delayTargetFailed int64 = -5
 //   - 标记 outbound.WithProbe：VLESS / Hysteria2 探测不再重试 + 退避；
 //   - 注册到 CancelSpeedTest，UI 取消时能立刻中断在飞的拨号/读取。
 func measureDelay(ob outbound.Outbound, t delayTarget, timeout time.Duration) int64 {
-	return measureDelayNamed(ob, "", t, timeout)
+	return measureDelayNamed(context.Background(), ob, "", t, timeout)
 }
 
 // errProbeDialStage 标记“经由节点拨到目标”这一步失败，用来区分节点/传输失败(-1)
@@ -140,7 +140,7 @@ var errProbeDialStage = errors.New("probe dial stage")
 // precheckServerTCP 在完整握手前先做一次 1s 的廉价 TCP 可达性检查，对齐 v2rayNG
 // SpeedtestManager.socketConnectTime：死节点在 1s 内直接判负，不再把 3.5s 预算
 // 全耗在 TLS/重试上。UDP 承载的协议（hysteria2 / tuic / wireguard）跳过。
-func precheckServerTCP(ob outbound.Outbound, timeout time.Duration) error {
+func precheckServerTCP(parentCtx context.Context, ob outbound.Outbound, timeout time.Duration) error {
 	switch strings.ToLower(ob.Kind()) {
 	case "hysteria2", "tuic", "wireguard":
 		return nil
@@ -155,7 +155,7 @@ func precheckServerTCP(ob outbound.Outbound, timeout time.Duration) error {
 		return nil
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 	dialer := netx.Dialer(timeout)
 
@@ -202,19 +202,30 @@ func precheckServerTCP(ob outbound.Outbound, timeout time.Duration) error {
 	return lastErr
 }
 
-func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeout time.Duration) int64 {
+func measureDelayNamed(parentCtx context.Context, ob outbound.Outbound, label string, t delayTarget, timeout time.Duration) int64 {
 	logTag := label
 	if logTag == "" {
 		logTag = ob.Tag()
+	}
+	// 提前派生并注册取消函数，确保 DNS 预解析和 TCP 预检也能响应 CancelSpeedTest / Stop。
+	baseCtx, cancel := context.WithCancel(parentCtx)
+	defer cancel()
+	id := registerSpeedCancel(cancel)
+	defer unregisterSpeedCancel(id)
+	if baseCtx.Err() != nil {
+		return -1
 	}
 	// 测速前预解析节点域名：节点域名多为短 TTL 动态 DNS，首次查询在移动网络
 	// 上常要几百毫秒，算进延迟会让数值明显高于 v2rayNG/Clash；放在计时之外，
 	// 缓存命中后真正拨号即可复现真实握手+首包延迟。
 	if ap, ok := ob.(interface{ ServerAddr() string }); ok {
 		if host, _, err := net.SplitHostPort(ap.ServerAddr()); err == nil && net.ParseIP(host) == nil {
-			wctx, wcancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+			wctx, wcancel := context.WithTimeout(baseCtx, 1500*time.Millisecond)
 			_, werr := netx.ResolveCached(wctx, host)
 			wcancel()
+			if baseCtx.Err() != nil {
+				return -1
+			}
 			if werr != nil {
 				log.Printf("[测速] %s DNS 预解析 %s 失败: %v", logTag, host, werr)
 			}
@@ -222,16 +233,17 @@ func measureDelayNamed(ob outbound.Outbound, label string, t delayTarget, timeou
 	}
 	// 1s TCP 预检不计入延迟数值，只用来让死节点快速失败（与 v2rayNG 一致）。
 	t0 := time.Now()
-	if err := precheckServerTCP(ob, time.Second); err != nil {
-		log.Printf("[测速] %s TCP 预检失败(%s): %v", logTag, time.Since(t0).Round(time.Millisecond), err)
+	if err := precheckServerTCP(baseCtx, ob, time.Second); err != nil {
+		if baseCtx.Err() == nil {
+			log.Printf("[测速] %s TCP 预检失败(%s): %v", logTag, time.Since(t0).Round(time.Millisecond), err)
+		}
+		return -1
+	}
+	if baseCtx.Err() != nil {
 		return -1
 	}
 
 	deadline := time.Now().Add(timeout)
-	baseCtx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	id := registerSpeedCancel(cancel)
-	defer unregisterSpeedCancel(id)
 	ctx, cancel2 := context.WithDeadline(baseCtx, deadline)
 	defer cancel2()
 
@@ -369,6 +381,7 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 		return "{}"
 	}
 	timeout := time.Duration(timeoutMs) * time.Millisecond
+	baseCtx := lifeCtx
 
 	results := make(map[string]int64, len(g.Members))
 	var rmu sync.Mutex
@@ -394,9 +407,12 @@ func TestGroupDelay(group string, targetURL string, timeoutMs int32) string {
 			sem <- struct{}{}
 			defer func() { <-sem }()
 
-			ms := measureDelayNamed(ob, name, tgt, timeout)
+			ms := measureDelayNamed(baseCtx, ob, name, tgt, timeout)
 			if ms <= 0 {
 				ms = -1
+			} else {
+				// 成功的测速结果写回健康统计，打开节点页/轮询分组时能直接显示。
+				r.RecordNodeDelay(group, name, time.Duration(ms)*time.Millisecond)
 			}
 			rmu.Lock()
 			results[name] = ms
@@ -462,7 +478,7 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 	}
 	defer lease.Release()
 
-	ms := measureDelayNamed(lease.OB, member, tgt, timeout)
+	ms := measureDelayNamed(lifeCtx, lease.OB, member, tgt, timeout)
 	if ms <= 0 {
 		// 保留 -5（目标级失败），让 Kotlin 侧知道可以换备用测速目标重试
 		if ms == delayTargetFailed {
@@ -470,21 +486,11 @@ func TestNodeDelay(group string, member string, targetURL string, timeoutMs int3
 		}
 		return -1
 	}
+	// 成功的测速结果写回健康统计，供节点页通过 ProxiesJSON 自动显示延迟。
+	r.RecordNodeDelay(group, member, time.Duration(ms)*time.Millisecond)
 	return ms
 }
 
-// TrafficJSON 返回实时流量与活跃连接数 JSON：{"up":0,"down":0,"active":0}。
-// EgressJSON 用指定分组的出口查一次真实出口 IP，并带上这个 IP 的属性。
-//
-// 为什么必须在内核里做：VpnService 用 addDisallowedApplication 把 App 自己
-// 排除在隧道之外，Kotlin 侧直接发请求永远走物理网卡，查到的是本机公网 IP，
-// 而不是节点出口。
-//
-// 分两步：
-//  1. 1.1.1.1/cdn-cgi/trace —— 固定 IP 的纯文本端点，不吃 DNS 污染，拿真实出口 IP；
-//  2. ip-api.com 查这个 IP 的归属、ISP、是否机房、是否代理。
-//
-// 任一步失败都在返回值里带 error 字段，UI 按「未知」处理。
 // FailoverGroup 上报分组「真实出口探测失败」：把当前成员标记为不可用并切到组内下一个
 // 已知存活（其次未探测）的节点。返回新选中的成员名；没有可替换成员时返回空串。
 func FailoverGroup(group string) string {
@@ -494,5 +500,9 @@ func FailoverGroup(group string) string {
 	if cur == nil || cur.Router() == nil || strings.TrimSpace(group) == "" {
 		return ""
 	}
-	return cur.Router().Failover(group)
+	moved := cur.Router().Failover(group)
+	if moved != "" && runCfgPath != "" {
+		savePersistedSelection(cur.Router(), runCfgPath)
+	}
+	return moved
 }

@@ -115,6 +115,12 @@ func Start(cfgPath string, fd int32) error {
 		runCfgPath = ""
 		return err
 	}
+	if saved := loadPersistedSelection(cfgPath); saved.Member != "" || saved.Node != "" {
+		started.Router().RestoreStartupSelection(saved.Group, saved.Member, saved.Node)
+		if saved.Node != "" {
+			log.Printf("[选点] 恢复上次选择：%s（%s）", saved.Node, saved.Member)
+		}
+	}
 	inst = started
 	if p, aerr := filepath.Abs(cfgPath); aerr == nil {
 		runCfgPath = filepath.Clean(p)
@@ -186,6 +192,10 @@ func Stop() {
 	}
 	mu.Lock()
 	cur := inst
+	if cur != nil && runCfgPath != "" {
+		// 断开前把当前实际选中的节点落盘，下次开启优先从它恢复。
+		savePersistedSelection(cur.Router(), runCfgPath)
+	}
 	inst = nil
 	runCfgPath = ""
 	if lifeCancel != nil {

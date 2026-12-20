@@ -103,6 +103,9 @@ func SelectProxy(group string, member string) error {
 	if !cur.Router().SelectGroup(group, member) {
 		return fmt.Errorf("切换失败：分组 %q 或节点 %q 不存在", group, member)
 	}
+	if runCfgPath != "" {
+		savePersistedSelection(cur.Router(), runCfgPath)
+	}
 	return nil
 }
 
