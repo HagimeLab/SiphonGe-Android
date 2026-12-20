@@ -103,3 +103,46 @@
 - `21_tap_on_1_5s.png` / `17_tap_on.png`：点按开启 → 1.5s 内已连接，速率数字完整不裁切。
 - `23_drag_left_off.png`：连接态左甩断开 → 未连接。
 - 收尾已恢复 `MainActivity` 的 `FLAG_SECURE` 并重新构建安装（截屏输出为空，防截屏生效）。
+## 8. 流量图表重做 + 日志贴纸卡片（2026-12-19）
+
+### 8.1 流量波状图（`ui/Charts.kt` · `TrafficTrend` / `nicePeak` / `TrafficChart`）
+
+旧图问题：EMA 平滑把小抖动抹平成「大山峰」、纵轴无刻度（3 B/s 也能拉满半屏）、灰虚线网格 + 细线 + 灰圆点与手绘贴纸风脱节、无卡片容器。
+
+- **采样**：`SiphonApp` 改订 `VpnStateHolder.rates`（5Hz 窗均值），每 1 秒累计求真实均值再 `TrafficTrend.push(down, up)`；未运行时清零。`TrafficTrend` 变为 28 点纯滑窗（去掉 EMA / 补帧 / `lastTick`）。
+- **量程**：`nicePeak(v)` 从 1024 B/s 起按 ×2 档取 ≥`v×1.10` 的满格值，下行/上行共用同一把尺；量程上升 320ms、下降 1800ms，尖峰滑出窗口时曲线不会跟着缩。
+- **视觉**：自包含贴纸面板（16dp 圆角、`Surface2` 底、1.5dp 墨描边、12/9dp 内边距）：顶部图例「● 下载 ● 上传 … 满格 X/s」；3 条墨色低透明虚线网格 + 基线；下载=墨色 2.6dp 实线 + 线下粉色渐变填充，上传=`PinkDeep` 2dp 实线；末端白底墨圈/粉圈圆点（贴纸式）+ 垂到基线的虚线；底部「前 28 秒 … 现在」；空数据显示居中「等待流量… / 未连接」。
+- **滚动**：保留 1 秒时段平移（`withFrameNanos` + `slideNow`），坐标域改为在画布内缩进 `padX=6dp`（`x = padX + plotW*(i+slideV-1)/(n-1)`）：新样本直接落在右缘，末端圆点始终完整可见，不再被裁成半圆弧。
+- 调用点：`HomeScreen.HeroCard` 中直接 `TrafficChart(down, up, active=connected, Modifier.fillMaxWidth())`，去掉旧的 `Box(54dp)+bottomInset`。
+
+### 8.2 日志卡片（`ui/LogsScreen.kt` · `LogRow`）
+
+裸文本行改为贴纸小卡：`Box(padding h20,v5) → surfaceCard(radius=16dp, color=…) .padding(h12,v10)`。
+
+- 头部行：1.5dp 墨圈级别圆点（error=Red / warning=Amber / info=Text3）+ 时间 `dataStyle(11, Text3, Medium)` + `[模块]` 正则拆出的标签胶囊（`Surface2` 底 + 墨描边 7dp 圆角）+ warning/error 级别徽章（`AmberSoft`/`RedSoft` 底 + 描边 11sp Bold）。
+- 正文 13sp/19sp 默认无衬线（error Medium）。
+- **坑**：`surfaceCard` 的墨色硬阴影 `drawBehind` 与卡片同矩形，卡片底色必须是**不透明**的——error 用 `lerp(Surface, RedSoft, 0.65f)`（曾用 `RedSoft.copy(alpha=0.42f)` 导致整卡透墨发灰）。
+
+### 8.3 真机验证（`test-evidence/2026-12-19_chart_logs/`）
+
+- `03_connected_7s.png` / `14_connected.png` / `15_after_ping.png` / `17_chart_fixed.png`：连接后新图表——图例、满格 8.0/16.0 KB/s、墨线+粉线+粉填充、末端圆点完整。
+- `16_logs_fixed.png`：日志贴纸卡片，DNS 错误卡为不透明浅粉底，文字清晰。
+- 收尾已恢复 `MainActivity` 的 `FLAG_SECURE` 并重新构建安装（`screencap` 输出 0 字节，防截屏生效）。
+
+## 9. 控制中心快捷磁贴（2026-12-19）
+
+`SiphonTileService`（`android.service.quicksettings.TileService`）把代理启停搬到下拉控制中心，无需展开 App。
+
+- **入口**：控制中心编辑面板「按住并拖动即可添加图块」中新增「SiphonGe 代理」，磁贴标签 `SiphonGe`，图标 `drawable/ic_tile_siphon.xml`（与状态栏同源的猫耳头 `> <` 线稿，单色白）。
+- **状态**：收起时 `ACTIVE` 绿色（已连接 / 连接中），`INACTIVE` 灰色（未连接）；API 29+ 带副标题「已连接 / 连接中… / 未连接」。展开面板期间订阅 `VpnStateHolder.state` 实时刷新，与主界面开关同源。
+- **点击**：未连接 → 已授权 VPN 时直接 `startForegroundService(ACTION_START)`，不打开 App；未授权 / 首次使用或系统拦截后台 FGS → `startActivityAndCollapse(MainActivity + EXTRA_AUTO_CONNECT)`，由 `MainActivity.handleTileAutoConnect()` 走通知权限 + VPN 授权 + 连接（`onCreate` / `onNewIntent` 都处理，标记消费一次）。已连接 / 连接中再点 → `ACTION_STOP`，与主开关「再点即取消」一致。
+- **清单**：`<service android:name=".SiphonTileService" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:exported="true">` + `QS_TILE` intent-filter + `TOGGLEABLE_TILE` meta-data。
+- **真机验证**（设备 16861882744789，Android 11，`test-evidence/2026-12-19_tile/`）：`04_qs_retry.png` 未连接灰色磁贴；`06_click_9s.png` 点击后变绿并出现「此设备已连接到 SiphonGe」；`09_qs_off_again.png` 再点变灰、`dumpsys activity services` 中 VPN 服务为 0；`--ez auto_connect true` 冷/热启动均能自动连接（日志 `SiphonTile: AUTO_CONNECT consumed`）。
+
+### 9.1 磁贴 / 通知图标改用吉祥物手绘线稿（2026-12-19 续）
+
+- 旧图标是简化的「猫耳头 + > <」线稿；现改为与启动图标同源的 Q 版「>< 猫耳少女」整幅线稿（用户提供的透明底白色线条 PNG）。
+- 生成方式：`docs/icon_trace.py` 自动描摹——alpha 取线条 → 裁包围盒 → 缩到工作分辨率 420px → `MaxFilter(7)` 膨胀加粗（线宽 1.5%→≈3%，24dp 下约 0.65dp 不掉灰）→ 网格边界取闭合轮廓 → RDP 简化 → viewport 48 的 `drawable/ic_mascot_line.xml`。`docs/icon_preview.py` 可渲染 240/120/72/48 多尺寸联系表核对。
+- **坑**：所有轮廓必须合并进**同一条 `<path>`** 再 `fillType="evenOdd"`；拆成多条 path 时 Android 逐条 source-over 叠画，孔洞被填实成一坨白块（真机首次安装即翻车，改单 path 后恢复线稿）。
+- 引用点：`SiphonVpnService.notification()` 的 `setSmallIcon`（通知小图标 / 状态栏）、`SiphonTileService` 的 `tile.icon` 与 Manifest 磁贴 `android:icon`；旧 `ic_stat_siphon.xml`、`ic_tile_siphon.xml` 已删除。App 内头像仍用彩色 `mascot_cat.png`。
+- 真机截图：`test-evidence/2026-12-19_tile/14_qs_connected_newicon.png`（绿色磁贴内的线稿）、`15_notif_newicon.png`（通知卡片 + 状态栏小图标）、`zoom_icons.png`（放大对照）。
