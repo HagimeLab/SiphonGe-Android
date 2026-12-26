@@ -117,6 +117,13 @@ func Start(cfgPath string, fd int32) error {
 	}
 	if saved := loadPersistedSelection(cfgPath); saved.Member != "" || saved.Node != "" {
 		started.Router().RestoreStartupSelection(saved.Group, saved.Member, saved.Node)
+		// 嵌套 select 组：逐层恢复子组选择（顺序由保存时从主组向下）。
+		for _, step := range saved.Path {
+			if step.Group == "" || step.Member == "" {
+				continue
+			}
+			started.Router().SelectGroup(step.Group, step.Member)
+		}
 		if saved.Node != "" {
 			log.Printf("[选点] 恢复上次选择：%s（%s）", saved.Node, saved.Member)
 		}

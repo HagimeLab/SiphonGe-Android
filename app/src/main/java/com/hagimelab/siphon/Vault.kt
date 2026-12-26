@@ -89,14 +89,17 @@ object Vault {
     fun decryptText(s: String): String =
         if (s.isEmpty()) "" else String(decrypt(Base64.decode(s, Base64.NO_WRAP)), Charsets.UTF_8)
 
-    /** 原子写入密文：先写临时文件再改名，避免半截密文覆盖旧档。 */
+    /** 原子写入密文：先写唯一临时文件再改名，避免半截密文覆盖旧档或并发覆盖 .tmp。 */
     fun writeEncrypted(file: File, plain: ByteArray) {
         val blob = encrypt(plain)
-        val tmp = File(file.parentFile, file.name + ".tmp")
-        tmp.writeBytes(blob)
-        if (!tmp.renameTo(file)) {
-            file.writeBytes(blob)
-            tmp.delete()
+        val tmp = File.createTempFile(file.name + ".", ".tmp", file.parentFile)
+        try {
+            tmp.writeBytes(blob)
+            if (!tmp.renameTo(file)) {
+                file.writeBytes(blob)
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
     }
 

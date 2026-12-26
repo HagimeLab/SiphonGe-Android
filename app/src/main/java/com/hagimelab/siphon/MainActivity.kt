@@ -63,6 +63,9 @@ class MainActivity : ComponentActivity() {
             }
         }
         handleTileAutoConnect(intent)
+        // 若用户已开启 MCP 服务，进程重建时拉起常驻前台服务
+        runCatching { McpService.ensureRunning(applicationContext) }
+            .onFailure { android.util.Log.w("SiphonMcp", "ensureRunning failed: ${it.message}") }
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -64,6 +64,16 @@
                 android:resource="@xml/file_paths" />
         </provider>
 
+        <!-- 可选 MCP 服务：让外部 Agent 开关代理、切换订阅与节点；默认关闭 -->
+        <service
+            android:name=".McpService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="mcp_server" />
+        </service>
+
         <!-- 控制中心 / 快捷设置磁贴：不下拉打开 App 也能一键启停代理 -->
         <service
             android:name=".SiphonTileService"

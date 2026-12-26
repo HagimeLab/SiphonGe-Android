@@ -320,6 +320,25 @@ fun SiphonApp(
         }
     }
 
+    // 外部（MCP）可能修改路由模式或激活订阅：轻量轮询偏好与激活项并同步 UI。
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(1500)
+            val persistedMode = prefs.getString(SiphonVpnService.KEY_MODE, "rule") ?: "rule"
+            val idx = modes.indexOf(persistedMode).coerceAtLeast(0)
+            if (idx != modeIndex) modeIndex = idx
+            val persistedActive = SubscriptionStore.activeId(context)
+            if (persistedActive != activeIdState) {
+                activeIdState = persistedActive
+                subs = withContext(Dispatchers.IO) {
+                    runCatching { SubscriptionStore.load(context) }.getOrDefault(emptyList())
+                }
+                refreshSummary()
+                refreshGroups()
+            }
+        }
+    }
+
     fun selectProxy(groupName: String, member: ProxyMemberUi) {
         scope.launch {
             val err = withContext(Dispatchers.IO) {
@@ -852,17 +871,26 @@ fun SiphonApp(
                             modeIndex = modeIndex,
                             modeLabels = modeLabels,
                             onMode = { idx ->
-                                modeIndex = idx
-                                prefs.edit().putString(SiphonVpnService.KEY_MODE, modes[idx]).apply()
                                 scope.launch {
                                     if (!state.running) {
+                                        modeIndex = idx
+                                        prefs.edit().putString(SiphonVpnService.KEY_MODE, modes[idx]).apply()
                                         toast = "路由模式：${modeLabels[idx]}，连接后生效"
                                         return@launch
                                     }
+                                    val prev = modeIndex
                                     val err = withContext(Dispatchers.IO) {
                                         runCatching { Bridge.setMode(modes[idx]) }.exceptionOrNull()
                                     }
-                                    toast = if (err == null) "路由模式：${modeLabels[idx]}" else "切换失败：${friendlyError(err)}"
+                                    if (err == null) {
+                                        modeIndex = idx
+                                        prefs.edit().putString(SiphonVpnService.KEY_MODE, modes[idx]).apply()
+                                        toast = "路由模式：${modeLabels[idx]}"
+                                    } else {
+                                        // 内核切换失败时保持原模式，不把未生效的模式写进偏好
+                                        modeIndex = prev
+                                        toast = "切换失败：${friendlyError(err)}"
+                                    }
                                 }
                             },
                             onToggle = { toggleVpn() },

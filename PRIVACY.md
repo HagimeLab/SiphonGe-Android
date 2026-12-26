@@ -18,13 +18,14 @@ SiphonGe 是一款本地运行的个人代理客户端。我们**不设账号体
 - 订阅自动刷新仅按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。
 - 出口 IP 画像（`egressJSON`）会向 `ip-api.com` 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。
 - 节点延迟测速目标为 `https://www.gstatic.com/generate_204`，通过所选节点发起，不携带任何用户数据。
+- MCP 服务默认关闭；开启后仅监听本机 `127.0.0.1:18765`，所有 `/mcp` 请求强制校验 Bearer 令牌，不会主动向外发送数据；令牌保存在应用私有 `SharedPreferences`，可在设置页关闭服务或重置令牌。用户可手动开放局域网（需二次确认），该模式监听 `0.0.0.0` 且使用明文 HTTP，存在被同网段嗅探令牌的风险，建议仅在可信网络中临时开启。
 
 ## 3. 权限说明
 
 | 权限 | 用途 |
 | --- | --- |
 | `INTERNET` / `ACCESS_NETWORK_STATE` | 建立代理连接、读取订阅、监听网络切换 |
-| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | 保持 VPN 隧道运行并展示常驻通知 |
+| `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | 保持 VPN 隧道与可选的 MCP 服务运行并展示常驻通知 |
 | `POST_NOTIFICATIONS` | 展示运行状态与速率通知 |
 | `CAMERA` | 仅在你主动使用「扫码导入」时打开相机，二维码在本地识别，不上传图片 |
 | `BIND_VPN_SERVICE` | Android 系统 VPN 服务声明 |

@@ -164,6 +164,33 @@ func (m *Manager) Bootstrap(ctx context.Context) int {
 	return n
 }
 
+// LoadOffline 只加载本地已有数据：优先读磁盘缓存；file 型或未配置 URL 的本地
+// provider 直接从本地文件读取；其余 http provider 没有缓存时跳过。整个调用绝不发起网络请求。
+// 供离线检查订阅节点列表使用（例如 MCP 的 node_list / node_select）。
+func (m *Manager) LoadOffline() int {
+	n := 0
+	for _, name := range m.order {
+		it := m.items[name]
+		if m.loadCache(it) {
+			n += len(it.Proxies)
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(it.Spec.Type)) {
+		case "file":
+			if m.refresh(context.Background(), it) {
+				n += len(it.Proxies)
+			}
+		default:
+			// 未配置 URL 时源就是本地缓存路径，refresh 只读盘不联网；
+			// 配了 URL 的 http provider 没有缓存则跳过，不能在这里触发网络请求。
+			if strings.TrimSpace(it.Spec.URL) == "" && m.refresh(context.Background(), it) {
+				n += len(it.Proxies)
+			}
+		}
+	}
+	return n
+}
+
 // loadCache 读磁盘缓存。成功返回 true。
 func (m *Manager) loadCache(it *Item) bool {
 	p := m.CachePath(it)

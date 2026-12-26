@@ -273,6 +273,52 @@ func (s *Snapshot) resolveNodeName(name string) string {
 	return name
 }
 
+// SelectionStep 是一层策略组选择：Group 选中了 Member（Member 可能是子组名或叶子节点名）。
+type SelectionStep struct {
+	Group  string `json:"group"`
+	Member string `json:"member"`
+}
+
+// SelectionPath 返回从主策略组沿当前选择下沉到叶子节点的可持久化选择路径。
+// 只记录需要手动钉住的 select 组：url-test/fallback/load-balance 等自动组
+// 不写入路径，避免重启后被误当成手动选择而失去自动选路能力。
+func (r *Router) SelectionPath() []SelectionStep {
+	if r == nil {
+		return nil
+	}
+	s := r.cur.Load()
+	if s == nil {
+		return nil
+	}
+	name := s.fallbackName()
+	if name == "" || name == "DIRECT" {
+		return nil
+	}
+	seen := make(map[string]bool, 8)
+	steps := make([]SelectionStep, 0, 4)
+	for depth := 0; depth < 16 && name != ""; depth++ {
+		g, ok := s.groups[name]
+		if !ok || g == nil || seen[name] {
+			break
+		}
+		seen[name] = true
+		if !strings.EqualFold(g.Type, "select") {
+			break
+		}
+		member := g.Pick()
+		if member == "" {
+			break
+		}
+		steps = append(steps, SelectionStep{Group: name, Member: member})
+		next, isGroup := s.groups[member]
+		if !isGroup || next == nil {
+			break
+		}
+		name = member
+	}
+	return steps
+}
+
 // PrimaryLeaf 返回主策略组当前选中的成员与实际叶子节点（供桥接层持久化）。
 func (r *Router) PrimaryLeaf() (group, member, node string) {
 	if r == nil {

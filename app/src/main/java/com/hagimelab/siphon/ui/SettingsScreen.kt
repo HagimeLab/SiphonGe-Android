@@ -213,6 +213,28 @@ internal fun SettingsScreen(
     }
     val canDisconnect = state.running && state.desiredRunning
     var showPrivacy by remember { mutableStateOf(false) }
+    var mcpEnabled by remember { mutableStateOf(McpConfig.enabled(context)) }
+    var mcpAllowLan by remember { mutableStateOf(McpConfig.allowLan(context)) }
+    var mcpToken by remember { mutableStateOf(McpConfig.token(context)) }
+    var mcpConfirmLan by remember { mutableStateOf(false) }
+    var mcpConfirmReset by remember { mutableStateOf(false) }
+    // 每秒同步配置与服务真实状态：服务启动失败（如端口占用）会把 enabled 回写为 false，
+    // 只靠本地状态会一直显示「正在启动…」。
+    val mcpRunning by produceState(initialValue = McpServerManager.isRunning) {
+        while (true) {
+            value = McpServerManager.isRunning
+            val persistedEnabled = McpConfig.enabled(context)
+            if (persistedEnabled != mcpEnabled) mcpEnabled = persistedEnabled
+            delay(1000)
+        }
+    }
+    fun copyText(label: String, text: String) {
+        runCatching {
+            context.getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(android.content.ClipData.newPlainText(label, text))
+        }
+        onToast("已复制$label")
+    }
 
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
@@ -276,6 +298,93 @@ internal fun SettingsScreen(
         }
         item { Spacer(Modifier.height(24.dp)) }
         item {
+            SettingsSection("Agent · MCP") {
+                SettingRow(
+                    title = "MCP 服务",
+                    subtitle = when {
+                        mcpEnabled && mcpRunning -> "运行中 · 外部 Agent 可控制代理开关与全部订阅节点"
+                        mcpEnabled -> "正在启动…"
+                        McpServerManager.lastError.isNotBlank() -> "启动失败：${McpServerManager.lastError}"
+                        else -> "开启后供外部 Agent 通过 Streamable HTTP 连接控制"
+                    },
+                    value = if (mcpEnabled) "已开启" else "已关闭",
+                    action = true,
+                    onClick = {
+                        val next = !mcpEnabled
+                        McpConfig.setEnabled(context, next)
+                        mcpEnabled = next
+                        if (next) {
+                            mcpToken = McpConfig.token(context)
+                            McpService.start(context)
+                            onToast("MCP 服务启动中…")
+                        } else {
+                            McpService.stop(context)
+                            onToast("MCP 服务已关闭")
+                        }
+                    },
+                )
+                SettingDivider()
+                SettingRow(
+                    title = "连接地址",
+                    subtitle = McpConfig.displayUrl(context) +
+                        if (mcpAllowLan) " · 局域网已开放" else " · 仅本机（USB 用 adb forward）",
+                    value = "复制",
+                    action = true,
+                    onClick = { copyText("MCP 地址", McpConfig.displayUrl(context)) },
+                )
+                SettingDivider()
+                SettingRow(
+                    title = "访问令牌",
+                    subtitle = "Bearer ${mcpToken.take(8)}…" + when {
+                        mcpRunning -> " · 服务运行中"
+                        mcpEnabled -> " · 正在启动"
+                        else -> " · 开启服务后生效"
+                    },
+                    value = "复制",
+                    action = true,
+                    onClick = { copyText("MCP 令牌", mcpToken) },
+                )
+                SettingDivider()
+                SettingRow(
+                    title = "局域网访问",
+                    subtitle = if (mcpAllowLan) "监听 0.0.0.0 · 明文 HTTP + Bearer 令牌" else "仅监听 127.0.0.1 · 更安全",
+                    value = if (mcpAllowLan) "开" else "关",
+                    action = true,
+                    showChevron = false,
+                    onClick = {
+                        if (mcpAllowLan) {
+                            McpConfig.setAllowLan(context, false)
+                            mcpAllowLan = false
+                            if (mcpEnabled) McpService.restart(context)
+                            onToast("已限制为仅本机访问")
+                        } else {
+                            // 开放局域网会让同一网络内的设备明文传输令牌，必须二次确认
+                            mcpConfirmLan = true
+                        }
+                    },
+                )
+                SettingDivider()
+                SettingRow(
+                    title = "重置访问令牌",
+                    subtitle = "旧令牌立即失效并重启服务",
+                    value = "重置",
+                    action = true,
+                    enabled = mcpEnabled,
+                    danger = mcpEnabled,
+                    onClick = { mcpConfirmReset = true },
+                )
+                SettingDivider()
+                SettingRow(
+                    title = "复制接入配置",
+                    subtitle = "URL 与 Bearer 令牌的 JSON 片段，可直接贴入 Agent",
+                    value = "复制",
+                    action = true,
+                    onClick = { copyText("MCP 接入配置", McpConfig.agentConfigJson(context)) },
+                )
+            }
+        }
+        item { Spacer(Modifier.height(24.dp)) }
+        item {
             SettingsSection("关于") {
                 SettingRow(
                     title = "内核版本",
@@ -316,6 +425,37 @@ internal fun SettingsScreen(
     }
         if (showPrivacy) {
             PrivacyOverlay(onDismiss = { showPrivacy = false })
+        }
+        if (mcpConfirmLan) {
+            ConfirmDialog(
+                title = "开放局域网访问？",
+                message = "MCP 服务将监听 0.0.0.0，同一局域网（含 Wi-Fi）内的设备都能访问。传输为明文 HTTP，仅靠 Bearer 令牌保护，令牌可能在共享网络中泄露。仅在可信网络中使用，用完建议关闭。",
+                confirmLabel = "仍然开放",
+                danger = true,
+                onDismiss = { mcpConfirmLan = false },
+                onConfirm = {
+                    mcpConfirmLan = false
+                    McpConfig.setAllowLan(context, true)
+                    mcpAllowLan = true
+                    if (mcpEnabled) McpService.restart(context)
+                    onToast("已开放局域网访问，服务重启中…")
+                },
+            )
+        }
+        if (mcpConfirmReset) {
+            ConfirmDialog(
+                title = "重置访问令牌？",
+                message = "旧令牌会立即失效，所有已配置该令牌的 Agent 都需要更新为新令牌。",
+                confirmLabel = "重置",
+                danger = true,
+                onDismiss = { mcpConfirmReset = false },
+                onConfirm = {
+                    mcpConfirmReset = false
+                    mcpToken = McpConfig.regenerateToken(context)
+                    McpService.restart(context)
+                    onToast("MCP 令牌已重置")
+                },
+            )
         }
     }
 }
@@ -373,10 +513,10 @@ internal fun PrivacyOverlay(onDismiss: () -> Unit) {
                     Text("· 订阅配置、节点凭据、订阅链接与自定义 UA 均保存在应用私有目录；自 v0.5.1 起订阅文件与索引中的订阅链接使用 Android Keystore 生成的 AES-256-GCM 密钥加密落盘（密文格式 SPG1），密钥不可导出，卸载应用即销毁。\n· 内核读取的网关配置 config.yaml 仅在隧道运行期间由加密保险库解密生成，断开或销毁服务时立即删除；校验订阅的临时文件同样加密暂存并在完成后清理。\n· 应用已关闭系统备份（allowBackup=false），并启用 FLAG_SECURE 防止截屏与最近任务缩略图泄露节点信息。\n· 诊断日志不记录订阅链接、节点凭据或 UA 原文：导入日志仅输出脱敏后的 scheme://host 与长度。", style = bodyStyle(Text2))
 
                     Text("2. 网络访问", style = bodyMedium(TextMain))
-                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。\n· 应用内更新会访问 api.github.com 获取最新版本号与更新日志，并在你确认后从 GitHub Releases 下载安装包；不会上传任何本地数据，覆盖安装保留已导入的订阅。", style = bodyStyle(Text2))
+                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。\n· 应用内更新会访问 api.github.com 获取最新版本号与更新日志，并在你确认后从 GitHub Releases 下载安装包；不会上传任何本地数据，覆盖安装保留已导入的订阅。\n· MCP 服务默认关闭；开启后仅在本机 127.0.0.1:18765 提供 Streamable HTTP 接口（可手动开放局域网），所有 /mcp 请求强制校验 Bearer 令牌；局域网模式为明文 HTTP，存在被同网段嗅探的风险，需二次确认开启，可随时在设置页关闭或重置令牌。", style = bodyStyle(Text2))
 
                     Text("3. 权限说明", style = bodyMedium(TextMain))
-                    Text("· INTERNET / ACCESS_NETWORK_STATE：建立代理连接、读取订阅、监听网络切换\n· FOREGROUND_SERVICE / FOREGROUND_SERVICE_SPECIAL_USE：保持 VPN 隧道运行并展示常驻通知\n· POST_NOTIFICATIONS：展示运行状态与速率通知\n· CAMERA：仅在你主动使用「扫码导入」时打开相机，二维码在本地识别，不上传图片\n· BIND_VPN_SERVICE：Android 系统 VPN 服务声明\n应用未申请位置、通讯录、短信、通话记录、存储读取等与功能无关的权限。", style = bodyStyle(Text2))
+                    Text("· INTERNET / ACCESS_NETWORK_STATE：建立代理连接、读取订阅、监听网络切换\n· FOREGROUND_SERVICE / FOREGROUND_SERVICE_SPECIAL_USE：保持 VPN 隧道与可选的 MCP 服务运行并展示常驻通知\n· POST_NOTIFICATIONS：展示运行状态与速率通知\n· CAMERA：仅在你主动使用「扫码导入」时打开相机，二维码在本地识别，不上传图片\n· BIND_VPN_SERVICE：Android 系统 VPN 服务声明\n应用未申请位置、通讯录、短信、通话记录、存储读取等与功能无关的权限。", style = bodyStyle(Text2))
 
                     Text("4. 第三方组件清单", style = bodyMedium(TextMain))
                     Text("· AndroidX / Jetpack Compose / Material3：界面渲染（本地库，无统计上报）\n· HttpURLConnection / Android 系统网络栈：订阅拉取与 HTTP 请求（未引入 OkHttp 等第三方网络库）\n· Google ML Kit Barcode Scanning / ZXing：二维码识别（仅扫码时在本地运行；ML Kit 以打包模型方式随 APK 分发，不向 Google 上传图像）\n· CameraX：相机预览与帧分析（仅扫码时启用）\n· Go 内核（SiphonGe Android-core）：仓库内自研代码，随 APK 打包，不包含任何统计、崩溃上报或广告 SDK", style = bodyStyle(Text2))

@@ -57,7 +57,15 @@ object RuntimeConfig {
         }
         runCatching {
             ctx.cacheDir.listFiles { file ->
-                file.isFile && (file.name.startsWith("sub_probe_") || file.name.endsWith(".tmp"))
+                file.isFile && (file.name.startsWith("sub_probe_") ||
+                    file.name.startsWith("mcp_inspect_") || file.name.endsWith(".tmp"))
+            }?.forEach { it.delete() }
+        }
+        // MCP 离线检查订阅时在 filesDir 临时落盘的明文副本（sub_probe_mcp_*）与旧版本 mcp_inspect_* 残留
+        runCatching {
+            filesDir.listFiles { file ->
+                file.isFile && (file.name.startsWith("sub_probe_mcp_") ||
+                    file.name.startsWith("mcp_inspect_") || file.name.startsWith("selection.") && file.name.endsWith(".tmp"))
             }?.forEach { it.delete() }
         }
     }

@@ -92,4 +92,6 @@ dependencies {
     implementation(files("libs/bridge.aar"))
 
     testImplementation("junit:junit:4.13.2")
+    // 本地 JVM 单测需要可执行的 org.json 实现（android.jar 里的是 stub）
+    testImplementation("org.json:json:20240303")
 }

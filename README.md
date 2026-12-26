@@ -12,7 +12,8 @@ SiphonGe-Android/
 │   ├── bridge.go                包说明 + 共享状态（锁/实例/Protector/samePath/tuneRuntime/Version）
 │   ├── lifecycle.go             Init/AttachFD/Start/ReplaceFD/ResetNetwork/Stop/IsRunning/LastError/UpstreamDNS
 │   ├── config.go                ReloadConfig/ImportConfig/ConfigSummary/TunPackages
-│   ├── nodes.go                 ProxiesJSON/SelectProxy/Mode/SetMode
+│   ├── nodes.go                 ProxiesJSON/SelectProxy/Mode/SetMode/PrimaryGroup
+│   ├── inspect.go               InspectConfig（离线解析订阅节点/分组，供 MCP node_list 使用）
 │   ├── speedtest.go             Begin/End/CancelSpeedTest、precheck/measureDelayNamed、TestGroupDelay/TestNodeDelay/FailoverGroup
 │   ├── probe.go                 ProbeHealth/EgressJSON/egressGet/lookupEgress
 │   ├── proclookup.go            SetProcLookup（ConnectivityManager.getConnectionOwnerUid → 包名）与短 TTL 缓存
@@ -29,6 +30,11 @@ SiphonGe-Android/
 │       │   │   ├── Theme.kt                手绘贴纸设计 token（奶油纸 / 墨色描边 / 粉与琥珀点缀）
 │       │   │   ├── SiphonVpnService.kt     VpnService 壳：意图驱动启停收敛、健康探活与切网热替换
 │       │   │   ├── SubscriptionStore.kt    多订阅档案（密文落盘、探测/激活/刷新）
+│       │   │   ├── McpConfig.kt            MCP 配置（开关/端口 18765/局域网/令牌）
+│       │   │   ├── McpService.kt           MCP 可选常驻前台服务（独立于 VPN 开关）
+│       │   │   ├── McpServer.kt            进程内极简 Streamable HTTP 服务端 + 单例管理
+│       │   │   ├── McpProtocol.kt          MCP JSON-RPC 2.0 协议与工具 schema
+│       │   │   ├── McpController.kt        MCP 工具执行层（开关/订阅/节点/路由模式）
 │       │   │   ├── Vault.kt                Android Keystore AES-256-GCM 订阅保险库
 │       │   │   ├── RuntimeConfig.kt        运行时明文 config.yaml 生命周期（运行期生成、断开即清理）
 │       │   │   ├── EgressProbe.kt          出口画像探测（出口 IP / 地区 / 纯净度）
@@ -142,10 +148,27 @@ cd Android-core && go test ./...          # Go 内核单测
 - 用户确认后从 GitHub Releases 下载 APK 到应用私有缓存 `cache/updates/`，通过 `FileProvider` 拉起系统安装器覆盖安装；覆盖安装不会清除应用数据，已导入的订阅（`files/subscriptions` 加密库）、设置与 Keystore 密钥都会保留。
 - 更新检查请求不包含设备标识、订阅或节点信息；如不需要可仅在点击「检查更新」或更新提示弹窗时触发下载。
 
+## MCP 控制服务（可选，默认关闭）
+
+设置页「设置 → Agent · MCP」可开启内置 MCP 服务，让外部 Agent 通过 **Streamable HTTP** 控制代理与全部已导入订阅：
+
+- 默认仅监听 `127.0.0.1:18765`，所有 `/mcp` 请求必须携带 `Authorization: Bearer <token>`（或 `X-MCP-Token`）；本机模式额外校验 `Host` 为回环地址并拒绝带 `Origin` 的跨源请求（防 DNS rebinding）。可在设置页复制 URL/令牌/接入 JSON、开放局域网（`0.0.0.0`，仍需令牌）或重置令牌；局域网模式为明文 HTTP，存在被同网段嗅探令牌的风险，开启需二次确认。
+- 独立前台服务 `McpService` 保证 VPN 关闭时也能连接并打开代理；Android 11+ USB 可用 `adb forward tcp:18765 tcp:18765` 映射到电脑（`adb reverse` 会在设备侧占用 18765 导致服务绑定失败）。
+- 工具列表：
+  - `proxy_status`：代理运行状态、激活订阅、路由模式、配置摘要
+  - `proxy_switch`：`on / off / toggle`（`action` 必填）开关代理；未授权 VPN 时返回 `needs_vpn_consent`，尝试打开应用并补发可点击的授权通知（`consent_notification_posted`；Android 10+ 后台拉起界面可能被系统限制，`opened_app_requested` 仅表示已请求，未弹出时需点击通知或手动打开 App）
+  - `subscription_list`：列出全部已导入订阅
+  - `subscription_switch`：切换激活订阅（运行中热重载，失败自动回滚原订阅；未运行下次连接生效）
+  - `node_list`：枚举全部（或指定）订阅的所有节点与策略组；只读，不返回密码/UUID；`proxy-providers` 会离线展开本地缓存或 `file` 来源节点
+  - `node_select`：选择任意订阅里的节点，必要时自动切换订阅；支持嵌套策略组路径（优先手动 `select` 组），运行中逐层 `SelectProxy` 并校验/回滚，未连接则写入含 `path` 的 `selection.json` 下次连接逐层恢复
+  - `proxy_mode`：查询/切换 `rule / global / direct`（运行中先切换内核成功后落盘偏好）
+- 协议实现：POST `/mcp`（兼容 `/mcp/`）JSON-RPC 2.0（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`）；`GET /health` 仅返回 `{"ok":true,"service":"siphonge-mcp"}`（不暴露版本/端口）；不提供服务端 SSE 推送流（GET `/mcp` 返回 405）；校验 `MCP-Protocol-Version` 请求头；有界工作线程/连接数、请求体上限 2 MB、5 秒读超时，并支持 `Expect: 100-continue`；所有响应带 `Cache-Control: no-store`。
+- 订阅节点离线解析由 Go Bridge `InspectConfig` 完成，临时解密文件使用 `sub_probe_mcp_` 前缀放在应用私有 `filesDir`（与运行时配置同目录，便于解析相对 provider 路径），解析后立即删除，启动清理与断开清理也会回收残留。
+
 ## 隐私与安全（v0.6.3）
 
 - 完整隐私政策与第三方 SDK 清单见 [PRIVACY.md](PRIVACY.md)，应用内「设置 → 关于 → 隐私政策」同步提供入口。
-- Android 端不启用 external-controller HTTP 控制面（`Options.DisableAPI=true`），不监听 9090 端口，所有控制操作经 gomobile 进程内调用。
+- Android 端不启用 external-controller HTTP 控制面（`Options.DisableAPI=true`），不监听 9090 端口，所有控制操作经 gomobile 进程内调用。可选 MCP 服务默认关闭，开启后仅监听本机 `127.0.0.1:18765` 并强制 Bearer 令牌校验；局域网模式为明文 HTTP，需二次确认开启，可在设置页随时关闭。
 - 订阅文件与订阅链接使用 Android Keystore AES-256-GCM 加密落盘（`SPG1` 密文），旧版明文数据首次启动自动加密迁移；运行时 `config.yaml` 仅在隧道存活期间存在，断开即删。
 - 桥接层 `ImportConfig` 仅当写入路径等于当前运行配置路径时才热重载，订阅校验的临时文件不再误替换正在运行的配置。
 - VPN 服务采用「用户意图 → 单 worker 收敛」模型：快速连点只收敛到最终意图，`onDestroy` 先等 worker 退出再兜底停内核，消除启停竞态与残留状态。

@@ -99,6 +99,7 @@ object SubscriptionStore {
         }
     }
 
+    @Synchronized
     fun load(ctx: Context): List<Subscription> {
         val f = indexFile(ctx)
         if (!f.exists()) return emptyList()
@@ -133,6 +134,7 @@ object SubscriptionStore {
         return load(ctx).firstOrNull { it.id == id }
     }
 
+    @Synchronized
     private fun save(ctx: Context, list: List<Subscription>) {
         val arr = JSONArray()
         list.forEach { s ->
@@ -162,6 +164,7 @@ object SubscriptionStore {
      * 旧版明文数据迁移：订阅文件就地加密；index.json 重新以密文保存 url/ua。
      * 幂等，可重复调用。
      */
+    @Synchronized
     fun migrate(ctx: Context) {
         runCatching {
             var indexNeedsRewrite = false
@@ -223,7 +226,7 @@ object SubscriptionStore {
 
     /** 把一段配置文本解析到临时文件（随即加密），失败当场清掉。 */
     fun probeText(ctx: Context, raw: String): ProbeResult {
-        val tmp = File(ctx.cacheDir, "sub_probe_${System.currentTimeMillis()}.yaml")
+        val tmp = File.createTempFile("sub_probe_", ".yaml", ctx.cacheDir)
         try {
             Bridge.importConfig(raw, tmp.absolutePath)
             val s = summaryOf(tmp)
@@ -245,6 +248,7 @@ object SubscriptionStore {
         probeText(ctx, fetch(url, ua))
 
     /** 把验证通过的临时文件（密文）正式收编成一份订阅。 */
+    @Synchronized
     fun commit(ctx: Context, p: ProbeResult, meta: SubMeta): Subscription {
         val list = load(ctx)
         val id = newId()
@@ -274,22 +278,25 @@ object SubscriptionStore {
     /** 重新拉一遍远端订阅，覆盖原文件。失败抛异常，不动已有内容。 */
     fun refresh(ctx: Context, sub: Subscription): Subscription {
         if (sub.kind != KIND_REMOTE || sub.url.isBlank()) return sub
+        // 网络下载与解析在锁外进行，避免长时间阻塞其他订阅读写。
         val p = probeRemote(ctx, sub.url, sub.ua)
-        val target = fileOf(ctx, sub.id)
-        try {
-            p.tmp.copyTo(target, overwrite = true)
-        } finally {
-            runCatching { p.tmp.delete() }
+        return synchronized(this) {
+            val target = fileOf(ctx, sub.id)
+            try {
+                p.tmp.copyTo(target, overwrite = true)
+            } finally {
+                runCatching { p.tmp.delete() }
+            }
+            val fresh = sub.copy(
+                proxies = p.proxies,
+                groups = p.groups,
+                rules = p.rules,
+                updatedAt = System.currentTimeMillis(),
+            )
+            save(ctx, load(ctx).map { if (it.id == sub.id) fresh else it })
+            Log.i(TAG, "refresh subscription id=${sub.id} nodes=${fresh.proxies}")
+            fresh
         }
-        val fresh = sub.copy(
-            proxies = p.proxies,
-            groups = p.groups,
-            rules = p.rules,
-            updatedAt = System.currentTimeMillis(),
-        )
-        save(ctx, load(ctx).map { if (it.id == sub.id) fresh else it })
-        Log.i(TAG, "refresh subscription id=${sub.id} nodes=${fresh.proxies}")
-        return fresh
     }
 
     /** 哪些订阅到点该刷了（只在「概览」活着时用，不追求后台精准）。 */
@@ -302,6 +309,7 @@ object SubscriptionStore {
         }
 
     /** 改元信息（名字、描述、间隔）。 */
+    @Synchronized
     fun updateMeta(ctx: Context, id: String, block: (Subscription) -> Subscription) {
         save(ctx, load(ctx).map { if (it.id == id) block(it) else it })
     }
@@ -311,6 +319,7 @@ object SubscriptionStore {
      * [materialize] = true（隧道运行中）：解密内容原子写入内核读取的 config.yaml 后热重载立即生效；
      * [materialize] = false（未连接）：只记录激活项，不落明文——下次连接时由 [RuntimeConfig.materializeActive] 解密生成。
      */
+    @Synchronized
     fun activate(ctx: Context, sub: Subscription, configFile: File, materialize: Boolean = true): Boolean {
         val src = fileOf(ctx, sub.id)
         if (!src.exists()) return false
@@ -321,11 +330,15 @@ object SubscriptionStore {
         }
         return runCatching {
             val plain = Vault.readDecrypted(src)
-            val tmp = File(configFile.parentFile, configFile.name + ".tmp")
-            tmp.writeBytes(plain)
-            if (!tmp.renameTo(configFile)) {
-                configFile.writeBytes(plain)
-                tmp.delete()
+            // 唯一临时名，避免与 MCP/内核热重载并发写 config.yaml 时互相覆盖 .tmp。
+            val tmp = File.createTempFile(configFile.name + ".", ".tmp", configFile.parentFile)
+            try {
+                tmp.writeBytes(plain)
+                if (!tmp.renameTo(configFile)) {
+                    configFile.writeBytes(plain)
+                }
+            } finally {
+                if (tmp.exists()) runCatching { tmp.delete() }
             }
             setActive(ctx, sub.id)
             Log.i(TAG, "activate subscription id=${sub.id} (${plain.size} bytes)")
@@ -345,6 +358,7 @@ object SubscriptionStore {
      * 索引与加密文件同步移除；若删掉了激活项，清空激活标记并删除运行时明文 config.yaml，
      * 同时清理订阅校验遗留的临时文件，避免已删除订阅的明文残留。
      */
+    @Synchronized
     fun removeMany(ctx: Context, ids: Set<String>, configFile: File? = null): Boolean {
         if (ids.isEmpty()) return false
         val all = load(ctx)
@@ -364,6 +378,7 @@ object SubscriptionStore {
     }
 
     /** 首次升级时，把已经在用的 config.yaml 登记成一份订阅（加密存档），免得用户丢档。 */
+    @Synchronized
     fun ensureMigrated(ctx: Context, configFile: File) {
         if (load(ctx).isNotEmpty()) return
         if (!configFile.exists()) return
