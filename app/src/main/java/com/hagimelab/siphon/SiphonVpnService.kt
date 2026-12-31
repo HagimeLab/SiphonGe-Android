@@ -104,6 +104,7 @@ class SiphonVpnService : VpnService() {
         private const val NOTI_ID = 1001
         const val ACTION_START = "com.hagimelab.siphon.START"
         const val ACTION_STOP = "com.hagimelab.siphon.STOP"
+        const val ACTION_RECONNECT = "com.hagimelab.siphon.RECONNECT"
         const val ACTION_RESET = "com.hagimelab.siphon.RESET"
         /** 配置已热重载：让服务核对分应用代理是否变化并重置探活状态。 */
         const val ACTION_RELOAD = "com.hagimelab.siphon.RELOAD"
@@ -253,6 +254,7 @@ rules:
         val fgText = when (action) {
             ACTION_START -> if (running) "内核运行中" else "正在启动…"
             ACTION_STOP -> if (running) "正在断开…" else "已断开"
+            ACTION_RECONNECT -> "正在重新连接…"
             else -> "内核运行中"
         }
         runCatching { startForeground(NOTI_ID, notification(fgText)) }
@@ -285,6 +287,20 @@ rules:
                 }
                 scheduleReconcile()
             }
+            ACTION_RECONNECT -> {
+                desired = true
+                VpnStateHolder.update { s ->
+                    s.copy(
+                        desiredRunning = true,
+                        connecting = true,
+                        message = "正在重新连接…",
+                        lastError = "",
+                        networkWaiting = false,
+                    )
+                }
+                runCatching { worker.execute { reconnect() } }
+                    .onFailure { Log.w(TAG, "reconnect schedule failed: ${it.message}") }
+            }
             ACTION_RESET -> runCatching { worker.execute { resetNetwork() } }
             ACTION_RELOAD -> {
                 if (running && desired && !destroyed) {
@@ -299,6 +315,17 @@ rules:
             }
         }
         return START_NOT_STICKY
+    }
+
+    /** 只有 worker 线程调用：已运行时先完整停掉再交由 reconcile 重新拉起；期间若又收到「断开」以最新意图为准。 */
+    private fun reconnect() {
+        if (destroyed || !desired) return
+        if (running) shutdownInternal()
+        if (destroyed) return
+        if (desired) {
+            VpnStateHolder.update { it.copy(desiredRunning = true, connecting = true, message = "正在重新连接…", lastError = "") }
+        }
+        scheduleReconcile()
     }
 
     // ---------------- 意图收敛 ----------------
@@ -1143,6 +1170,15 @@ private fun applyPerApp(builder: Builder) {
         }
     }
 
+    private fun serviceAction(requestCode: Int, action: String): PendingIntent {
+        return PendingIntent.getService(
+            this,
+            requestCode,
+            Intent(this, SiphonVpnService::class.java).setAction(action),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
+    }
+
     private fun notification(text: String = "内核运行中"): Notification {
         val pi = PendingIntent.getActivity(
             this,
@@ -1150,13 +1186,19 @@ private fun applyPerApp(builder: Builder) {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
-        return NotificationCompat.Builder(this, CHANNEL)
+        val builder = NotificationCompat.Builder(this, CHANNEL)
             .setContentTitle("SiphonGe")
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_mascot_line)
             .setContentIntent(pi)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .build()
+        if (running || desired) {
+            builder.addAction(0, "断开", serviceAction(1, ACTION_STOP))
+            builder.addAction(0, "重连", serviceAction(2, ACTION_RECONNECT))
+        } else {
+            builder.addAction(0, "连接", serviceAction(3, ACTION_START))
+        }
+        return builder.build()
     }
 }
