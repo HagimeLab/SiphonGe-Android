@@ -232,7 +232,7 @@ internal fun LogsScreen(state: VpnState, onToast: (String) -> Unit) {
 
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(bottom = 96.dp),
+        contentPadding = PaddingValues(bottom = 132.dp),
     ) {
         item {
             Box(Modifier.padding(horizontal = 20.dp)) {

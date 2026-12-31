@@ -188,38 +188,44 @@ import org.json.JSONObject
 internal data class TabItem(val label: String, val icon: IconKind)
 
 @Composable
-internal fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
+internal fun DockTabBar(
+    tab: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val items = listOf(
         TabItem("概览", IconKind.Route),
         TabItem("日志", IconKind.Logs),
         TabItem("设置", IconKind.Sliders),
     )
-    // 悬浮胶囊：脱离屏幕底边浮起，选中指示器是一枚实心块，在四格之间弹着走
+    // 悬浮胶囊：浮在页面内容之上，四周留出可见间隙，选中指示器在三个 tab 间弹着走
     Box(
-        Modifier
+        modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 18.dp, vertical = 10.dp),
+            .padding(start = 26.dp, end = 26.dp, top = 8.dp, bottom = 16.dp),
+        contentAlignment = Alignment.Center,
     ) {
         BoxWithConstraints(
             Modifier
+                .widthIn(max = 340.dp)
                 .fillMaxWidth()
-                .height(62.dp)
+                .height(60.dp)
                 .drawBehind {
-                    val o = 4.dp.toPx()
+                    val o = 5.dp.toPx()
                     drawRoundRect(
                         color = Ink,
                         topLeft = Offset(0f, o),
                         size = size,
-                        cornerRadius = CornerRadius(28.dp.toPx(), 28.dp.toPx()),
+                        cornerRadius = CornerRadius(30.dp.toPx(), 30.dp.toPx()),
                     )
                 }
-                .clip(RoundedCornerShape(28.dp))
+                .clip(RoundedCornerShape(30.dp))
                 .background(Surface)
-                .border(2.dp, Ink, RoundedCornerShape(28.dp)),
+                .border(2.dp, Ink, RoundedCornerShape(30.dp)),
         ) {
             val slotW = maxWidth / items.size
-            val pillW = 56.dp
+            val pillW = 58.dp
             val x by animateDpAsState(
                 targetValue = slotW * tab + (slotW - pillW) / 2,
                 animationSpec = spring(dampingRatio = 0.62f, stiffness = 400f),
@@ -240,13 +246,13 @@ internal fun DockTabBar(tab: Int, onSelect: (Int) -> Unit) {
                 Modifier
                     .graphicsLayer {
                         translationX = x.toPx()
-                        translationY = 9.dp.toPx()
+                        translationY = 8.dp.toPx()
                         scaleX = 1f + pillStretch.value
                         scaleY = 1f - pillStretch.value * 0.5f
                     }
                     .width(pillW)
                     .height(44.dp)
-                    .clip(RoundedCornerShape(17.dp))
+                    .clip(RoundedCornerShape(18.dp))
                     .background(Ink),
             )
             Row(Modifier.fillMaxSize()) {
@@ -615,6 +621,7 @@ internal fun ConfirmDialog(
     message: String,
     confirmLabel: String,
     danger: Boolean = false,
+    dismissLabel: String? = "取消",
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
 ) {
@@ -657,20 +664,22 @@ internal fun ConfirmDialog(
                 Text(message, style = bodyStyle(Text2))
                 Spacer(Modifier.height(18.dp))
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Box(
-                        Modifier
-                            .weight(1f)
-                            .height(46.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(Surface2)
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = onDismiss,
-                            ),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text("取消", color = Text2, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                    if (dismissLabel != null) {
+                        Box(
+                            Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(Surface2)
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = onDismiss,
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(dismissLabel, color = Text2, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
                     Box(
                         Modifier

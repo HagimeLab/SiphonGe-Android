@@ -40,7 +40,7 @@
 - **底部浮层 `sheetSurface(30dp)` + `sheetDrag`**：节点浮层与断开确认接入下拉关闭，位移 ≥ 20% 高度或速度 ≥ 600px/s 提交，否则弹簧回弹；顶部 42×5dp 墨色拖拽把手。
 - **IosSwitch**：58×38 胶囊、2dp 墨描边，开态轨道粉色，28dp 拇指带墨描边，按压放大到 34dp。
 - **ModeSegmented**：50dp 高、墨描边 + 硬阴影，指示块弹簧迁移。
-- **DockTabBar / ActionPill / FilterChip / SearchField / NodeRow / SubRow / HubChip / TestButton**：统一墨描边 + 硬阴影 + 圆角放大；按压态 `pressScale` 改为挤压式 squash。
+- **DockTabBar / ActionPill / FilterChip / SearchField / NodeRow / SubRow / HubChip / TestButton**：统一墨描边 + 硬阴影 + 圆角放大；按压态 `pressScale` 改为挤压式 squash。DockTabBar 采用悬浮胶囊布局：叠在页面内容之上，左右各 26dp 留白、底部 16dp 悬浮间隙，最大宽 340dp，圆角 30dp，5dp 硬阴影；页面列表底部留白 132dp 避免内容被胶囊遮挡。
 - **吉祥物**：顶栏 `MascotAvatar(44dp)`、HeroCard 状态头像、空状态 54dp 头像 + 淡紫灰 `PawPrint` 爪印；订阅图标改用 `MascotAvatar`。
 - **Toast**：顶部居中滑入，墨色胶囊 + 3dp 粉色硬阴影 + 粉色圆点，停留 2.5s。
 
@@ -111,8 +111,8 @@
 
 - **采样**：`SiphonApp` 改订 `VpnStateHolder.rates`（5Hz 窗均值），每 1 秒累计求真实均值再 `TrafficTrend.push(down, up)`；未运行时清零。`TrafficTrend` 变为 28 点纯滑窗（去掉 EMA / 补帧 / `lastTick`）。
 - **量程**：`nicePeak(v)` 从 1024 B/s 起按 ×2 档取 ≥`v×1.10` 的满格值，下行/上行共用同一把尺；量程上升 320ms、下降 1800ms，尖峰滑出窗口时曲线不会跟着缩。
-- **视觉**：自包含贴纸面板（16dp 圆角、`Surface2` 底、1.5dp 墨描边、12/9dp 内边距）：顶部图例「● 下载 ● 上传 … 满格 X/s」；3 条墨色低透明虚线网格 + 基线；下载=墨色 2.6dp 实线 + 线下粉色渐变填充，上传=`PinkDeep` 2dp 实线；末端白底墨圈/粉圈圆点（贴纸式）+ 垂到基线的虚线；底部「前 28 秒 … 现在」；空数据显示居中「等待流量… / 未连接」。
-- **滚动**：保留 1 秒时段平移（`withFrameNanos` + `slideNow`），坐标域改为在画布内缩进 `padX=6dp`（`x = padX + plotW*(i+slideV-1)/(n-1)`）：新样本直接落在右缘，末端圆点始终完整可见，不再被裁成半圆弧。
+- **视觉**：自包含贴纸面板（16dp 圆角、`Surface2` 底、1.5dp 墨描边、12/9dp 内边距）：顶部图例用线段色块「▬ 下载 ▬ 上传」（墨 3dp 粗线 / 粉 2dp 细线，与画布里的线一一对应）… 右侧「峰值 X/s」（窗口内真实最大值）；绘图区 68dp，顶部留 16dp 标满格量程（直接写在最高那条虚线上方），网格简化为满格线 + 半格线两条墨色低透明虚线 + 一条实基线；下载=墨色 2.6dp 实线 + 线下粉色渐变填充，上传=`PinkDeep` 2dp 实线；末端白底墨圈/粉圈圆点（贴纸式）+ 垂到基线的虚线，两条线贴合时上传点自动上让 9dp 保证两点可辨；底部时间轴「-28 秒 / -14 秒 / 现在」三档；空数据显示居中「等待流量… / 未连接」（垫 `Surface2` 底让开中线虚线），右上角峰值显示「—」。
+- **滚动**：保留 1 秒时段平移（`withFrameNanos` + `slideNow`），坐标域改为在画布内缩进 `padX=8dp`（`x = padX + plotW*(i+slideV-1)/(n-1)`）：新样本直接落在右缘，末端圆点始终完整可见，不再被裁成半圆弧。
 - 调用点：`HomeScreen.HeroCard` 中直接 `TrafficChart(down, up, active=connected, Modifier.fillMaxWidth())`，去掉旧的 `Box(54dp)+bottomInset`。
 
 ### 8.2 日志卡片（`ui/LogsScreen.kt` · `LogRow`）

@@ -86,6 +86,18 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestConnect() {
+        if (SubscriptionStore.active(this) == null) {
+            // 没有可用订阅时绝不拉起 VPN 服务/弹系统授权：直接提示原因并保持未连接
+            VpnStateHolder.update {
+                it.copy(
+                    desiredRunning = false,
+                    connecting = false,
+                    message = "未连接",
+                    lastError = SiphonVpnService.MSG_NO_SUBSCRIPTION,
+                )
+            }
+            return
+        }
         // 意图先行：点下去立刻把 desiredRunning 置真，UI 开关不依赖任何异步回调
         VpnStateHolder.update {
             it.copy(desiredRunning = true, connecting = true, message = "准备连接…", lastError = "")

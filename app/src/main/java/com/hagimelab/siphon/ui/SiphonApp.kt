@@ -242,6 +242,8 @@ fun SiphonApp(
     val updateMainHandler = remember { Handler(Looper.getMainLooper()) }
     // 设置页「断开连接」走滑动确认（P2-2，SwipeConfirm 不再是死代码）
     var disconnectConfirm by remember { mutableStateOf(false) }
+    // 无法开启代理的提示弹窗（无订阅 / 订阅配置损坏或无法解密）
+    var noticeMessage by remember { mutableStateOf<String?>(null) }
 
     var modeIndex by remember { mutableIntStateOf(0) }
     val modes = listOf("rule", "global", "direct")
@@ -307,7 +309,7 @@ fun SiphonApp(
             json.optString("fakeIp", "198.19.0.0/16"),
         )
         summary = when {
-            json == null -> "默认直连配置"
+            json == null -> "尚未导入订阅"
             json.has("error") -> "配置异常"
             else -> "${counts.proxies} 节点 · ${counts.groups} 分组 · ${counts.rules} 规则"
         }
@@ -494,6 +496,13 @@ fun SiphonApp(
     LaunchedEffect(toast) {
         if (toast != null) { delay(2500); toast = null }
     }
+    // 内核/服务层因无订阅或配置不可用阻断启动时，同样弹出明确提示（覆盖磁贴/通知/外部触发路径）
+    LaunchedEffect(state.lastError) {
+        val err = state.lastError
+        if (err == SiphonVpnService.MSG_NO_SUBSCRIPTION || err == SiphonVpnService.MSG_CONFIG_UNAVAILABLE) {
+            noticeMessage = err
+        }
+    }
     // 出口 IP：连上后等隧道稳定再查，避免查到切换前的旧出口；断开就清空。
     // 分组名进 key：配置刚加载完那会儿 groups 还是空的，等它到齐再查一次，
     // 否则会带着空组名去问内核，被兜底成本机直连的地址。
@@ -670,7 +679,13 @@ fun SiphonApp(
         // 每次点击都按当前意图取反，不会再出现「点断开反而连上」。
         when {
             state.desiredRunning || state.connecting -> onDisconnect()
-            else -> onConnect()
+            else -> {
+                if (SubscriptionStore.active(context) == null) {
+                    noticeMessage = SiphonVpnService.MSG_NO_SUBSCRIPTION
+                    return
+                }
+                onConnect()
+            }
         }
     }
 
@@ -831,7 +846,7 @@ fun SiphonApp(
                 ),
             ),
     ) {
-        Column(
+        Box(
             Modifier
                 .fillMaxSize()
                 .graphicsLayer {
@@ -841,7 +856,6 @@ fun SiphonApp(
                     alpha = 1f - 0.26f * recede
                 },
         ) {
-            Box(Modifier.weight(1f).fillMaxWidth()) {
                 AnimatedContent(
                     targetState = tab,
                     modifier = Modifier.fillMaxSize(),
@@ -949,8 +963,12 @@ fun SiphonApp(
                 }
 
                 ToastHost(toast, Modifier.align(Alignment.TopCenter))
-            }
-            DockTabBar(tab = tab, onSelect = { tab = it })
+
+                DockTabBar(
+                    tab = tab,
+                    onSelect = { tab = it },
+                    modifier = Modifier.align(Alignment.BottomCenter),
+                )
         }
 
         importKind?.let { kind ->
@@ -1109,6 +1127,18 @@ fun SiphonApp(
                         }
                     }
                 },
+            )
+        }
+
+        // 无订阅 / 配置损坏时的阻断提示（单按钮，不提供继续开启）
+        noticeMessage?.let { msg ->
+            ConfirmDialog(
+                title = "无法开启代理",
+                message = msg,
+                confirmLabel = "知道了",
+                dismissLabel = null,
+                onDismiss = { noticeMessage = null },
+                onConfirm = { noticeMessage = null },
             )
         }
 

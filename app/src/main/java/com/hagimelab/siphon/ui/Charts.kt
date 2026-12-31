@@ -263,6 +263,8 @@ internal fun TrafficChart(
         peakAnim.animateTo(peakTarget, tween(if (growing) 320 else 1800, easing = EaseOut))
     }
     val hasData = active && (down.any { it > 0.5f } || up.any { it > 0.5f })
+    // 窗口内真实峰值：右上角报「这 28 秒最高到过多少」，和左上角的满格量程互为参照
+    val windowPeak = max(down.maxOrNull() ?: 0f, up.maxOrNull() ?: 0f)
     val shape = RoundedCornerShape(16.dp)
 
     Column(
@@ -273,35 +275,36 @@ internal fun TrafficChart(
             .border(1.5.dp, Ink.copy(alpha = 0.78f), shape)
             .padding(horizontal = 12.dp, vertical = 9.dp),
     ) {
-        // 图例 + 满格刻度：两条线共用一把尺，量程直接标出来，不再只靠猜
+        // 图例用「线段」而不是圆点：一眼对上画布里墨粗线 = 下载、粉细线 = 上传
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(7.dp).clip(CircleShape).background(Ink))
+            Box(Modifier.size(width = 14.dp, height = 3.dp).clip(CircleShape).background(Ink))
             Spacer(Modifier.width(5.dp))
             Text("下载", style = metaStyle(Text2))
             Spacer(Modifier.width(12.dp))
-            Box(Modifier.size(7.dp).clip(CircleShape).background(PinkDeep))
+            Box(Modifier.size(width = 14.dp, height = 2.dp).clip(CircleShape).background(PinkDeep))
             Spacer(Modifier.width(5.dp))
             Text("上传", style = metaStyle(Text2))
             Spacer(Modifier.weight(1f))
             Text(
-                "满格 ${byteText(peakAnim.value.roundToLong())}/s",
+                if (hasData) "峰值 ${byteText(windowPeak.roundToLong())}/s" else "峰值 —",
                 style = dataStyle(10, Text3, FontWeight.Normal),
                 maxLines = 1,
             )
         }
         Spacer(Modifier.height(6.dp))
-        Box(Modifier.fillMaxWidth().height(52.dp)) {
+        Box(Modifier.fillMaxWidth().height(68.dp)) {
             Canvas(Modifier.fillMaxSize().graphicsLayer { clip = true }) {
                 val n = down.size
                 val w = size.width
                 val h = size.height
-                val padTop = 6.dp.toPx()
+                // 顶部留一条字的空档：满格量程直接标在最高那条虚线上，不用再猜纵轴
+                val padTop = 16.dp.toPx()
                 val baseY = h - 2.dp.toPx()
                 val span = baseY - padTop
 
-                // 参考系：三条手绘感虚线 + 一条基线，空数据时也把刻度骨架画出来
-                repeat(3) { k ->
-                    val y = baseY - span * (k + 1) / 4f
+                // 参考系：满格线 + 半格线（手绘感虚线）+ 一条实基线，空数据时骨架也成立
+                listOf(1f, 0.5f).forEach { frac ->
+                    val y = baseY - span * frac
                     drawLine(
                         color = Ink.copy(alpha = 0.13f),
                         start = Offset(0f, y),
@@ -322,7 +325,7 @@ internal fun TrafficChart(
                 val slideV = slideNow.floatValue
                 // 新点落在右缘内 padX 处（而不是滑出画布外）：末端圆点始终完整可见，
                 // 新样本到点后在右缘出现，整条曲线向左推进一格。
-                val padX = 6.dp.toPx()
+                val padX = 8.dp.toPx()
                 val plotW = w - padX * 2
                 fun xAt(i: Int) = padX + plotW * (i + slideV - 1f) / (n - 1).toFloat()
                 fun yAt(v: Float) = baseY - (v / peak).coerceIn(0f, 1f) * span
@@ -375,39 +378,66 @@ internal fun TrafficChart(
                     style = Stroke(width = 2.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
                 )
 
-                // 末端标记：白底墨圈圆点（贴纸式）+ 垂到基线的虚线
+                // 末端标记：白底墨圈圆点（贴纸式）+ 垂到基线的虚线。
+                // 两条线几乎贴在一起时把上传点往上让（撞到顶再整体下移），保证两个圆点始终分得清
                 val lastX = xAt(n - 1)
                 if (lastX in -8f..(w + 8f)) {
-                    val upY = yAt(up[n - 1])
-                    drawCircle(Surface, 4.6.dp.toPx(), Offset(lastX, upY))
-                    drawCircle(PinkDeep, 4.6.dp.toPx(), Offset(lastX, upY), style = Stroke(width = 2.dp.toPx()))
-                    drawCircle(PinkDeep, 1.6.dp.toPx(), Offset(lastX, upY))
+                    val minGap = 9.dp.toPx()
+                    var downY = yAt(down[n - 1])
+                    var upY = yAt(up[n - 1])
+                    if (abs(downY - upY) < minGap) upY = downY - minGap
+                    val topLimit = padTop - 3.dp.toPx()
+                    if (upY < topLimit) {
+                        val push = topLimit - upY
+                        upY += push
+                        downY += push
+                    }
+                    downY = downY.coerceAtMost(baseY - 1.dp.toPx())
+                    upY = upY.coerceAtMost(downY - minGap)
 
-                    val downY = yAt(down[n - 1])
                     drawLine(
-                        color = Ink.copy(alpha = 0.20f),
-                        start = Offset(lastX, downY),
+                        color = Ink.copy(alpha = 0.22f),
+                        start = Offset(lastX, upY),
                         end = Offset(lastX, baseY),
                         strokeWidth = 1.dp.toPx(),
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(2.dp.toPx(), 3.dp.toPx())),
                     )
-                    drawCircle(Surface, 5.4.dp.toPx(), Offset(lastX, downY))
-                    drawCircle(Ink, 5.4.dp.toPx(), Offset(lastX, downY), style = Stroke(width = 2.2.dp.toPx()))
-                    drawCircle(Ink, 2.dp.toPx(), Offset(lastX, downY))
+                    drawCircle(Surface, 3.8.dp.toPx(), Offset(lastX, upY))
+                    drawCircle(PinkDeep, 3.8.dp.toPx(), Offset(lastX, upY), style = Stroke(width = 1.8.dp.toPx()))
+                    drawCircle(PinkDeep, 1.3.dp.toPx(), Offset(lastX, upY))
+
+                    drawCircle(Surface, 4.8.dp.toPx(), Offset(lastX, downY))
+                    drawCircle(Ink, 4.8.dp.toPx(), Offset(lastX, downY), style = Stroke(width = 2.1.dp.toPx()))
+                    drawCircle(Ink, 1.8.dp.toPx(), Offset(lastX, downY))
                 }
             }
-            if (!hasData) {
+            if (hasData) {
+                // 满格量程贴在最高那条虚线上方；空数据时不让它和「等待流量…」抢位置
+                Text(
+                    "${byteText(peakAnim.value.roundToLong())}/s",
+                    style = dataStyle(10, Text3, FontWeight.Normal),
+                    maxLines = 1,
+                    modifier = Modifier.align(Alignment.TopStart),
+                )
+            } else {
+                // 空状态标签垫一条纸色底，把穿过它的中线虚线让开
                 Text(
                     if (active) "等待流量…" else "未连接",
                     style = metaStyle(Text3),
-                    modifier = Modifier.align(Alignment.Center),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Surface2)
+                        .padding(horizontal = 8.dp, vertical = 2.dp),
                 )
             }
         }
-        Spacer(Modifier.height(4.dp))
+        Spacer(Modifier.height(3.dp))
         Row(Modifier.fillMaxWidth()) {
-            Text("前 28 秒", style = dataStyle(10, Text3, FontWeight.Normal))
-            Spacer(Modifier.weight(1f))
+            Text("-28 秒", style = dataStyle(10, Text3, FontWeight.Normal))
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) {
+                Text("-14 秒", style = dataStyle(10, Text3, FontWeight.Normal))
+            }
             Text("现在", style = dataStyle(10, Text3, FontWeight.Normal))
         }
     }

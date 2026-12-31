@@ -130,6 +130,15 @@ internal object McpController {
             if (live) {
                 return ProxySwitchPrep(status(ctx).put("message", "代理已处于开启状态"), true)
             }
+            if (SubscriptionStore.active(ctx.applicationContext) == null) {
+                return ProxySwitchPrep(JSONObject().apply {
+                    put("ok", false)
+                    put("accepted", false)
+                    put("running", false)
+                    put("error", SiphonVpnService.MSG_NO_SUBSCRIPTION)
+                    put("message", SiphonVpnService.MSG_NO_SUBSCRIPTION)
+                }, true)
+            }
             val consent = runCatching { VpnService.prepare(ctx.applicationContext) }.getOrNull()
             if (consent != null) {
                 val requested = openAppForConsent(ctx)

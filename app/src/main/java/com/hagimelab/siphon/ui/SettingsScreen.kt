@@ -218,6 +218,16 @@ internal fun SettingsScreen(
     var mcpToken by remember { mutableStateOf(McpConfig.token(context)) }
     var mcpConfirmLan by remember { mutableStateOf(false) }
     var mcpConfirmReset by remember { mutableStateOf(false) }
+    var mcpTlsFingerprint by remember { mutableStateOf("") }
+    LaunchedEffect(mcpAllowLan) {
+        mcpTlsFingerprint = if (mcpAllowLan) {
+            withContext(Dispatchers.IO) {
+                runCatching { McpConfig.tlsFingerprint(context) }.getOrDefault("")
+            }
+        } else {
+            ""
+        }
+    }
     // 每秒同步配置与服务真实状态：服务启动失败（如端口占用）会把 enabled 回写为 false，
     // 只靠本地状态会一直显示「正在启动…」。
     val mcpRunning by produceState(initialValue = McpServerManager.isRunning) {
@@ -239,7 +249,7 @@ internal fun SettingsScreen(
     Box(Modifier.fillMaxSize()) {
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 96.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 132.dp),
     ) {
         item {
             ScreenHeader(
@@ -347,7 +357,7 @@ internal fun SettingsScreen(
                 SettingDivider()
                 SettingRow(
                     title = "局域网访问",
-                    subtitle = if (mcpAllowLan) "监听 0.0.0.0 · 明文 HTTP + Bearer 令牌" else "仅监听 127.0.0.1 · 更安全",
+                    subtitle = if (mcpAllowLan) "监听 0.0.0.0 · HTTPS (TLS 自签证书) + Bearer 令牌" else "仅监听 127.0.0.1 · 更安全",
                     value = if (mcpAllowLan) "开" else "关",
                     action = true,
                     showChevron = false,
@@ -358,11 +368,39 @@ internal fun SettingsScreen(
                             if (mcpEnabled) McpService.restart(context)
                             onToast("已限制为仅本机访问")
                         } else {
-                            // 开放局域网会让同一网络内的设备明文传输令牌，必须二次确认
+                            // 开放局域网会暴露监听端口，需二次确认（TLS 自签证书 + Bearer 令牌）
                             mcpConfirmLan = true
                         }
                     },
                 )
+                if (mcpAllowLan) {
+                    SettingDivider()
+                    SettingRow(
+                        title = "TLS 证书指纹",
+                        subtitle = "SHA-256 " + (if (mcpTlsFingerprint.isNotBlank()) mcpTlsFingerprint.take(23) + "…" else "生成中…"),
+                        value = "复制",
+                        action = true,
+                        showChevron = false,
+                        onClick = {
+                            val fp = mcpTlsFingerprint.ifBlank {
+                                runCatching { McpConfig.tlsFingerprint(context) }.getOrDefault("")
+                            }
+                            if (fp.isNotBlank()) copyText("TLS 证书指纹", fp)
+                        },
+                    )
+                    SettingDivider()
+                    SettingRow(
+                        title = "复制 TLS 证书",
+                        subtitle = "自签 PEM 证书 · 客户端导入信任库后校验 HTTPS",
+                        value = "复制",
+                        action = true,
+                        showChevron = false,
+                        onClick = {
+                            val pem = runCatching { McpConfig.tlsCertificatePem(context) }.getOrDefault("")
+                            if (pem.isNotBlank()) copyText("TLS 证书", pem)
+                        },
+                    )
+                }
                 SettingDivider()
                 SettingRow(
                     title = "重置访问令牌",
@@ -429,7 +467,7 @@ internal fun SettingsScreen(
         if (mcpConfirmLan) {
             ConfirmDialog(
                 title = "开放局域网访问？",
-                message = "MCP 服务将监听 0.0.0.0，同一局域网（含 Wi-Fi）内的设备都能访问。传输为明文 HTTP，仅靠 Bearer 令牌保护，令牌可能在共享网络中泄露。仅在可信网络中使用，用完建议关闭。",
+                message = "MCP 服务将监听 0.0.0.0，同一局域网（含 Wi-Fi）内的设备都能访问。局域网模式会启用 TLS（HTTPS，自签证书）加密传输，并继续强制 Bearer 令牌校验；外部客户端需先导入本机 TLS 证书或校验证书指纹。仅在可信网络中使用，用完建议关闭。",
                 confirmLabel = "仍然开放",
                 danger = true,
                 onDismiss = { mcpConfirmLan = false },
@@ -438,7 +476,7 @@ internal fun SettingsScreen(
                     McpConfig.setAllowLan(context, true)
                     mcpAllowLan = true
                     if (mcpEnabled) McpService.restart(context)
-                    onToast("已开放局域网访问，服务重启中…")
+                    onToast("已开放局域网访问（HTTPS/TLS），服务重启中…")
                 },
             )
         }
@@ -513,7 +551,7 @@ internal fun PrivacyOverlay(onDismiss: () -> Unit) {
                     Text("· 订阅配置、节点凭据、订阅链接与自定义 UA 均保存在应用私有目录；自 v0.5.1 起订阅文件与索引中的订阅链接使用 Android Keystore 生成的 AES-256-GCM 密钥加密落盘（密文格式 SPG1），密钥不可导出，卸载应用即销毁。\n· 内核读取的网关配置 config.yaml 仅在隧道运行期间由加密保险库解密生成，断开或销毁服务时立即删除；校验订阅的临时文件同样加密暂存并在完成后清理。\n· 应用已关闭系统备份（allowBackup=false），并启用 FLAG_SECURE 防止截屏与最近任务缩略图泄露节点信息。\n· 诊断日志不记录订阅链接、节点凭据或 UA 原文：导入日志仅输出脱敏后的 scheme://host 与长度。", style = bodyStyle(Text2))
 
                     Text("2. 网络访问", style = bodyMedium(TextMain))
-                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。\n· 应用内更新会访问 api.github.com 获取最新版本号与更新日志，并在你确认后从 GitHub Releases 下载安装包；不会上传任何本地数据，覆盖安装保留已导入的订阅。\n· MCP 服务默认关闭；开启后仅在本机 127.0.0.1:18765 提供 Streamable HTTP 接口（可手动开放局域网），所有 /mcp 请求强制校验 Bearer 令牌；局域网模式为明文 HTTP，存在被同网段嗅探的风险，需二次确认开启，可随时在设置页关闭或重置令牌。", style = bodyStyle(Text2))
+                    Text("· 仅在你主动添加或刷新订阅时，访问你填写的订阅地址；订阅自动刷新只按你在订阅设置里配置的间隔（默认 12 小时，可关闭）执行，失败后退避 1 小时。\n· 出口 IP 画像（egressJSON）会向 api.ip.sb 查询当前出口 IP 的归属地与属性，仅用于界面展示，不包含任何个人标识；不使用该功能不会产生此请求。\n· 节点延迟测速目标为 https://www.gstatic.com/generate_204，通过所选节点发起，不携带任何用户数据。\n· 应用内更新会访问 api.github.com 获取最新版本号与更新日志，并在你确认后从 GitHub Releases 下载安装包；不会上传任何本地数据，覆盖安装保留已导入的订阅。\n· MCP 服务默认关闭；开启后仅在本机 127.0.0.1:18765 提供 Streamable HTTP 接口（可手动开放局域网），所有 /mcp 请求强制校验 Bearer 令牌；局域网模式启用 TLS（HTTPS，自签证书，证书与私钥保存在应用私有目录），需二次确认开启，可随时在设置页关闭或重置令牌。", style = bodyStyle(Text2))
 
                     Text("3. 权限说明", style = bodyMedium(TextMain))
                     Text("· INTERNET / ACCESS_NETWORK_STATE：建立代理连接、读取订阅、监听网络切换\n· FOREGROUND_SERVICE / FOREGROUND_SERVICE_SPECIAL_USE：保持 VPN 隧道与可选的 MCP 服务运行并展示常驻通知\n· POST_NOTIFICATIONS：展示运行状态与速率通知\n· CAMERA：仅在你主动使用「扫码导入」时打开相机，二维码在本地识别，不上传图片\n· BIND_VPN_SERVICE：Android 系统 VPN 服务声明\n应用未申请位置、通讯录、短信、通话记录、存储读取等与功能无关的权限。", style = bodyStyle(Text2))

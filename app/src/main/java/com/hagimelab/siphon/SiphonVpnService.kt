@@ -1,4 +1,4 @@
-﻿package com.hagimelab.siphon
+package com.hagimelab.siphon
 
 import android.app.Notification
 import android.app.NotificationChannel
@@ -113,6 +113,8 @@ class SiphonVpnService : VpnService() {
         const val MSG_UNHEALTHY = "节点不可用 · 代理无响应，请检查节点或网络"
         const val MSG_UNAUTHORIZED = "未授权 VPN，点开关重试"
         const val MSG_NETWORK_WAITING = "网络断开，等待重连…"
+        const val MSG_NO_SUBSCRIPTION = "需导入订阅才能开启代理"
+        const val MSG_CONFIG_UNAVAILABLE = "订阅配置无法解密或已损坏，请重新导入订阅"
 
         @Volatile
         var running: Boolean = false
@@ -127,22 +129,6 @@ class SiphonVpnService : VpnService() {
         var speedTestActive: Boolean = false
 
         fun configFile(filesDir: File): File = File(filesDir, "config.yaml")
-
-        private const val DEFAULT_CONFIG = """mode: rule
-mixed-port: 7890
-allow-lan: false
-dns:
-  enable: true
-  enhanced-mode: fake-ip
-  fake-ip-range: 198.19.0.0/16
-  nameserver:
-    - udp://223.5.5.5
-tun:
-  enable: true
-  stack: gvisor
-  mtu: 1500
-rules:
-  - MATCH,DIRECT"""
     }
 
     private val worker = Executors.newSingleThreadScheduledExecutor { r ->
@@ -208,6 +194,12 @@ rules:
     @Volatile
     private var lastNotiText = ""
 
+    /** 当前出口节点国家/地区短标签（如“日本/美国/直连”），显示在通知标题中。 */
+    @Volatile
+    private var notiCountry = ""
+    @Volatile
+    private var lastNotiCountry = ""
+
     /** 一个统计快周期的原始计数，用于算窗口平均速率 */
     private data class StatPoint(val at: Long, val up: Long, val down: Long)
 
@@ -251,6 +243,10 @@ rules:
         // 超时会被系统判为 ForegroundServiceDidNotStartInTime。
         lastStartId = startId
         val action = intent?.action
+        if (action == ACTION_START && !running) {
+            notiCountry = ""
+            lastNotiCountry = ""
+        }
         val fgText = when (action) {
             ACTION_START -> if (running) "内核运行中" else "正在启动…"
             ACTION_STOP -> if (running) "正在断开…" else "已断开"
@@ -362,6 +358,17 @@ rules:
 
         bridgeInit()
         val cfg = ensureConfig(filesDir)
+        if (cfg == null) {
+            if (destroyed || !desired) return
+            // 无激活订阅 / 保险库解密失败：严禁写默认直连配置兜底，直接阻断连接并报明确错误
+            val msg = if (SubscriptionStore.active(this) == null) {
+                MSG_NO_SUBSCRIPTION
+            } else {
+                MSG_CONFIG_UNAVAILABLE
+            }
+            fail(msg)
+            return
+        }
         if (destroyed || !desired) {
             Log.i(TAG, "startVpn: cancelled before establish")
             return
@@ -406,6 +413,7 @@ rules:
         fastTick = 0L
         notiTick = 0
         lastNotiText = ""
+        lastNotiCountry = ""
         statTick = 0L
         VpnStateHolder.resetRates()
         VpnStateHolder.update {
@@ -421,6 +429,8 @@ rules:
                 tick = 0L,
             )
         }
+        notiCountry = ""
+        refreshNotiCountry()
         runCatching { startForeground(NOTI_ID, notification("内核运行中")) }
         // 统计先起来：它决定 UI 上所有数字和曲线，先于网络监听启动，
         // 避免 watchNetwork() 异常时出现「界面已连接、统计全 0」的假活状态
@@ -438,7 +448,18 @@ rules:
 
     private fun updateNotification(text: String) {
         if (!running) return
+        lastNotiText = text
+        lastNotiCountry = notiCountry
         runCatching { getSystemService(NotificationManager::class.java).notify(NOTI_ID, notification(text)) }
+    }
+
+    /** 刷新当前出口节点国家/地区短标签；内核查询失败时退回持久化选点记录。 */
+    private fun refreshNotiCountry() {
+        var node = runCatching { NodePreview.runtimeCurrentNode() }.getOrDefault("")
+        if (node.isBlank()) {
+            node = runCatching { NodePreview.persistedSelectionNode(filesDir) }.getOrDefault("")
+        }
+        notiCountry = NodeCountries.shortLabel(node)
     }
 
     /** 停内核并清状态；stopSelf 由 reconcile 收敛后统一做，避免把刚排队的 START 命令一起停掉。 */
@@ -461,6 +482,8 @@ rules:
         fastTick = 0L
         notiTick = 0
         lastNotiText = ""
+        lastNotiCountry = ""
+        notiCountry = ""
         statTick = 0L
         VpnStateHolder.resetRates()
         VpnStateHolder.update {
@@ -518,11 +541,16 @@ rules:
         running = false
         unhealthy = false
         networkLost = false
+        notiCountry = ""
+        lastNotiCountry = ""
+        lastNotiText = ""
         runGen++
         stopHealthMonitor()
         stopStatsPolling()
         unwatchNetwork()
         Log.e(TAG, "fail: $msg")
+        // 不把失败启动期间的运行时明文配置留在磁盘上
+        runCatching { RuntimeConfig.cleanup(applicationContext, filesDir) }
         VpnStateHolder.resetRates()
         VpnStateHolder.update {
             it.copy(
@@ -602,6 +630,7 @@ rules:
         fastTick = 0L
         notiTick = 0
         lastNotiText = ""
+        lastNotiCountry = ""
         statTick = 0L
         VpnStateHolder.resetRates()
         VpnStateHolder.update {
@@ -620,6 +649,8 @@ rules:
                 tick = 0L,
             )
         }
+        notiCountry = ""
+        refreshNotiCountry()
         runCatching { startForeground(NOTI_ID, notification("内核运行中")) }
         startStatsPolling()
         runCatching { watchNetwork() }
@@ -1080,6 +1111,8 @@ private fun applyPerApp(builder: Builder) {
                     }
                 }
                 notiTick++
+                // 每 2 秒刷新一次当前出口节点国家（切换节点/自动故障切换后通知标题会跟着变）
+                if (notiTick % 20 == 0) refreshNotiCountry()
                 // 通知栏速率改为每秒刷新一次：Android 12+ 对前台服务通知更新有频率限制，
                 // 200ms 一次既耗电又容易被系统限流/丢更新。
                 if (notiTick % 10 == 0) {
@@ -1088,8 +1121,7 @@ private fun applyPerApp(builder: Builder) {
                         unhealthy -> MSG_UNHEALTHY
                         else -> "↓ ${rateText(dd)} · ↑ ${rateText(du)} · $active 连接"
                     }
-                    if (text != lastNotiText) {
-                        lastNotiText = text
+                    if (text != lastNotiText || notiCountry != lastNotiCountry) {
                         updateNotification(text)
                     }
                 }
@@ -1148,17 +1180,21 @@ private fun applyPerApp(builder: Builder) {
         return out.take(4).joinToString(",")
     }
 
-    /** 内核运行用的明文配置：优先从加密保险库解密出当前订阅；没有订阅时写默认直连模板。 */
-    private fun ensureConfig(dir: File): File {
+    /**
+     * 内核运行用的明文配置：只从加密保险库物化当前激活订阅。
+     * 无激活订阅或保险库解密失败时返回 null，由 startVpn 阻断连接并报错，
+     * 绝不写入默认直连配置兜底（避免订阅损坏/丢失时静默泄露流量）。
+     */
+    private fun ensureConfig(dir: File): File? {
         val f = configFile(dir)
-        if (f.exists() && f.length() > 0L) return f
+        if (SubscriptionStore.active(this) == null) return null
         if (RuntimeConfig.materializeActive(this, f)) {
             Log.i(TAG, "ensureConfig: materialized active subscription from vault")
             return f
         }
-        f.writeText(DEFAULT_CONFIG)
-        Log.i(TAG, "ensureConfig: wrote default direct template")
-        return f
+        // 清理可能残留的不完整明文，避免下次被误用
+        runCatching { if (f.exists()) f.delete() }
+        return null
     }
 
     private fun createChannel() {
@@ -1186,8 +1222,9 @@ private fun applyPerApp(builder: Builder) {
             Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val title = if (notiCountry.isBlank()) "SiphonGe" else "SiphonGe · $notiCountry"
         val builder = NotificationCompat.Builder(this, CHANNEL)
-            .setContentTitle("SiphonGe")
+            .setContentTitle(title)
             .setContentText(text)
             .setSmallIcon(R.drawable.ic_mascot_line)
             .setContentIntent(pi)

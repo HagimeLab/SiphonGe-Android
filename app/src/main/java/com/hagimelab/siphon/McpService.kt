@@ -96,7 +96,7 @@ class McpService : Service() {
         }
         val text = buildString {
             append("MCP 服务运行中 · 端口 ").append(McpConfig.port(this@McpService))
-            append(if (McpConfig.allowLan(this@McpService)) " · 局域网" else " · 仅本机")
+            append(if (McpConfig.allowLan(this@McpService)) " · 局域网 HTTPS" else " · 仅本机")
         }
         val nm = getSystemService(NotificationManager::class.java)
         runCatching { nm.notify(NOTI_ID, notification(text)) }

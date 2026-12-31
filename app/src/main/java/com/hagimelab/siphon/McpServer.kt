@@ -19,12 +19,17 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLServerSocket
 
 /**
  * 极简 MCP Streamable HTTP 服务端（无第三方依赖）：
- *  - 监听 127.0.0.1:<port>（默认）或 0.0.0.0:<port>（允许局域网）
+ *  - 仅本机模式：监听 127.0.0.1:<port>，明文 HTTP，校验 Host 为回环地址
+ *  - 局域网模式：监听 0.0.0.0:<port>，强制 TLS（HTTPS，自签证书由调用方通过 sslContext 提供），
+ *    未提供 sslContext 时拒绝启动，绝不降级为明文
  *  - 所有 /mcp 请求必须携带 Authorization: Bearer <token>（或 X-MCP-Token）
- *  - 仅本机模式下校验 Host 为回环地址，并拒绝带 Origin 的跨源请求（防 DNS rebinding / 浏览器跨源）
+ *  - 任何模式都拒绝带 Origin 的跨源请求（防 DNS rebinding / 浏览器跨源）
  *  - POST /mcp 处理 JSON-RPC 2.0，响应 application/json
  *  - GET /mcp 返回 405（不提供服务端主动推送的 SSE 流），符合无状态 Streamable HTTP 客户端预期
  *  - 有界连接数 + 有界工作队列，避免慢连接/请求洪水打满线程或内存
@@ -36,6 +41,7 @@ internal class McpServer(
     private val bodyHandler: (String) -> String?,
     private val logInfo: (String) -> Unit = {},
     private val logWarn: (String) -> Unit = {},
+    private val sslContext: SSLContext? = null,
 ) {
     private val running = AtomicBoolean(false)
     @Volatile
@@ -61,26 +67,36 @@ internal class McpServer(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         val host = if (allowLan) "0.0.0.0" else "127.0.0.1"
-        val ss = ServerSocket()
-        ss.reuseAddress = true
+        var bound: ServerSocket? = null
         try {
+            val ss: ServerSocket = if (allowLan) {
+                val ctx = sslContext ?: error("局域网模式必须启用 TLS")
+                (ctx.serverSocketFactory.createServerSocket() as SSLServerSocket).apply {
+                    needClientAuth = false
+                }
+            } else {
+                ServerSocket()
+            }
+            bound = ss
+            ss.reuseAddress = true
             ss.bind(InetSocketAddress(host, port), 50)
         } catch (e: Throwable) {
-            runCatching { ss.close() }
+            runCatching { bound?.close() }
             running.set(false)
             throw e
         }
-        serverSocket = ss
-        logInfo("listening on $host:$port allowLan=$allowLan")
+        val server = bound!!
+        serverSocket = server
+        logInfo("listening on $host:$port allowLan=$allowLan tls=$allowLan")
         acceptThread = Thread({
             while (running.get()) {
                 val client = try {
-                    ss.accept()
+                    server.accept()
                 } catch (e: Throwable) {
                     if (running.get()) {
                         logWarn("accept failed: ${e.javaClass.simpleName}: ${e.message}")
                         running.set(false)
-                        runCatching { ss.close() }
+                        runCatching { server.close() }
                     }
                     break
                 }
@@ -269,7 +285,8 @@ internal class McpServer(
                     )
                 }
             }.onFailure { e ->
-                if (e !is SocketTimeoutException && e !is EOFException) {
+                // TLS 端口遇到明文连接/扫描器会抛 SSLException，属预期噪声，不刷日志
+                if (e !is SocketTimeoutException && e !is EOFException && e !is SSLException) {
                     logWarn("client handling failed: ${e.javaClass.simpleName}: ${e.message}")
                 }
             }
@@ -468,22 +485,29 @@ internal object McpServerManager {
             runCatching { cur.stop() }
             server = null
         }
-        val fresh = McpServer(
-            port = port,
-            allowLan = allowLan,
-            token = token,
-            bodyHandler = { body -> McpProtocol.handleBody(app, body) },
-            logInfo = { Log.i(TAG, it) },
-            logWarn = { Log.w(TAG, it) },
-        )
+        var fresh: McpServer? = null
         return try {
+            val sslContext = if (allowLan) {
+                McpTls.loadOrCreate(app.filesDir).sslContext
+            } else {
+                null
+            }
+            fresh = McpServer(
+                port = port,
+                allowLan = allowLan,
+                token = token,
+                bodyHandler = { body -> McpProtocol.handleBody(app, body) },
+                logInfo = { Log.i(TAG, it) },
+                logWarn = { Log.w(TAG, it) },
+                sslContext = sslContext,
+            )
             fresh.start()
             if (!fresh.isRunning) error("MCP 服务启动失败")
             server = fresh
             lastError = ""
             true
         } catch (e: Throwable) {
-            runCatching { fresh.stop() }
+            runCatching { fresh?.stop() }
             lastError = e.message ?: e.javaClass.simpleName
             false
         }

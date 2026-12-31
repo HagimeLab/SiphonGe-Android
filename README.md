@@ -33,6 +33,7 @@ SiphonGe-Android/
 │       │   │   ├── McpConfig.kt            MCP 配置（开关/端口 18765/局域网/令牌）
 │       │   │   ├── McpService.kt           MCP 可选常驻前台服务（独立于 VPN 开关）
 │       │   │   ├── McpServer.kt            进程内极简 Streamable HTTP 服务端 + 单例管理
+│       │   │   ├── McpTls.kt               局域网 MCP 的自签 TLS 证书/私钥管理（PKCS#12 落盘）
 │       │   │   ├── McpProtocol.kt          MCP JSON-RPC 2.0 协议与工具 schema
 │       │   │   ├── McpController.kt        MCP 工具执行层（开关/订阅/节点/路由模式）
 │       │   │   ├── Vault.kt                Android Keystore AES-256-GCM 订阅保险库
@@ -139,6 +140,7 @@ cd Android-core && go test ./...          # Go 内核单测
 - 交互：页面横移 + 交叉淡入；浮层打开时底层页面缩小回退并压暗；导入浮层支持跟手下拉、距离或速度任一满足即关闭；断开确认采用「滑动断开」轨道（阈值 85%，未达回弹）；导入成功按钮变为完成态并触发对勾与粒子反馈；开关按下拇指拉长、按钮按下轻缩、数字与指标插值过渡、实时吞吐曲线平滑描画。
 - 内核壳：路由模式持久化（重启/重连后沿用）、前台通知实时显示上下行速率与连接数、自定义通知小图标、网络断开/切换状态回显到界面；桥接层测速支持 HTTPS 目标并走租约机制，新增配置热重载入口。
 - 设置页「断开连接」走 `SwipeConfirm` 滑动确认（阈值 85%）；测速可中途取消；订阅支持手动刷新与删除二次确认；导入表单名称/描述留空自动生成默认值。
+- 没有可用订阅时点击代理只弹窗提示「需导入订阅才能开启代理」，不会拉起 VPN 服务或弹系统授权；开启代理后，前台通知标题会显示当前出口节点国家/地区（如 `SiphonGe · 日本`，国旗 emoji 或中英文地名识别；切换节点/故障切换后自动更新，无法识别时显示「未知」，直连节点显示「直连」）。
 - 订阅删除优化（v0.0.1）：支持删除当前激活订阅（自动断开隧道并清除运行时配置），新增「管理」多选批量删除、统一二次确认与临时明文清理。
 - 应用内更新（v0.0.1）：启动静默检查与设置页手动检查 GitHub 最新 Release，弹窗同步展示更新日志，下载 APK 后经 FileProvider 拉起系统安装器覆盖安装，保留全部已导入订阅与设置。
 
@@ -152,24 +154,25 @@ cd Android-core && go test ./...          # Go 内核单测
 
 设置页「设置 → Agent · MCP」可开启内置 MCP 服务，让外部 Agent 通过 **Streamable HTTP** 控制代理与全部已导入订阅：
 
-- 默认仅监听 `127.0.0.1:18765`，所有 `/mcp` 请求必须携带 `Authorization: Bearer <token>`（或 `X-MCP-Token`）；本机模式额外校验 `Host` 为回环地址并拒绝带 `Origin` 的跨源请求（防 DNS rebinding）。可在设置页复制 URL/令牌/接入 JSON、开放局域网（`0.0.0.0`，仍需令牌）或重置令牌；局域网模式为明文 HTTP，存在被同网段嗅探令牌的风险，开启需二次确认。
+- 默认仅监听 `127.0.0.1:18765`（明文 HTTP，供 adb forward / 本机 Agent），所有 `/mcp` 请求必须携带 `Authorization: Bearer <token>`（或 `X-MCP-Token`）；本机模式额外校验 `Host` 为回环地址并拒绝带 `Origin` 的跨源请求（防 DNS rebinding）。可在设置页复制 URL/令牌/接入 JSON、开放局域网或重置令牌。
+- 局域网模式监听 `0.0.0.0:18765` 并强制启用 TLS（HTTPS，自签 X.509 证书 RSA-2048/SHA256withRSA，含 `localhost`/`127.0.0.1`/当前局域网 IP 的 SAN），未加载到 TLS 上下文时拒绝启动、绝不降级明文；URL/接入 JSON 自动使用 `https://`，并继续强制 Bearer 令牌校验。证书与私钥保存在应用私有目录 `files/mcp_tls.p12`，首次开放局域网时生成并复用；设置页可复制 PEM 证书与 SHA-256 指纹，客户端需导入证书信任或固定指纹校验。开启局域网需二次确认。
 - 独立前台服务 `McpService` 保证 VPN 关闭时也能连接并打开代理；Android 11+ USB 可用 `adb forward tcp:18765 tcp:18765` 映射到电脑（`adb reverse` 会在设备侧占用 18765 导致服务绑定失败）。
 - 工具列表：
   - `proxy_status`：代理运行状态、激活订阅、路由模式、配置摘要
-  - `proxy_switch`：`on / off / toggle`（`action` 必填）开关代理；未授权 VPN 时返回 `needs_vpn_consent`，尝试打开应用并补发可点击的授权通知（`consent_notification_posted`；Android 10+ 后台拉起界面可能被系统限制，`opened_app_requested` 仅表示已请求，未弹出时需点击通知或手动打开 App）
+  - `proxy_switch`：`on / off / toggle`（`action` 必填）开关代理；无可用订阅时返回 `ok=false` 与错误「需导入订阅才能开启代理」且不启动服务；未授权 VPN 时返回 `needs_vpn_consent`，尝试打开应用并补发可点击的授权通知（`consent_notification_posted`；Android 10+ 后台拉起界面可能被系统限制，`opened_app_requested` 仅表示已请求，未弹出时需点击通知或手动打开 App）
   - `subscription_list`：列出全部已导入订阅
   - `subscription_switch`：切换激活订阅（运行中热重载，失败自动回滚原订阅；未运行下次连接生效）
   - `node_list`：枚举全部（或指定）订阅的所有节点与策略组；只读，不返回密码/UUID；`proxy-providers` 会离线展开本地缓存或 `file` 来源节点
   - `node_select`：选择任意订阅里的节点，必要时自动切换订阅；支持嵌套策略组路径（优先手动 `select` 组），运行中逐层 `SelectProxy` 并校验/回滚，未连接则写入含 `path` 的 `selection.json` 下次连接逐层恢复
   - `proxy_mode`：查询/切换 `rule / global / direct`（运行中先切换内核成功后落盘偏好）
-- 协议实现：POST `/mcp`（兼容 `/mcp/`）JSON-RPC 2.0（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`）；`GET /health` 仅返回 `{"ok":true,"service":"siphonge-mcp"}`（不暴露版本/端口）；不提供服务端 SSE 推送流（GET `/mcp` 返回 405）；校验 `MCP-Protocol-Version` 请求头；有界工作线程/连接数、请求体上限 2 MB、5 秒读超时，并支持 `Expect: 100-continue`；所有响应带 `Cache-Control: no-store`。
+- 协议实现：POST `/mcp`（兼容 `/mcp/`）JSON-RPC 2.0（`initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`）；`GET /health` 仅返回 `{"ok":true,"service":"siphonge-mcp"}`（不暴露版本/端口）；不提供服务端 SSE 推送流（GET `/mcp` 返回 405）；校验 `MCP-Protocol-Version` 请求头；有界工作线程/连接数、请求体上限 2 MB、5 秒读超时，并支持 `Expect: 100-continue`；所有响应带 `Cache-Control: no-store`。局域网模式在同一协议外层套 TLS，明文 HTTP 连接到 TLS 端口会被拒绝。
 - 订阅节点离线解析由 Go Bridge `InspectConfig` 完成，临时解密文件使用 `sub_probe_mcp_` 前缀放在应用私有 `filesDir`（与运行时配置同目录，便于解析相对 provider 路径），解析后立即删除，启动清理与断开清理也会回收残留。
 
 ## 隐私与安全（v0.6.3）
 
 - 完整隐私政策与第三方 SDK 清单见 [PRIVACY.md](PRIVACY.md)，应用内「设置 → 关于 → 隐私政策」同步提供入口。
-- Android 端不启用 external-controller HTTP 控制面（`Options.DisableAPI=true`），不监听 9090 端口，所有控制操作经 gomobile 进程内调用。可选 MCP 服务默认关闭，开启后仅监听本机 `127.0.0.1:18765` 并强制 Bearer 令牌校验；局域网模式为明文 HTTP，需二次确认开启，可在设置页随时关闭。
-- 订阅文件与订阅链接使用 Android Keystore AES-256-GCM 加密落盘（`SPG1` 密文），旧版明文数据首次启动自动加密迁移；运行时 `config.yaml` 仅在隧道存活期间存在，断开即删。
+- Android 端不启用 external-controller HTTP 控制面（`Options.DisableAPI=true`），不监听 9090 端口，所有控制操作经 gomobile 进程内调用。可选 MCP 服务默认关闭，开启后仅监听本机 `127.0.0.1:18765` 并强制 Bearer 令牌校验；局域网模式强制启用 TLS（HTTPS 自签证书，证书/私钥仅存应用私有目录）并继续校验 Bearer 令牌，需二次确认开启，可在设置页随时关闭。
+- 订阅文件与订阅链接使用 Android Keystore AES-256-GCM 加密落盘（`SPG1` 密文），旧版明文数据首次启动自动加密迁移；运行时 `config.yaml` 仅在隧道存活期间存在，断开即删。启动代理只允许从保险库物化当前激活订阅：无激活订阅或解密/校验失败时直接阻断连接并提示明确错误（如「需导入订阅才能开启代理」「订阅配置无法解密或已损坏，请重新导入订阅」），不再写入默认直连配置兜底，避免订阅数据损坏/丢失时静默把流量切为直连。
 - 桥接层 `ImportConfig` 仅当写入路径等于当前运行配置路径时才热重载，订阅校验的临时文件不再误替换正在运行的配置。
 - VPN 服务采用「用户意图 → 单 worker 收敛」模型：快速连点只收敛到最终意图，`onDestroy` 先等 worker 退出再兜底停内核，消除启停竞态与残留状态。
 - 连接后周期性出口探活，连续失败两次进入「节点不可用」错误态并更新通知栏；界面异常统一映射为中文提示，不再透出英文异常与内网地址端口。

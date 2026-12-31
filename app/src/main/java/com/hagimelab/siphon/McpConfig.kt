@@ -9,7 +9,8 @@ import java.security.SecureRandom
 
 /**
  * MCP 服务端配置（可选功能，默认关闭）。
- *  - 仅监听 127.0.0.1（默认）或 0.0.0.0（允许局域网，必须携带 Bearer 令牌）
+ *  - 仅本机模式：监听 127.0.0.1（明文 HTTP，供 adb forward / 本机 Agent 使用）
+ *  - 局域网模式：监听 0.0.0.0 并强制启用 TLS（HTTPS，自签证书），仍必须携带 Bearer 令牌
  *  - 令牌保存在应用私有 SharedPreferences，可在设置页查看副本与重置
  */
 object McpConfig {
@@ -70,6 +71,9 @@ object McpConfig {
 
     fun localUrl(ctx: Context): String = "http://127.0.0.1:${port(ctx)}/mcp"
 
+    /** 局域网模式统一走 TLS；本机没有可用局域网 IP 时仍给出回环 HTTPS 地址，避免误用明文。 */
+    fun localHttpsUrl(ctx: Context): String = "https://127.0.0.1:${port(ctx)}/mcp"
+
     fun lanAddresses(): List<String> = runCatching {
         NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
             .asSequence()
@@ -86,11 +90,19 @@ object McpConfig {
     }.getOrDefault(emptyList())
 
     fun lanUrl(ctx: Context): String? =
-        lanAddresses().firstOrNull()?.let { "http://$it:${port(ctx)}/mcp" }
+        lanAddresses().firstOrNull()?.let { "https://$it:${port(ctx)}/mcp" }
 
-    /** 设置页展示用：开放局域网且有局域网 IP 时优先展示局域网地址。 */
+    /** 设置页展示用：开放局域网且有局域网 IP 时优先展示局域网 HTTPS 地址。 */
     fun displayUrl(ctx: Context): String =
-        if (allowLan(ctx)) lanUrl(ctx) ?: localUrl(ctx) else localUrl(ctx)
+        if (allowLan(ctx)) lanUrl(ctx) ?: localHttpsUrl(ctx) else localUrl(ctx)
+
+    /** 局域网模式自签证书的 SHA-256 指纹（AA:BB:… 格式），供客户端固定校验。 */
+    fun tlsFingerprint(ctx: Context): String =
+        runCatching { McpTls.loadOrCreate(ctx.filesDir).fingerprintSha256 }.getOrDefault("")
+
+    /** 局域网模式自签证书 PEM，可导入客户端信任库。 */
+    fun tlsCertificatePem(ctx: Context): String =
+        runCatching { McpTls.loadOrCreate(ctx.filesDir).certificatePem }.getOrDefault("")
 
     /** 可直接粘贴到支持 Streamable HTTP 的 MCP 客户端配置里的片段。 */
     fun agentConfigJson(ctx: Context): String {

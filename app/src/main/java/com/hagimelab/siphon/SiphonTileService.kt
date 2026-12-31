@@ -78,6 +78,22 @@ class SiphonTileService : TileService() {
             }
             sendAction(SiphonVpnService.ACTION_STOP)
         } else {
+            val hasSub = runCatching { SubscriptionStore.active(this) != null }.getOrDefault(false)
+            if (!hasSub) {
+                Log.i(TAG, "tile click -> blocked: no active subscription")
+                VpnStateHolder.update {
+                    it.copy(
+                        desiredRunning = false,
+                        connecting = false,
+                        message = "未连接",
+                        lastError = SiphonVpnService.MSG_NO_SUBSCRIPTION,
+                    )
+                }
+                // 磁贴无法弹窗：打开 App 由界面提示“需导入订阅才能开启代理”
+                openAppForConsent()
+                render(VpnStateHolder.state.value)
+                return
+            }
             val needConsent = runCatching { VpnService.prepare(this) != null }.getOrDefault(true)
             Log.i(TAG, "tile click -> start (needConsent=$needConsent)")
             if (needConsent) {

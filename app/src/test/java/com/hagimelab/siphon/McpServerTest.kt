@@ -5,11 +5,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.net.ServerSocket
 import java.net.Socket
+import java.security.KeyStore
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.TrustManagerFactory
 
 class McpServerTest {
     private val token = "0123456789abcdef0123456789abcdef0123456789abcdef"
@@ -57,6 +63,27 @@ class McpServerTest {
             s.getOutputStream().write(request.toByteArray(Charsets.ISO_8859_1))
             s.getOutputStream().flush()
             val bytes = s.getInputStream().readBytes()
+            return parseRaw(String(bytes, Charsets.UTF_8))
+        }
+    }
+
+    private fun clientTrusting(tls: McpTlsMaterial): SSLContext {
+        val ks = KeyStore.getInstance(KeyStore.getDefaultType())
+        ks.load(null, null)
+        ks.setCertificateEntry("server", tls.certificate)
+        val tmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm())
+        tmf.init(ks)
+        return SSLContext.getInstance("TLS").apply { init(null, tmf.trustManagers, null) }
+    }
+
+    private fun sendTls(tls: McpTlsMaterial, port: Int, request: String): RawResponse {
+        val factory = clientTrusting(tls).socketFactory
+        (factory.createSocket("127.0.0.1", port) as SSLSocket).use { s ->
+            s.soTimeout = 5000
+            s.startHandshake()
+            s.outputStream.write(request.toByteArray(Charsets.ISO_8859_1))
+            s.outputStream.flush()
+            val bytes = s.inputStream.readBytes()
             return parseRaw(String(bytes, Charsets.UTF_8))
         }
     }
@@ -274,5 +301,90 @@ class McpServerTest {
             }
         }
         return bos.toString(Charsets.ISO_8859_1.name())
+    }
+
+    @Test
+    fun lanModeRequiresTlsAndServesHttps() {
+        val dir = File(System.getProperty("java.io.tmpdir"), "siphon-mcp-tls-" + System.nanoTime())
+        dir.mkdirs()
+        try {
+            McpTls.resetCache()
+            val tls = McpTls.loadOrCreate(dir)
+            val port = freePort()
+
+            // 局域网模式缺少 TLS 配置必须直接拒绝启动，不能静默降级为明文 HTTP
+            val missingTls = McpServer(
+                port = port,
+                allowLan = true,
+                token = token,
+                bodyHandler = { "{}" },
+            )
+            assertThrows(IllegalStateException::class.java) { missingTls.start() }
+            assertFalse(missingTls.isRunning)
+            missingTls.stop()
+
+            val server = McpServer(
+                port = port,
+                allowLan = true,
+                token = token,
+                bodyHandler = { body ->
+                    McpProtocol.handleBody(body, "1.0.0") { name, args ->
+                        JSONObject().apply {
+                            put("ok", true)
+                            put("tool", name)
+                            if (args.has("action")) put("action", args.optString("action"))
+                        }
+                    }
+                },
+                sslContext = tls.sslContext,
+            )
+            server.start()
+            try {
+                assertTrue(server.isRunning)
+                val lanHost = "192.168.1.50:$port"
+                val health = sendTls(tls, port, "GET /health HTTP/1.1\r\nHost: $lanHost\r\n\r\n")
+                assertEquals(200, health.status)
+                assertEquals("siphonge-mcp", JSONObject(health.body).getString("service"))
+
+                val ping = sendTls(
+                    tls,
+                    port,
+                    post(port, """{"jsonrpc":"2.0","id":1,"method":"ping"}""", host = lanHost),
+                )
+                assertEquals(200, ping.status)
+
+                // Bearer 令牌校验在 TLS 模式下仍然生效
+                val noAuth = sendTls(
+                    tls,
+                    port,
+                    post(port, """{"jsonrpc":"2.0","id":1,"method":"ping"}""", host = lanHost, auth = null),
+                )
+                assertEquals(401, noAuth.status)
+
+                // 明文 HTTP 打到 TLS 端口拿不到正常响应
+                val plainReply = runCatching {
+                    Socket("127.0.0.1", port).use { s ->
+                        s.soTimeout = 3000
+                        s.getOutputStream().write(
+                            "GET /health HTTP/1.1\r\nHost: $lanHost\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+                        )
+                        s.getOutputStream().flush()
+                        val buf = ByteArray(256)
+                        val n = s.getInputStream().read(buf)
+                        if (n <= 0) "" else String(buf, 0, n, Charsets.ISO_8859_1)
+                    }
+                }.getOrDefault("")
+                assertFalse(plainReply.startsWith("HTTP/1.1 200"))
+
+                // 非法握手后服务仍可正常响应
+                assertEquals(200, sendTls(tls, port, "GET /health HTTP/1.1\r\nHost: $lanHost\r\n\r\n").status)
+            } finally {
+                server.stop()
+            }
+            assertFalse(server.isRunning)
+        } finally {
+            McpTls.resetCache()
+            dir.deleteRecursively()
+        }
     }
 }
