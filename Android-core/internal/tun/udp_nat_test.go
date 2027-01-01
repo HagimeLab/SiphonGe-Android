@@ -311,6 +311,7 @@ func TestUDPNatFakeIPRewrite(t *testing.T) {
 		src:     src,
 		targets: map[netip.AddrPort]*natTarget{real: {fake: fake, host: "quic.example.com", byHost: true}},
 	}
+	s.fakeTargets.Store(1)
 	if got := s.fakeFor(real.Addr(), real.Port()); got != fake {
 		t.Fatalf("应还原成 %v，实际 %v", fake, got)
 	}
@@ -337,6 +338,7 @@ func TestUDPNatFakeIPByResolvedAddress(t *testing.T) {
 			netip.AddrPortFrom(fake, 443): {fake: fake, host: "quic.example.com", byHost: true, realIP: []netip.Addr{real}},
 		},
 	}
+	s.fakeTargets.Store(1)
 	if got := s.fakeFor(real, 443); got != fake {
 		t.Fatalf("应按 realIP 还原成 %v，实际 %v", fake, got)
 	}
@@ -361,11 +363,125 @@ func TestUDPNatFakeIPNoCrossTalk(t *testing.T) {
 			netip.AddrPortFrom(f2, 443): {fake: f2, host: "b.example.com", byHost: true, realIP: []netip.Addr{netip.MustParseAddr("2.2.2.2")}},
 		},
 	}
+	s.fakeTargets.Store(2)
 	if got := s.fakeFor(netip.MustParseAddr("2.2.2.2"), 443); got != f2 {
 		t.Fatalf("2.2.2.2 应还原成 %v，实际 %v", f2, got)
 	}
 	if got := s.fakeFor(netip.MustParseAddr("3.3.3.3"), 443); got.IsValid() {
 		t.Fatalf("多目标时不该兜底，实际 %v", got)
+	}
+}
+
+// 目标建表时预计算的下游地址字符串要一直复用（含 host/byHost 形态），
+// 后续上行包不能再按包拼一次 net.JoinHostPort。
+func TestUDPNatReusesCachedTargetAddr(t *testing.T) {
+	h := &natFakeHandler{}
+	tn, _ := startFakeTunWith(t, h, Config{})
+	if !tn.acquireUDP() {
+		t.Fatal("获取 UDP 会话额度失败")
+	}
+	app := netip.MustParseAddrPort("198.18.0.1:50007")
+	dst := netip.MustParseAddrPort("198.19.0.7:443")
+	nt := &natTarget{
+		fake:   netip.MustParseAddr("198.19.0.7"),
+		host:   "quic.example.com",
+		byHost: true,
+		addr:   "quic.example.com:443",
+	}
+	s := &natSess{
+		n:       tn.nat,
+		src:     app,
+		ch:      make(chan *natItem, 4),
+		done:    make(chan struct{}),
+		exited:  make(chan struct{}),
+		ctx:     context.Background(),
+		cancel:  func() {},
+		targets: map[netip.AddrPort]*natTarget{dst: nt},
+	}
+	s.fakeTargets.Store(1)
+	go s.run()
+
+	for _, msg := range []string{"hello", "world"} {
+		it := tn.nat.getItem()
+		it.payload = append(it.payload[:0], msg...)
+		it.dst = dst
+		s.ch <- it
+	}
+	waitUntil(t, 2*time.Second, func() bool {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		return h.sess != nil && len(h.sess.sentTo()) == 2
+	})
+	s.stop()
+	waitUntil(t, 2*time.Second, func() bool {
+		select {
+		case <-s.exited:
+			return true
+		default:
+			return false
+		}
+	})
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.host != "quic.example.com" || !h.byHost {
+		t.Fatalf("OpenUDP 应收到 host/byHost，实际 host=%q byHost=%v", h.host, h.byHost)
+	}
+	for i, got := range h.sess.sentTo() {
+		if got != "quic.example.com:443" {
+			t.Fatalf("第 %d 个上行包应发往缓存的域名地址，实际 %q", i, got)
+		}
+	}
+}
+
+// 实现了 ReadFromAddrPort 的会话走快路径：不再把来源地址转成字符串再解析回来。
+type addrPortFastSession struct {
+	from      netip.AddrPort
+	data      []byte
+	calls     atomic.Int32
+	readCalls atomic.Int32
+}
+
+func (s *addrPortFastSession) WriteTo([]byte, string) error { return nil }
+func (s *addrPortFastSession) ReadFrom(p []byte) (int, string, error) {
+	s.readCalls.Add(1)
+	return 0, "", io.EOF
+}
+func (s *addrPortFastSession) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	if s.calls.Add(1) == 1 {
+		return copy(p, s.data), s.from, nil
+	}
+	return 0, netip.AddrPort{}, io.EOF
+}
+func (s *addrPortFastSession) SetReadDeadline(time.Time) error { return nil }
+func (s *addrPortFastSession) Close() error                    { return nil }
+
+func TestUDPNatReadFromAddrPortFastPath(t *testing.T) {
+	tn, dev := startFakeTunWith(t, &natFakeHandler{}, Config{})
+	app := netip.MustParseAddrPort("198.18.0.1:50006")
+	s := &natSess{
+		n:       tn.nat,
+		src:     app,
+		done:    make(chan struct{}),
+		targets: map[netip.AddrPort]*natTarget{},
+	}
+	sess := &addrPortFastSession{
+		from: netip.MustParseAddrPort("9.9.9.9:443"),
+		data: []byte("pong"),
+	}
+	s.readLoop(sess)
+
+	if n := sess.readCalls.Load(); n != 0 {
+		t.Fatalf("快路径会话不该再走 ReadFrom 字符串接口，实际调用 %d 次", n)
+	}
+	f, ok := parseUDPFrame(waitPkt(t, dev, 2*time.Second))
+	if !ok {
+		t.Fatal("回包解析失败")
+	}
+	if f.src != sess.from || f.dst != app || string(f.payload) != "pong" {
+		t.Fatalf("快路径回包不对: %+v", f)
+	}
+	if got := s.down.Load(); got != int64(len(sess.data)) {
+		t.Fatalf("下行字节计数 = %d，想要 %d", got, len(sess.data))
 	}
 }
 
@@ -421,7 +537,7 @@ func TestUDPNatNoReplyShortIdle(t *testing.T) {
 	s := &natSess{
 		n:       tn.nat,
 		src:     netip.MustParseAddrPort("198.18.0.1:50020"),
-		ch:      make(chan natItem, 4),
+		ch:      make(chan *natItem, 4),
 		done:    make(chan struct{}),
 		targets: map[netip.AddrPort]*natTarget{},
 		lastDst: dst,

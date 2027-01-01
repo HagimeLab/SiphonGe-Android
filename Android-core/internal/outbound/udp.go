@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"strconv"
 	"sync"
@@ -16,6 +17,8 @@ import (
 // 之所以不直接用 net.PacketConn，是因为代理协议的 UDP 目标地址是随包携带的，
 // 不能靠"先 connect 再读写"那一套。
 type UDPSession interface {
+	// WriteTo 必须同步消费完 p 再返回：调用方（TUN 全锥 NAT）会池化复用
+	// 同一块包缓冲，实现不得在返回后异步持有或改写 p。
 	WriteTo(p []byte, addr string) error
 	ReadFrom(p []byte) (int, string, error)
 	SetReadDeadline(t time.Time) error
@@ -111,11 +114,22 @@ func (d *directUDP) resolve(addr string) (*net.UDPAddr, error) {
 }
 
 func (d *directUDP) ReadFrom(p []byte) (int, string, error) {
-	n, addr, err := d.c.ReadFromUDP(p)
+	n, addr, err := d.ReadFromAddrPort(p)
 	if err != nil {
 		return 0, "", err
 	}
 	return n, addr.String(), nil
+}
+
+// ReadFromAddrPort 是给 TUN NAT 下行的可选快路径：直连 UDP 本来就有
+// netip.AddrPort，不必每包先 addr.String() 再由上层 parseUDPSource 解析回来。
+func (d *directUDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	n, addr, err := d.c.ReadFromUDP(p)
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	ap := addr.AddrPort()
+	return n, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()), nil
 }
 
 func (d *directUDP) SetReadDeadline(t time.Time) error { return d.c.SetReadDeadline(t) }

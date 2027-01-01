@@ -53,7 +53,7 @@ func newTun(cfg Config, h Handler, dev device) *Tun {
 		cancel:    cancel,
 		pendingHS: make(map[*waiter.Queue]struct{}),
 		conns:     make(map[net.Conn]struct{}),
-		dstCount:  make(map[string]int64, 256),
+		dstCount:  make(map[netip.AddrPort]int64, 256),
 	}
 	if a, err := netip.ParseAddr(cfg.Addr); err == nil {
 		t.addr = a
@@ -111,7 +111,7 @@ func (t *Tun) startNetstack() error {
 func (t *Tun) topDst(n int) []string {
 	t.dstMu.Lock()
 	type kv struct {
-		k string
+		k netip.AddrPort
 		v int64
 	}
 	all := make([]kv, 0, len(t.dstCount))
@@ -122,7 +122,7 @@ func (t *Tun) topDst(n int) []string {
 	sort.Slice(all, func(i, j int) bool { return all[i].v > all[j].v })
 	out := make([]string, 0, n)
 	for i := 0; i < len(all) && i < n; i++ {
-		out = append(out, fmt.Sprintf("%s×%d", all[i].k, all[i].v))
+		out = append(out, fmt.Sprintf("%s×%d", all[i].k.String(), all[i].v))
 	}
 	return out
 }
@@ -303,6 +303,8 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 		bufs := make([][]byte, 32)
 		sizes := make([]int, 32)
 		b := make([]byte, 32*t.cfg.MTU)
+		// Write 走接口，切片字面量会逃逸成每包一次分配；ICMP 回包复用同一块。
+		writeVec := make([][]byte, 1)
 		for i := range bufs {
 			bufs[i] = b[i*t.cfg.MTU : (i+1)*t.cfg.MTU]
 		}
@@ -337,7 +339,8 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 				// 不接的话 `ping` 走 TUN 全丢包。回包直接写当前设备，不进 netstack。
 				if rep := buildICMPEchoReply(bufs[i][:sz]); rep != nil {
 					if d := t.currentDev(); d != nil {
-						_, _ = d.Write([][]byte{rep}, 0)
+						writeVec[0] = rep
+						_, _ = d.Write(writeVec, 0)
 					}
 					continue
 				}
@@ -369,6 +372,9 @@ func (t *Tun) startReadLoop(dev device, gen uint64) chan struct{} {
 // 拼进一块复用的暂存区（dev.Write 会拷进环形缓冲，只在这一轮有效）。
 func (t *Tun) writeLoop() {
 	var scratch []byte
+	// 复用的单元素切片头：否则 dev.Write 的接口调用会让 [][]byte{scratch}
+	// 每包逃逸一次（下行 TCP/UDP 的高频热路径）。
+	writeVec := make([][]byte, 1)
 	for {
 		pkt := t.ep.ReadContext(context.Background())
 		if pkt == nil {
@@ -386,7 +392,8 @@ func (t *Tun) writeLoop() {
 		dev := t.currentDev()
 		if len(scratch) > 0 && dev != nil {
 			countPktFlags(t, scratch)
-			if _, err := dev.Write([][]byte{scratch}, 0); err != nil {
+			writeVec[0] = scratch
+			if _, err := dev.Write(writeVec, 0); err != nil {
 				select {
 				case <-t.done:
 					pkt.DecRef()
@@ -511,27 +518,25 @@ func (t *Tun) perDstAcquire(ip netip.Addr) bool {
 	if max <= 0 {
 		max = 64
 	}
-	key := ip.String()
 	t.perMu.Lock()
 	defer t.perMu.Unlock()
 	if t.perDst == nil {
-		t.perDst = make(map[string]int, 64)
+		t.perDst = make(map[netip.Addr]int, 64)
 	}
-	if t.perDst[key] >= max {
+	if t.perDst[ip] >= max {
 		return false
 	}
-	t.perDst[key]++
+	t.perDst[ip]++
 	return true
 }
 
 func (t *Tun) perDstRelease(ip netip.Addr) {
-	key := ip.String()
 	t.perMu.Lock()
 	defer t.perMu.Unlock()
-	if n := t.perDst[key]; n > 1 {
-		t.perDst[key] = n - 1
+	if n := t.perDst[ip]; n > 1 {
+		t.perDst[ip] = n - 1
 	} else {
-		delete(t.perDst, key)
+		delete(t.perDst, ip)
 	}
 }
 

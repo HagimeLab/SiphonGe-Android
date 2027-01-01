@@ -46,7 +46,8 @@ const (
 	// udpNatQueue 是单会话上行队列长度：QUIC 视频下行（4K 常见 20-40Mbps，
 	// 1500B 包约 3000 包/秒）在写回 TUN 的一瞬间会有几十上百包的突发，
 	// 64 太浅，队列一满就丢，QUIC 只能靠重传补，表现就是卡顿。
-	// 512 包 ≈ 768KB/会话，够吸收一次典型突发，又不至于让卡死的会话吃太多内存。
+	// 512 个包指针的队列槽位 ≈ 4KB/会话（包体与 natItem 走池，按在途包数占用），
+	// 够吸收一次典型突发，又不至于让卡死的会话吃太多内存。
 	udpNatQueue = 512
 )
 
@@ -241,6 +242,11 @@ type natTarget struct {
 	host   string
 	byHost bool
 	realIP []netip.Addr
+	// addr 是建目标时算好的下游目标字符串（域名:端口 或 IP:端口）。
+	// 首包嗅探后 host/byHost 不会再变（已有目标只在 host=="" 时补嗅探，
+	// 而那时 byHost 为 false、addr 仍是 IP:端口），因此后续每包直接复用，
+	// 不需要再调 targetOf 拼字符串。
+	addr string
 }
 
 type natItem struct {
@@ -249,14 +255,31 @@ type natItem struct {
 }
 
 type udpNat struct {
-	t  *Tun
-	mu sync.Mutex
-	m  map[netip.AddrPort]*natSess
-	n  atomic.Int64 // 当前会话数（便于统计/测试）
+	t        *Tun
+	mu       sync.Mutex
+	m        map[netip.AddrPort]*natSess
+	n        atomic.Int64 // 当前会话数（便于统计/测试）
+	itemPool sync.Pool    // *natItem；队列只存指针，避免每会话 512×结构体内联占用
 }
 
 func newUDPNat(t *Tun) *udpNat {
 	return &udpNat{t: t, m: make(map[netip.AddrPort]*natSess, 256)}
+}
+
+func (n *udpNat) getItem() *natItem {
+	if v := n.itemPool.Get(); v != nil {
+		return v.(*natItem)
+	}
+	return &natItem{payload: make([]byte, 0, 2048)}
+}
+
+func (n *udpNat) putItem(it *natItem) {
+	if it == nil {
+		return
+	}
+	it.dst = netip.AddrPort{}
+	it.payload = it.payload[:0]
+	n.itemPool.Put(it)
 }
 
 // send 在读循环里被调用：找到（或建好）源端口对应的会话，把包塞进它的上行队列。
@@ -274,7 +297,7 @@ func (n *udpNat) send(src, dst netip.AddrPort, payload []byte, v6 bool) {
 			n:       n,
 			src:     src,
 			v6:      v6,
-			ch:      make(chan natItem, udpNatQueue),
+			ch:      make(chan *natItem, udpNatQueue),
 			done:    make(chan struct{}),
 			exited:  make(chan struct{}),
 			ctx:     ctx,
@@ -290,11 +313,19 @@ func (n *udpNat) send(src, dst netip.AddrPort, payload []byte, v6 bool) {
 		n.mu.Unlock()
 	}
 
-	// payload 指向读循环的复用缓冲，必须拷一份再入队。
-	p := append([]byte(nil), payload...)
+	// payload 指向读循环的复用缓冲，必须拷一份再入队；包体缓冲走池复用。
+	it := n.getItem()
+	if cap(it.payload) < len(payload) {
+		it.payload = make([]byte, len(payload))
+	} else {
+		it.payload = it.payload[:len(payload)]
+	}
+	copy(it.payload, payload)
+	it.dst = dst
 	select {
-	case s.ch <- natItem{dst: dst, payload: p}:
+	case s.ch <- it:
 	default:
+		n.putItem(it)
 		atomic.AddInt64(&n.t.udpDrop, 1)
 	}
 }
@@ -361,7 +392,7 @@ type natSess struct {
 	n      *udpNat
 	src    netip.AddrPort
 	v6     bool
-	ch     chan natItem
+	ch     chan *natItem
 	done   chan struct{}
 	exited chan struct{} // run 退出信号：udpNat.close 靠它等协程收尾
 
@@ -375,9 +406,10 @@ type natSess struct {
 	up       atomic.Int64 // 本会话上行的载荷字节（结算时一次性并入 Tun.up）
 	down     atomic.Int64 // 本会话下行的载荷字节（结算时一次性并入 Tun.down）
 
-	mu      sync.Mutex
-	targets map[netip.AddrPort]*natTarget
-	lastDst netip.AddrPort
+	mu          sync.Mutex
+	targets     map[netip.AddrPort]*natTarget
+	lastDst     netip.AddrPort
+	fakeTargets atomic.Int32 // 含 fake-ip 的目标数；为 0 时下行跳过 fakeFor 的锁与遍历
 }
 
 func (s *natSess) stop() {
@@ -460,6 +492,7 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 		}(fakeHost, nt)
 	}
 	s.sniffQUIC(dst, nt, payload, fakeHost)
+	nt.addr = t.targetOf(dst, nt.host, nt.byHost)
 
 	// 先占目标维度额度再入表：额度失败就不建目标，下次再来还会重新判。
 	if !t.perDstAcquire(dst.Addr()) {
@@ -474,6 +507,9 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 		return old
 	}
 	s.targets[dst] = nt
+	if nt.fake.IsValid() {
+		s.fakeTargets.Add(1)
+	}
 	s.mu.Unlock()
 	return nt
 }
@@ -543,6 +579,15 @@ func (s *natSess) run() {
 		for _, a := range addrs {
 			t.perDstRelease(a)
 		}
+		// 会话退出时把没来得及消费的池化包还回池里，避免整队列等 GC。
+		for {
+			select {
+			case it := <-s.ch:
+				s.n.putItem(it)
+			default:
+				return
+			}
+		}
 	}()
 
 	// 等第一个包：可能是排队进来的，也可能是空闲超时（会话空转）。
@@ -550,29 +595,44 @@ func (s *natSess) run() {
 	if idle <= 0 {
 		idle = 5 * time.Minute
 	}
-	var first natItem
+	timer := time.NewTimer(idle)
+	defer timer.Stop()
+	var first *natItem
 	select {
 	case first = <-s.ch:
-	case <-time.After(idle):
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	case <-timer.C:
 		return
 	case <-s.done:
 		return
 	}
+	if first == nil {
+		return
+	}
+	firstDst := first.dst
+	firstPayload := first.payload
 
-	nt := s.targetOf(first.dst, true, first.payload)
+	nt := s.targetOf(firstDst, true, firstPayload)
 	if nt == nil {
+		s.n.putItem(first)
 		return
 	}
 	s.mu.Lock()
-	s.lastDst = first.dst
+	s.lastDst = firstDst
 	s.mu.Unlock()
 
-	addr := t.targetOf(first.dst, nt.host, nt.byHost)
+	addr := nt.addr
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
-	sess, release, err := t.h.OpenUDP(ctx, s.src, first.dst, nt.host, nt.byHost)
+	sess, release, err := t.h.OpenUDP(ctx, s.src, firstDst, nt.host, nt.byHost)
 	if err != nil {
+		s.n.putItem(first)
 		t.logf("[TUN] udp %s 打开失败: %v", addr, err)
 		return
 	}
@@ -593,15 +653,17 @@ func (s *natSess) run() {
 	}()
 
 	// 第一次发送在队列里已经拿到，先补上（省一次等待）
-	if err := sess.WriteTo(first.payload, addr); err != nil {
+	firstLen := int64(len(firstPayload))
+	if err := sess.WriteTo(firstPayload, addr); err != nil {
+		s.n.putItem(first)
 		return
 	}
-	s.up.Add(int64(len(first.payload)))
-	atomic.AddInt64(&t.up, int64(len(first.payload)))
+	s.n.putItem(first)
+	s.up.Add(firstLen)
+	atomic.AddInt64(&t.up, firstLen)
 	s.touch()
 
-	timer := time.NewTimer(idle)
-	defer timer.Stop()
+	timer.Reset(idle)
 	for {
 		select {
 		case <-s.done:
@@ -609,19 +671,27 @@ func (s *natSess) run() {
 		case <-timer.C:
 			return
 		case it := <-s.ch:
-			s.mu.Lock()
-			s.lastDst = it.dst
-			s.mu.Unlock()
-			tt := s.targetOf(it.dst, false, it.payload)
-			if tt == nil {
+			if it == nil {
 				continue
 			}
-			a := t.targetOf(it.dst, tt.host, tt.byHost)
-			if err := sess.WriteTo(it.payload, a); err != nil {
+			dst := it.dst
+			payload := it.payload
+			s.mu.Lock()
+			s.lastDst = dst
+			s.mu.Unlock()
+			tt := s.targetOf(dst, false, payload)
+			if tt == nil {
+				s.n.putItem(it)
+				continue
+			}
+			err := sess.WriteTo(payload, tt.addr)
+			writeLen := int64(len(payload))
+			s.n.putItem(it)
+			if err != nil {
 				return
 			}
-			s.up.Add(int64(len(it.payload)))
-			atomic.AddInt64(&t.up, int64(len(it.payload)))
+			s.up.Add(writeLen)
+			atomic.AddInt64(&t.up, writeLen)
 			s.touch()
 			if !timer.Stop() {
 				select {
@@ -642,6 +712,12 @@ func (s *natSess) run() {
 // 空闲判定不再只看"有没有回过包"：每次读超时都按最近活动时间重算，上行写成功
 // 同样算活动。持续上行的单向 UDP 因此不会因为"对端不回"被杀；真空闲的会话由
 // udpNoReplyCap / idle 控制回收。
+// udpAddrPortReader 是 UDPSession 的可选快路径：直连 UDP 等出站本来就有
+// netip.AddrPort，直接返回可省掉每包来源地址的字符串分配与解析。
+type udpAddrPortReader interface {
+	ReadFromAddrPort(p []byte) (int, netip.AddrPort, error)
+}
+
 func (s *natSess) readLoop(sess UDPSession) {
 	t := s.n.t
 	buf := t.getBuf()
@@ -649,6 +725,9 @@ func (s *natSess) readLoop(sess UDPSession) {
 	// 回包构造的复用区：一个会话只分一次，避免每个下行 UDP 包都 make 一块新数组。
 	// 大小按 MTU+IPv6 头(40)+UDP 头(8) 给足，超过 MTU 的包下面照旧计数丢弃。
 	scratch := make([]byte, t.cfg.MTU+48)
+	// dev.Write 是接口调用，字面量 [][]byte{pkt} 会逃逸成每包一次分配；
+	// 复用长度 1 的切片头，下行热路径不再产生这块分配。
+	writeVec := make([][]byte, 1)
 
 	idle := t.cfg.Timeout
 	if idle <= 0 {
@@ -665,7 +744,17 @@ func (s *natSess) readLoop(sess UDPSession) {
 			return
 		}
 		_ = sess.SetReadDeadline(time.Now().Add(limit))
-		n, from, err := sess.ReadFrom(buf)
+		var (
+			n      int
+			from   string
+			fromAP netip.AddrPort
+			err    error
+		)
+		if apr, ok := sess.(udpAddrPortReader); ok {
+			n, fromAP, err = apr.ReadFromAddrPort(buf)
+		} else {
+			n, from, err = sess.ReadFrom(buf)
+		}
 		if err != nil {
 			// 超时只说明"这段时间没包"，不代表会话该关：上行可能一直在发包。
 			// 重算一次还有剩余就继续等，真到期才收。
@@ -684,14 +773,21 @@ func (s *natSess) readLoop(sess UDPSession) {
 		if n <= 0 {
 			continue
 		}
-		srcIP, sport, ok := parseUDPSource(from)
-		if !ok {
-			// 出站没告诉我们来源：回给最近一次发送的目标（退化但可用）
-			s.mu.Lock()
-			srcIP, sport = s.lastDst.Addr(), s.lastDst.Port()
-			s.mu.Unlock()
-			if !srcIP.IsValid() {
-				continue
+		var srcIP netip.Addr
+		var sport uint16
+		if fromAP.IsValid() {
+			srcIP, sport = fromAP.Addr().Unmap(), fromAP.Port()
+		} else {
+			var ok bool
+			srcIP, sport, ok = parseUDPSource(from)
+			if !ok {
+				// 出站没告诉我们来源：回给最近一次发送的目标（退化但可用）
+				s.mu.Lock()
+				srcIP, sport = s.lastDst.Addr(), s.lastDst.Port()
+				s.mu.Unlock()
+				if !srcIP.IsValid() {
+					continue
+				}
 			}
 		}
 		if !s.src.Addr().IsValid() {
@@ -718,7 +814,8 @@ func (s *natSess) readLoop(sess UDPSession) {
 		if dev == nil {
 			return
 		}
-		if _, werr := dev.Write([][]byte{pkt}, 0); werr != nil {
+		writeVec[0] = pkt
+		if _, werr := dev.Write(writeVec, 0); werr != nil {
 			if !s.alive() {
 				return
 			}
@@ -736,6 +833,9 @@ func (s *natSess) readLoop(sess UDPSession) {
 // 所以先按"入站目标"精确匹配（嗅探路径），再按建表时记下的解析结果匹配
 // （fake-ip + 本地解析的出站），最后才用"整条会话只有一个假 IP 目标"兜底。
 func (s *natSess) fakeFor(ip netip.Addr, port uint16) netip.Addr {
+	if s.fakeTargets.Load() == 0 {
+		return netip.Addr{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if t, ok := s.targets[netip.AddrPortFrom(ip, port)]; ok && t.fake.IsValid() {

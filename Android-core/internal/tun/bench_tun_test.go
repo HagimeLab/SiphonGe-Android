@@ -137,3 +137,38 @@ func BenchmarkNATReplyBuild(b *testing.B) {
 		_ = buildUDPReply(src, dst, 443, 51234, payload)
 	}
 }
+
+// 上行热路径：send 的查表 + 拷贝 + 入队 + 消费端归还池。稳态应零分配；
+// 旧实现每包 append([]byte(nil), payload...) 一次，1200B/包持续打 GC。
+func BenchmarkUDPNatSendPooled(b *testing.B) {
+	n := newUDPNat(&Tun{})
+	src := netip.MustParseAddrPort("198.18.0.1:50000")
+	dst := netip.MustParseAddrPort("1.2.3.4:443")
+	s := &natSess{n: n, ch: make(chan *natItem, 1)}
+	n.m[src] = s
+	payload := make([]byte, 1200)
+	b.SetBytes(int64(len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		n.send(src, dst, payload, false)
+		it := <-s.ch
+		n.putItem(it)
+	}
+}
+
+// 下行热路径实际用的是 Into 复用版本：对比上面的每包分配，确认它是零分配。
+func BenchmarkNATReplyBuildInto(b *testing.B) {
+	src := netip.MustParseAddr("1.1.1.1")
+	dst := netip.MustParseAddr("10.0.0.2")
+	payload := make([]byte, 1200)
+	scratch := make([]byte, 1600)
+	b.SetBytes(int64(28 + len(payload)))
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if buildUDPReplyInto(scratch, src, dst, 443, 51234, payload) == nil {
+			b.Fatal("构造失败")
+		}
+	}
+}

@@ -2,6 +2,7 @@ package router
 
 import (
 	"hash/fnv"
+	"slices"
 	"sort"
 	"strconv"
 )
@@ -12,15 +13,19 @@ import (
 // 已经粘住的连接会被大范围打散。环上每个成员放 64 个虚拟节点，成员变化只影响
 // 相邻的那一小段，实测 4 → 5 个成员时只有约 20% 的 key 换节点。
 type lbRing struct {
-	fp   string   // 成员指纹，用来判断缓存是否失效
-	keys []uint32 // 已排序的虚拟节点哈希
-	vals []string // 与 keys 一一对应的成员名
+	members []string // 建环时的成员快照，用来判断缓存是否失效
+	keys    []uint32 // 已排序的虚拟节点哈希
+	vals    []string // 与 keys 一一对应的成员名
 }
 
 const lbReplicas = 64
 
-func newLBRing(list []string, fp string) *lbRing {
-	r := &lbRing{fp: fp, keys: make([]uint32, 0, len(list)*lbReplicas), vals: make([]string, 0, len(list)*lbReplicas)}
+func newLBRing(list []string) *lbRing {
+	r := &lbRing{
+		members: slices.Clone(list),
+		keys:    make([]uint32, 0, len(list)*lbReplicas),
+		vals:    make([]string, 0, len(list)*lbReplicas),
+	}
 	for _, m := range list {
 		for i := 0; i < lbReplicas; i++ {
 			r.keys = append(r.keys, lbHash(m+"#"+strconv.Itoa(i)))
@@ -29,6 +34,10 @@ func newLBRing(list []string, fp string) *lbRing {
 	}
 	sort.Sort(r)
 	return r
+}
+
+func (r *lbRing) sameMembers(list []string) bool {
+	return r != nil && slices.Equal(r.members, list)
 }
 
 func (r *lbRing) Len() int           { return len(r.keys) }
@@ -43,11 +52,20 @@ func (r *lbRing) pick(key string) string {
 		return ""
 	}
 	h := lbHash(key)
-	i := sort.Search(len(r.keys), func(i int) bool { return r.keys[i] >= h })
-	if i == len(r.keys) {
-		i = 0
+	// 手写二分：sort.Search 的闭包捕获在热路径上会带来额外开销。
+	lo, hi := 0, len(r.keys)
+	for lo < hi {
+		mid := int(uint(lo+hi) >> 1)
+		if r.keys[mid] < h {
+			lo = mid + 1
+		} else {
+			hi = mid
+		}
 	}
-	return r.vals[i]
+	if lo == len(r.keys) {
+		lo = 0
+	}
+	return r.vals[lo]
 }
 
 // lbHash 是 FNV-1a 32 位。选择它是因为稳定、无依赖、分布够均匀；

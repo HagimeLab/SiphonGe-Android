@@ -2,11 +2,23 @@ package router
 
 import (
 	"fmt"
+	"hash/fnv"
 	"testing"
 )
 
 func lbGroup(members ...string) *Group {
 	return &Group{Name: "lb", Type: "load-balance", Members: members, Strategy: "consistent-hashing"}
+}
+
+// 手写 FNV-1a 必须与 hash/fnv 完全等价，否则升级后已有配置的落点会整体漂移。
+func TestLbHashMatchesStdlibFNV1a32(t *testing.T) {
+	for _, s := range []string{"", "a", "www.example.com", "A#0", "东京-01#63"} {
+		h := fnv.New32a()
+		_, _ = h.Write([]byte(s))
+		if want := h.Sum32(); lbHash(s) != want {
+			t.Fatalf("lbHash(%q) = %#x，stdlib = %#x", s, lbHash(s), want)
+		}
+	}
 }
 
 // 同一个目标域名必须稳定落在同一节点上。

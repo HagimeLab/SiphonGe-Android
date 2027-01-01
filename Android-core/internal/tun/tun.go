@@ -192,10 +192,10 @@ type Tun struct {
 	// nat 是真 Full-Cone 的 NAT 表（nil = 关闭，UDP 走 netstack 的 udp.Forwarder）
 	nat      *udpNat
 	dstMu    sync.Mutex
-	dstCount map[string]int64
+	dstCount map[netip.AddrPort]int64
 	rstOut   int64 // 发往应用的 TCP RST 包数（诊断用）
 	perMu    sync.Mutex
-	perDst   map[string]int // 每个目的 IP 当前的 UDP 会话数（防单个 App 的 QUIC 重试吃满全表）
+	perDst   map[netip.Addr]int // 每个目的 IP 当前的 UDP 会话数（防单个 App 的 QUIC 重试吃满全表）
 	bufPool  sync.Pool
 
 	// 累计上下行字节数（API /traffic 与运行态日志用）。
@@ -243,10 +243,9 @@ func (t *Tun) noteDst(dst netip.AddrPort) {
 	if t.dstCount == nil {
 		return
 	}
-	k := dst.String()
 	t.dstMu.Lock()
 	if len(t.dstCount) < 4096 {
-		t.dstCount[k]++
+		t.dstCount[dst]++
 	}
 	t.dstMu.Unlock()
 }

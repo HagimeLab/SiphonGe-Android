@@ -115,10 +115,10 @@ func (g *Group) hashStrategy() bool {
 // 环按成员列表缓存：成员不变就复用，变了整环重建（成员只有几十个，
 // 每个 64 个虚拟节点，重建是一次排序，不发生在热路径上）。
 func (g *Group) pickHash(list []string, key string) string {
-	fp := strings.Join(list, "\x00")
 	r, _ := g.ring.Load().(*lbRing)
-	if r == nil || r.fp != fp {
-		r = newLBRing(list, fp)
+	// 成员不变直接复用；列表比较是无分配的，不要每选一次就拼指纹字符串。
+	if !r.sameMembers(list) {
+		r = newLBRing(list)
 		g.ring.Store(r)
 	}
 	return r.pick(key)
