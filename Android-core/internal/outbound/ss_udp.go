@@ -1,13 +1,13 @@
 package outbound
 
 import (
-	"bytes"
 	"context"
 	"crypto/cipher"
 	"crypto/rand"
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -67,6 +67,8 @@ type ssUDP struct {
 
 	// rbuf 复用读缓冲：入站对每条会话只跑一个读循环，不支持并发 ReadFrom。
 	rbuf []byte
+	// addrCache 缓存目标地址头，避免每包 SplitHostPort/ParseIP。
+	addrCache addrHeaderCache
 }
 
 // resolveServer 解析 ss 服务端地址。域名必须走 netx.Resolve：
@@ -99,15 +101,13 @@ var (
 	ssUDPOutPool   = sync.Pool{New: func() any { b := make([]byte, 0, ssMaxUDPDatagram+512); return &b }}
 )
 
-func (u *ssUDP) WriteTo(p []byte, addr string) error {
+// zeroHead 是只读零数组，用来给 append 补 salt/IV/padding，避免每包 make 临时切片。
+var zeroHead [ss2022MaxPadding]byte
+
+func (u *ssUDP) writeWithHeader(p, hdr []byte) error {
 	pb := ssUDPPlainPool.Get().(*[]byte)
 	buf := (*pb)[:0]
-	var err error
-	buf, err = appendAddrHeader(buf, addr)
-	if err != nil {
-		ssUDPPlainPool.Put(pb)
-		return err
-	}
+	buf = append(buf, hdr...)
 	buf = append(buf, p...)
 	*pb = buf
 
@@ -130,16 +130,33 @@ func (u *ssUDP) WriteTo(p []byte, addr string) error {
 	return nil
 }
 
+func (u *ssUDP) WriteTo(p []byte, addr string) error {
+	hdr, err := u.addrCache.get(addr, appendAddrHeader)
+	if err != nil {
+		return err
+	}
+	return u.writeWithHeader(p, hdr)
+}
+
+func (u *ssUDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() || ap.Port() == 0 {
+		return fmt.Errorf("%s: 目标地址无效 %v", u.s.tag, ap)
+	}
+	var hbuf [19]byte
+	hdr := appendSocksAddrPort(hbuf[:0], ap)
+	return u.writeWithHeader(p, hdr)
+}
+
 // sealTo 用**新的随机 salt** 把明文封成一个 ss UDP 数据报（流密码则是随机 IV），
 // 结果追加到 dst（复用的输出缓冲），避免每次分配。
 func (u *ssUDP) sealTo(dst, plain []byte) ([]byte, error) {
 	if st := u.s.stream; st != nil {
 		n := len(dst)
-		dst = append(dst, make([]byte, st.ivLen)...)
-		if _, err := io.ReadFull(rand.Reader, dst[n:]); err != nil {
+		dst = append(dst, zeroHead[:st.ivLen]...)
+		if _, err := io.ReadFull(rand.Reader, dst[n:n+st.ivLen]); err != nil {
 			return nil, err
 		}
-		cs, err := st.newStream(u.s.key, dst[n:], true)
+		cs, err := st.newStream(u.s.key, dst[n:n+st.ivLen], true)
 		if err != nil {
 			return nil, err
 		}
@@ -149,18 +166,21 @@ func (u *ssUDP) sealTo(dst, plain []byte) ([]byte, error) {
 		return dst, nil
 	}
 	n := len(dst)
-	dst = append(dst, make([]byte, u.s.spec.keyLen)...)
-	if _, err := io.ReadFull(rand.Reader, dst[n:n+u.s.spec.keyLen]); err != nil {
+	keyLen := u.s.spec.keyLen
+	dst = append(dst, zeroHead[:keyLen]...)
+	if _, err := io.ReadFull(rand.Reader, dst[n:n+keyLen]); err != nil {
 		return nil, err
 	}
-	aead, err := u.aeadFor(dst[n : n+u.s.spec.keyLen])
+	aead, err := u.aeadFor(dst[n : n+keyLen])
 	if err != nil {
 		return nil, err
 	}
-	return aead.Seal(dst, make([]byte, aead.NonceSize()), plain, nil), nil
+	nonce := zeroHead[:aead.NonceSize()]
+	return aead.Seal(dst, nonce, plain, nil), nil
 }
 
 // open 按包头的 salt 派生密钥后解开，nonce 同样用全 0。
+// 明文直接在 datagram 上原地解开，不再为每个下行包分配一块明文缓冲。
 func (u *ssUDP) open(datagram []byte) ([]byte, error) {
 	if st := u.s.stream; st != nil {
 		if len(datagram) < st.ivLen {
@@ -170,8 +190,8 @@ func (u *ssUDP) open(datagram []byte) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		out := make([]byte, len(datagram)-st.ivLen)
-		cs.XORKeyStream(out, datagram[st.ivLen:])
+		out := datagram[st.ivLen:]
+		cs.XORKeyStream(out, out)
 		return out, nil
 	}
 	keyLen := u.s.spec.keyLen
@@ -182,7 +202,9 @@ func (u *ssUDP) open(datagram []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return aead.Open(nil, make([]byte, aead.NonceSize()), datagram[keyLen:], nil)
+	nonce := zeroHead[:aead.NonceSize()]
+	ct := datagram[keyLen:]
+	return aead.Open(ct[:0], nonce, ct, nil)
 }
 
 func (u *ssUDP) aeadFor(salt []byte) (cipher.AEAD, error) {
@@ -193,25 +215,40 @@ func (u *ssUDP) aeadFor(salt []byte) (cipher.AEAD, error) {
 	return u.s.spec.newAEAD(sub)
 }
 
-func (u *ssUDP) ReadFrom(p []byte) (int, string, error) {
+// readPacket 读一个能解开的回包，返回载荷拷贝长度和来源地址。
+// IP 来源直接给 AddrPort；域名来源给 host/port（ap 为零值）。
+func (u *ssUDP) readPacket(p []byte) (n int, ap netip.AddrPort, host string, port uint16, err error) {
 	for {
-		n, err := u.pkt.recv(u.rbuf)
-		if err != nil {
-			return 0, "", err
+		rn, rerr := u.pkt.recv(u.rbuf)
+		if rerr != nil {
+			return 0, netip.AddrPort{}, "", 0, rerr
 		}
-		plain, err := u.open(u.rbuf[:n])
-		if err != nil {
+		plain, oerr := u.open(u.rbuf[:rn])
+		if oerr != nil {
 			continue // 解不开的包直接丢：可能是上一条会话的残留或噪声
 		}
-		// 地址头是 SOCKS5 风格，与 trojan 的 UDP 回包同格式，直接复用它的解析器
-		br := bytes.NewReader(plain)
-		host, port, err := readTrojanAddr(br)
-		if err != nil {
+		ap, host, port, hlen, ok := parseSocksAddrBytes(plain)
+		if !ok {
 			continue
 		}
-		body := plain[len(plain)-br.Len():]
-		return copy(p, body), net.JoinHostPort(host, strconv.Itoa(port)), nil
+		return copy(p, plain[hlen:]), ap, host, port, nil
 	}
+}
+
+func (u *ssUDP) ReadFrom(p []byte) (int, string, error) {
+	n, ap, host, port, err := u.readPacket(p)
+	if err != nil {
+		return 0, "", err
+	}
+	if ap.IsValid() {
+		return n, ap.String(), nil
+	}
+	return n, net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+}
+
+func (u *ssUDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	n, ap, _, _, err := u.readPacket(p)
+	return n, ap, err
 }
 
 func (u *ssUDP) SetReadDeadline(t time.Time) error { return u.pkt.setReadDeadline(t) }

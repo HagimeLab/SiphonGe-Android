@@ -92,6 +92,14 @@ func (h *dnsReloader) HostsAnswer(q []byte) []byte {
 	return e.HostsAnswer(q)
 }
 
+func (h *dnsReloader) HostsAnswerQuestion(q []byte, qq dnsx.Question) []byte {
+	e := h.cur.Load()
+	if e == nil {
+		return nil
+	}
+	return e.HostsAnswerQuestion(q, qq)
+}
+
 func (h *dnsReloader) Resolve(ctx context.Context, q []byte, dst netip.AddrPort) ([]byte, dnsx.Source) {
 	e := h.cur.Load()
 	if e == nil {

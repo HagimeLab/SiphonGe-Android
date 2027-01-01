@@ -385,14 +385,24 @@ func (t *Tun) writeLoop() {
 				continue
 			}
 		}
-		scratch = scratch[:0]
-		for _, s := range pkt.AsSlices() {
-			scratch = append(scratch, s...)
+		slices := pkt.AsSlices()
+		var data []byte
+		switch len(slices) {
+		case 0:
+		case 1:
+			// 单段直接写，不拷进 scratch；pkt 在 dev.Write 返回后才 DecRef。
+			data = slices[0]
+		default:
+			scratch = scratch[:0]
+			for _, s := range slices {
+				scratch = append(scratch, s...)
+			}
+			data = scratch
 		}
 		dev := t.currentDev()
-		if len(scratch) > 0 && dev != nil {
-			countPktFlags(t, scratch)
-			writeVec[0] = scratch
+		if len(data) > 0 && dev != nil {
+			countPktFlags(t, data)
+			writeVec[0] = data
 			if _, err := dev.Write(writeVec, 0); err != nil {
 				select {
 				case <-t.done:
@@ -844,7 +854,10 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 		idle = 5 * time.Second
 	}
 
+	// UDP 可能需要承载分片重组后的 64KB 大包（netstack 回退路径），沿用 64KB 池。
 	up := t.getBuf()
+	apw, hasAPW := sess.(udpAddrPortWriter)
+	apr, hasAPR := sess.(udpAddrPortReader)
 
 	// 上行：应用 → 出站
 	go func() {
@@ -855,7 +868,13 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 			if err != nil {
 				return
 			}
-			if err := sess.WriteTo(up[:n], addrStr); err != nil {
+			var werr error
+			if hasAPW && !byHost {
+				werr = apw.WriteToAddrPort(up[:n], dst)
+			} else {
+				werr = sess.WriteTo(up[:n], addrStr)
+			}
+			if werr != nil {
 				return
 			}
 			atomic.AddInt64(&t.up, int64(n))
@@ -869,7 +888,13 @@ func (t *Tun) handleUDP(r *udp.ForwarderRequest, dst netip.AddrPort) {
 		if err := sess.SetReadDeadline(time.Now().Add(idle)); err != nil {
 			return
 		}
-		n, _, err := sess.ReadFrom(down)
+		var n int
+		var err error
+		if hasAPR {
+			n, _, err = apr.ReadFromAddrPort(down)
+		} else {
+			n, _, err = sess.ReadFrom(down)
+		}
 		if err != nil {
 			return
 		}

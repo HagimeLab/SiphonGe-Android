@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -56,6 +57,11 @@ const (
 	dnsTCPMaxQueries = 8
 	dnsTCPMaxMsg     = 4096
 )
+
+var dnsRecvBufPool = sync.Pool{New: func() any {
+	b := make([]byte, dnsTCPMaxMsg)
+	return &b
+}}
 
 // fakeIPAllowed 判断这个域名的 A 查询能不能合成假 IP。
 //
@@ -124,14 +130,16 @@ func (t *Tun) handleDNS(r *udp.ForwarderRequest, dst netip.AddrPort) {
 	local := gonet.NewUDPConn(&wq, ep)
 	defer local.Close()
 
-	buf := t.getBuf()
-	defer t.putBuf(buf)
+	bp := dnsRecvBufPool.Get().(*[]byte)
+	buf := *bp
 	_ = local.SetReadDeadline(time.Now().Add(3 * time.Second))
 	n, err := local.Read(buf)
 	if err != nil || n < 12 {
+		dnsRecvBufPool.Put(bp)
 		return
 	}
 	q := append([]byte(nil), buf[:n]...)
+	dnsRecvBufPool.Put(bp)
 	atomic.AddInt64(&t.up, int64(n))
 	resp := t.answerDNS(q, dst)
 	if resp == nil {
@@ -150,10 +158,18 @@ func (t *Tun) handleDNS(r *udp.ForwarderRequest, dst netip.AddrPort) {
 // TCP 回真 IP"会让应用看到两套互相矛盾的解析结果（同一域名在不同协议下不同 IP）。
 func (t *Tun) answerDNS(q []byte, dst netip.AddrPort) []byte {
 	eng := t.cfg.Engine
+	qq, qok := dnsx.ParseQuestion(q)
 
 	// hosts 必须排在 fake-ip 前面：用户显式写的静态映射被假 IP 盖掉，等于配置没生效。
 	if eng != nil {
-		if resp := eng.HostsAnswer(q); resp != nil {
+		if h, ok := eng.(interface {
+			HostsAnswerQuestion([]byte, dnsx.Question) []byte
+		}); ok && qok {
+			if resp := h.HostsAnswerQuestion(q, qq); resp != nil {
+				atomic.AddInt64(&t.dnsHit, 1)
+				return resp
+			}
+		} else if resp := eng.HostsAnswer(q); resp != nil {
 			atomic.AddInt64(&t.dnsHit, 1)
 			return resp
 		}
@@ -162,7 +178,7 @@ func (t *Tun) answerDNS(q []byte, dst netip.AddrPort) []byte {
 	// fake-ip：A 直接回假 IP，AAAA 回空（逼应用走 IPv4）。
 	// 这一步把 DNS 从"一到两跳隧道往返"变成"0 跳"，顺带把域名带进了规则匹配。
 	if t.fake != nil {
-		if qq, okq := dnsx.ParseQuestion(q); okq && !t.fakeFiltered(qq.Name) {
+		if qok && !t.fakeFiltered(qq.Name) {
 			switch qq.QType {
 			case dnsx.TypeA:
 				if !t.fakeIPAllowed(qq.Name) {
@@ -253,6 +269,8 @@ func (t *Tun) handleTCPDNS(r *tcp.ForwarderRequest, dst netip.AddrPort) {
 // 单独拆出来是为了能用 net.Pipe 直接测（不依赖 netstack 与管理员）。
 func (t *Tun) serveDNSStream(rw net.Conn, dst netip.AddrPort) {
 	var hdr [2]byte
+	qbuf := make([]byte, dnsTCPMaxMsg)
+	wbuf := make([]byte, 2+dnsTCPMaxMsg)
 	for i := 0; i < dnsTCPMaxQueries; i++ {
 		_ = rw.SetReadDeadline(time.Now().Add(dnsTCPIdle))
 		if _, err := io.ReadFull(rw, hdr[:]); err != nil {
@@ -262,7 +280,7 @@ func (t *Tun) serveDNSStream(rw net.Conn, dst netip.AddrPort) {
 		if n < 12 || n > dnsTCPMaxMsg {
 			return // 长度非法：直接把连接关掉，别在这里分配奇怪大小的缓冲
 		}
-		q := make([]byte, n)
+		q := qbuf[:n]
 		if _, err := io.ReadFull(rw, q); err != nil {
 			return
 		}
@@ -273,7 +291,7 @@ func (t *Tun) serveDNSStream(rw net.Conn, dst netip.AddrPort) {
 		if resp == nil || len(resp) > dnsTCPMaxMsg {
 			return
 		}
-		out := make([]byte, 2+len(resp))
+		out := wbuf[:2+len(resp)]
 		binary.BigEndian.PutUint16(out[:2], uint16(len(resp)))
 		copy(out[2:], resp)
 		_ = rw.SetWriteDeadline(time.Now().Add(dnsTCPIdle))

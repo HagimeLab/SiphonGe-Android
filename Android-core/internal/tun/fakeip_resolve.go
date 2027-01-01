@@ -99,8 +99,15 @@ func (r *fakeResolver) resolveNow(host string) []netip.Addr {
 	select {
 	case r.sem <- struct{}{}:
 		defer func() { <-r.sem }()
-	case <-time.After(resolveTimeout):
-		return nil // 并发闸排不上：这次放弃，下次再试
+	default:
+		t := time.NewTimer(resolveTimeout)
+		defer t.Stop()
+		select {
+		case r.sem <- struct{}{}:
+			defer func() { <-r.sem }()
+		case <-t.C:
+			return nil // 并发闸排不上：这次放弃，下次再试
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), resolveTimeout)
 	defer cancel()

@@ -29,6 +29,7 @@ import (
 	"github.com/metacubex/tls"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"sync"
@@ -129,6 +130,7 @@ type tuicFragBag struct {
 	parts [][]byte
 	got   int
 	addr  string
+	ap    netip.AddrPort
 	seen  time.Time
 }
 
@@ -499,14 +501,18 @@ func (s *tuicSession) handlePacket(b []byte) {
 	size := int(binary.BigEndian.Uint16(b[6:8]))
 	rest := b[8:]
 
-	addr, rest, ok := tuicReadAddr(rest)
+	ap, host, port, rest, ok := tuicReadAddrAP(rest)
 	if !ok || len(rest) < size {
 		return
+	}
+	addr := ""
+	if !ap.IsValid() && host != "" {
+		addr = net.JoinHostPort(host, strconv.Itoa(int(port)))
 	}
 	data := rest[:size]
 
 	if fragTotal <= 1 {
-		s.deliver(assoc, addr, data)
+		s.deliver(assoc, addr, ap, data)
 		return
 	}
 	if int(fragID) >= int(fragTotal) {
@@ -516,7 +522,7 @@ func (s *tuicSession) handlePacket(b []byte) {
 	s.dmu.Lock()
 	bag, ok := s.frags[key]
 	if !ok || len(bag.parts) != int(fragTotal) {
-		bag = &tuicFragBag{parts: make([][]byte, int(fragTotal)), addr: addr, seen: time.Now()}
+		bag = &tuicFragBag{parts: make([][]byte, int(fragTotal)), addr: addr, ap: ap, seen: time.Now()}
 		s.frags[key] = bag
 	}
 	if bag.parts[fragID] == nil {
@@ -524,13 +530,13 @@ func (s *tuicSession) handlePacket(b []byte) {
 		copy(cp, data)
 		bag.parts[fragID] = cp
 		bag.got++
-		if fragID == 0 && addr != "" {
-			bag.addr = addr
+		if fragID == 0 {
+			bag.addr, bag.ap = addr, ap
 		}
 	}
 	complete := bag.got == len(bag.parts)
 	var whole []byte
-	finalAddr := bag.addr
+	finalAddr, finalAP := bag.addr, bag.ap
 	if complete {
 		for _, p := range bag.parts {
 			whole = append(whole, p...)
@@ -548,13 +554,13 @@ func (s *tuicSession) handlePacket(b []byte) {
 	s.dmu.Unlock()
 
 	if complete {
-		s.deliver(assoc, finalAddr, whole)
+		s.deliver(assoc, finalAddr, finalAP, whole)
 	}
 }
 
 // data 的所有权归 deliver：调用方（handlePacket）给的都是自己拥有的一次性切片，
 // 直接入队即可，不用再拷一份（原实现每包两次 copy + 一次 make）。
-func (s *tuicSession) deliver(assoc uint16, addr string, data []byte) {
+func (s *tuicSession) deliver(assoc uint16, addr string, ap netip.AddrPort, data []byte) {
 	s.mu.Lock()
 	u := s.assocs[assoc]
 	s.mu.Unlock()
@@ -563,7 +569,7 @@ func (s *tuicSession) deliver(assoc uint16, addr string, data []byte) {
 	}
 	cp := data
 	select {
-	case u.ch <- hy2UDPPacket{data: cp, addr: addr}:
+	case u.ch <- hy2UDPPacket{data: cp, addr: addr, ap: ap}:
 	default: // 消费端跟不上就丢，UDP 本来就不保证
 	}
 }
@@ -599,19 +605,37 @@ type tuicUDP struct {
 
 	pktID atomic.Uint32
 
-	ch   chan hy2UDPPacket
-	quit chan struct{}
-	once sync.Once
+	ch    chan hy2UDPPacket
+	quit  chan struct{}
+	once  sync.Once
+	timer *time.Timer
 
-	dmu      sync.Mutex
-	deadline time.Time
+	dmu       sync.Mutex
+	deadline  time.Time
+	rmu       sync.Mutex
+	addrCache addrHeaderCache
 }
 
 func (u *tuicUDP) WriteTo(p []byte, addr string) error {
-	ab, err := tuicAddrBytes(addr)
+	ab, err := u.addrCache.get(addr, func(b []byte, a string) ([]byte, error) {
+		return appendTUICAddrBytes(b, a)
+	})
 	if err != nil {
 		return err
 	}
+	return u.writeWithAddr(p, ab)
+}
+
+func (u *tuicUDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() {
+		return fmt.Errorf("%s: 目标地址无效 %v", u.tag, ap)
+	}
+	var hbuf [19]byte
+	ab := appendTUICAddrPort(hbuf[:0], ap)
+	return u.writeWithAddr(p, ab)
+}
+
+func (u *tuicUDP) writeWithAddr(p []byte, ab []byte) error {
 	if len(p) == 0 {
 		return nil
 	}
@@ -638,7 +662,7 @@ func (u *tuicUDP) WriteTo(p []byte, addr string) error {
 	}
 
 	// native：走数据报，超过上限就分片，只有第一片带地址
-	err = u.sendNative(u.assocID, pktID, ab, p, u.maxPkt)
+	err := u.sendNative(u.assocID, pktID, ab, p, u.maxPkt)
 	if err == nil {
 		return nil
 	}
@@ -697,25 +721,65 @@ var tuicUDPBufPool = sync.Pool{New: func() any {
 	return &b
 }}
 
-func (u *tuicUDP) ReadFrom(p []byte) (int, string, error) {
+func (u *tuicUDP) waitPacket() (hy2UDPPacket, error) {
+	u.rmu.Lock()
+	defer u.rmu.Unlock()
 	u.dmu.Lock()
 	dl := u.deadline
 	u.dmu.Unlock()
 
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timeout = t.C
+		if u.timer == nil {
+			u.timer = time.NewTimer(time.Until(dl))
+		} else {
+			if !u.timer.Stop() {
+				select {
+				case <-u.timer.C:
+				default:
+				}
+			}
+			u.timer.Reset(time.Until(dl))
+		}
+		timeout = u.timer.C
+	} else if u.timer != nil {
+		if !u.timer.Stop() {
+			select {
+			case <-u.timer.C:
+			default:
+			}
+		}
 	}
 	select {
 	case pkt := <-u.ch:
-		return copy(p, pkt.data), pkt.addr, nil
+		return pkt, nil
 	case <-timeout:
-		return 0, "", errDeadline
+		return hy2UDPPacket{}, errDeadline
 	case <-u.quit:
-		return 0, "", net.ErrClosed
+		return hy2UDPPacket{}, net.ErrClosed
 	}
+}
+
+func (u *tuicUDP) ReadFrom(p []byte) (int, string, error) {
+	pkt, err := u.waitPacket()
+	if err != nil {
+		return 0, "", err
+	}
+	defer pkt.release()
+	addr := pkt.addr
+	if addr == "" && pkt.ap.IsValid() {
+		addr = pkt.ap.String()
+	}
+	return copy(p, pkt.data), addr, nil
+}
+
+func (u *tuicUDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	pkt, err := u.waitPacket()
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	defer pkt.release()
+	return copy(p, pkt.data), pkt.ap, nil
 }
 
 func (u *tuicUDP) SetReadDeadline(t time.Time) error {
@@ -731,6 +795,15 @@ func (u *tuicUDP) Close() error {
 		u.sess.mu.Lock()
 		delete(u.sess.assocs, u.assocID)
 		u.sess.mu.Unlock()
+		for {
+			select {
+			case pkt := <-u.ch:
+				pkt.release()
+			default:
+				goto drained
+			}
+		}
+	drained:
 		// 通知服务端回收这个关联的中继端口
 		if st, err := u.sess.conn.OpenUniStream(); err == nil {
 			buf := make([]byte, 0, 4)
@@ -763,6 +836,10 @@ func tuicBuildPacketTo(dst []byte, assoc, pkt uint16, fragTotal, fragID byte, ad
 }
 
 func tuicAddrBytes(addr string) ([]byte, error) {
+	return appendTUICAddrBytes(nil, addr)
+}
+
+func appendTUICAddrBytes(out []byte, addr string) ([]byte, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("地址 %q 非法: %w", addr, err)
@@ -771,7 +848,6 @@ func tuicAddrBytes(addr string) ([]byte, error) {
 	if err != nil || port < 0 || port > 65535 {
 		return nil, fmt.Errorf("端口 %q 非法", portStr)
 	}
-	out := make([]byte, 0, 1+16+2)
 	if ip := net.ParseIP(host); ip != nil {
 		if ip4 := ip.To4(); ip4 != nil {
 			out = append(out, tuicAtypIPv4)
@@ -790,48 +866,77 @@ func tuicAddrBytes(addr string) ([]byte, error) {
 	return binary.BigEndian.AppendUint16(out, uint16(port)), nil
 }
 
-// tuicReadAddr 解析地址，返回 "host:port" 与剩余字节。AtypNone 返回空地址（分片重组时用）。
-func tuicReadAddr(b []byte) (string, []byte, bool) {
+func appendTUICAddrPort(out []byte, ap netip.AddrPort) []byte {
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	if ap.Addr().Is4() {
+		a := ap.Addr().As4()
+		out = append(out, tuicAtypIPv4)
+		out = append(out, a[:]...)
+	} else {
+		a := ap.Addr().As16()
+		out = append(out, tuicAtypIPv6)
+		out = append(out, a[:]...)
+	}
+	return binary.BigEndian.AppendUint16(out, ap.Port())
+}
+
+// tuicReadAddrAP 解析地址：IP 直接给 AddrPort，域名给 host/port。
+// AtypNone 返回全零地址（分片重组时用）。
+func tuicReadAddrAP(b []byte) (ap netip.AddrPort, host string, port uint16, rest []byte, ok bool) {
 	if len(b) < 1 {
-		return "", nil, false
+		return netip.AddrPort{}, "", 0, nil, false
 	}
 	typ := b[0]
 	b = b[1:]
-	var host string
 	switch typ {
 	case tuicAtypNone:
-		return "", b, true
+		return netip.AddrPort{}, "", 0, b, true
 	case tuicAtypIPv4:
 		if len(b) < 4+2 {
-			return "", nil, false
+			return netip.AddrPort{}, "", 0, nil, false
 		}
-		host = net.IP(b[:4]).String()
-		b = b[4:]
+		var a [4]byte
+		copy(a[:], b[:4])
+		port = binary.BigEndian.Uint16(b[4:6])
+		return netip.AddrPortFrom(netip.AddrFrom4(a), port), "", port, b[6:], true
 	case tuicAtypIPv6:
 		if len(b) < 16+2 {
-			return "", nil, false
+			return netip.AddrPort{}, "", 0, nil, false
 		}
-		host = net.IP(b[:16]).String()
-		b = b[16:]
+		var a [16]byte
+		copy(a[:], b[:16])
+		port = binary.BigEndian.Uint16(b[16:18])
+		return netip.AddrPortFrom(netip.AddrFrom16(a).Unmap(), port), "", port, b[18:], true
 	case tuicAtypDomain:
 		if len(b) < 1 {
-			return "", nil, false
+			return netip.AddrPort{}, "", 0, nil, false
 		}
 		l := int(b[0])
 		b = b[1:]
 		if len(b) < l+2 {
-			return "", nil, false
+			return netip.AddrPort{}, "", 0, nil, false
 		}
 		host = string(b[:l])
-		b = b[l:]
+		port = binary.BigEndian.Uint16(b[l : l+2])
+		return netip.AddrPort{}, host, port, b[l+2:], true
 	default:
+		return netip.AddrPort{}, "", 0, nil, false
+	}
+}
+
+// tuicReadAddr 解析地址，返回 "host:port" 与剩余字节。AtypNone 返回空地址（分片重组时用）。
+func tuicReadAddr(b []byte) (string, []byte, bool) {
+	ap, host, port, rest, ok := tuicReadAddrAP(b)
+	if !ok {
 		return "", nil, false
 	}
-	if len(b) < 2 {
-		return "", nil, false
+	if ap.IsValid() {
+		return ap.String(), rest, true
 	}
-	port := int(binary.BigEndian.Uint16(b[:2]))
-	return net.JoinHostPort(host, strconv.Itoa(port)), b[2:], true
+	if host == "" {
+		return "", rest, true
+	}
+	return net.JoinHostPort(host, strconv.Itoa(int(port))), rest, true
 }
 
 // tuicConn 把 QUIC 双向流包装成 net.Conn。

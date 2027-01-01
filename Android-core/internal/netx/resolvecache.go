@@ -22,6 +22,8 @@ import (
 const (
 	resolveTTL    = 15 * time.Second
 	resolveErrTTL = 2 * time.Second
+	// resolveCacheMax 给缓存设硬上限，避免解析大量随机域名时 map 无界增长。
+	resolveCacheMax = 1024
 )
 
 type resolveEntry struct {
@@ -91,9 +93,30 @@ func ResolveCached(ctx context.Context, host string) ([]netip.Addr, error) {
 	// 解析期间如果网络切换过（ClearResolveCache 递增了代次），不要把旧网络的
 	// 解析结果写回缓存。
 	if c.gen == rcGen {
-		exp := time.Now().Add(resolveTTL)
+		storedAt := time.Now()
+		exp := storedAt.Add(resolveTTL)
 		if err != nil {
-			exp = time.Now().Add(resolveErrTTL)
+			exp = storedAt.Add(resolveErrTTL)
+		}
+		if len(rcCache) >= resolveCacheMax {
+			for k, e := range rcCache {
+				if !storedAt.Before(e.exp) {
+					delete(rcCache, k)
+				}
+			}
+			if len(rcCache) >= resolveCacheMax {
+				n := len(rcCache) / 8
+				if n < 1 {
+					n = 1
+				}
+				for k := range rcCache {
+					delete(rcCache, k)
+					n--
+					if n == 0 {
+						break
+					}
+				}
+			}
 		}
 		rcCache[host] = resolveEntry{addrs: cloneAddrs(addrs), err: err, exp: exp}
 	}

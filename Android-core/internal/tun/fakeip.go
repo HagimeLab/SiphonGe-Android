@@ -65,7 +65,13 @@ func newFakePool(prefix netip.Prefix) *fakePool {
 }
 
 func normDomain(d string) string {
-	d = strings.ToLower(strings.TrimSpace(d))
+	d = strings.TrimSpace(d)
+	for i := 0; i < len(d); i++ {
+		if c := d[i]; c >= 'A' && c <= 'Z' {
+			d = strings.ToLower(d)
+			break
+		}
+	}
 	return strings.TrimSuffix(d, ".")
 }
 

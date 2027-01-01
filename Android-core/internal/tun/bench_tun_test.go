@@ -17,6 +17,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/HagimeLab/SiphonGe/internal/dnsx"
 )
 
 // fakeDev 是一个"永远有包可读"的设备：Read 每次交回一批预置包，写方向丢弃。
@@ -169,6 +171,25 @@ func BenchmarkNATReplyBuildInto(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if buildUDPReplyInto(scratch, src, dst, 443, 51234, payload) == nil {
 			b.Fatal("构造失败")
+		}
+	}
+}
+
+// fake-ip 命中路径：解析 question + 分配/复用假 IP + 构造 A 应答。
+func BenchmarkFakeIPAnswer(b *testing.B) {
+	t := &Tun{}
+	t.cfg.fill()
+	t.fake = newFakePool(netip.MustParsePrefix("198.18.0.0/16"))
+	q := dnsx.NewQuery("www.example.com", dnsx.TypeA)
+	dst := netip.MustParseAddrPort("1.1.1.1:53")
+	if t.answerDNS(q, dst) == nil {
+		b.Fatal("fake-ip 应答应非空")
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if t.answerDNS(q, dst) == nil {
+			b.Fatal("fake-ip 应答应非空")
 		}
 	}
 }

@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -126,7 +127,8 @@ func (p *vmessMuxPool) closeAll() {
 type vmessMuxConn struct {
 	c *vmessConn
 
-	wmu sync.Mutex // 帧必须整帧写，不能交错
+	wmu  sync.Mutex // 帧必须整帧写，不能交错
+	wbuf []byte     // 复用帧写缓冲（受 wmu 保护）
 
 	mu         sync.Mutex
 	sess       map[uint16]*vmessMuxSession
@@ -197,25 +199,41 @@ func (m *vmessMuxConn) remove(id uint16) {
 
 // writeFrame 写一帧。netw/addr 只在 New 帧和 UDP 的 Keep 帧里带。
 func (m *vmessMuxConn) writeFrame(id uint16, status, opt, netw byte, addr string, data []byte) error {
-	meta := make([]byte, 0, 8+len(addr))
-	meta = append(meta, byte(id>>8), byte(id), status, opt)
+	var tailBuf [muxMaxMeta]byte
+	tail := tailBuf[:0]
 	if status == muxStatusNew || (netw == muxNetUDP && status == muxStatusKeep) {
-		meta = append(meta, netw)
-		meta = appendAddrPortVMess(meta, addr)
+		tail = append(tail, netw)
+		tail = appendAddrPortVMess(tail, addr)
 	}
-	if len(meta) > muxMaxMeta {
-		return fmt.Errorf("mux 帧头 %d 字节超过上限 %d", len(meta), muxMaxMeta)
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	return m.writeFrameLocked(id, status, opt, tail, data)
+}
+
+// writeUDPFrame 用预先编码好的 [netw][地址] 尾部写 UDP 数据帧。
+// 地址头缓存在 vmessMuxUDP / TUN AddrPort 快路径里，不再每包 SplitHostPort。
+func (m *vmessMuxConn) writeUDPFrame(id uint16, status byte, tail, data []byte) error {
+	m.wmu.Lock()
+	defer m.wmu.Unlock()
+	return m.writeFrameLocked(id, status, muxOptData, tail, data)
+}
+
+func (m *vmessMuxConn) writeFrameLocked(id uint16, status, opt byte, tail, data []byte) error {
+	buf := m.wbuf[:0]
+	buf = append(buf, 0, 0) // metadata 长度占位
+	buf = append(buf, byte(id>>8), byte(id), status, opt)
+	buf = append(buf, tail...)
+	metaLen := len(buf) - 2
+	if metaLen > muxMaxMeta {
+		m.wbuf = buf[:0]
+		return fmt.Errorf("mux 帧头 %d 字节超过上限 %d", metaLen, muxMaxMeta)
 	}
-	buf := make([]byte, 0, 2+len(meta)+2+len(data))
-	buf = binary.BigEndian.AppendUint16(buf, uint16(len(meta)))
-	buf = append(buf, meta...)
+	binary.BigEndian.PutUint16(buf[:2], uint16(metaLen))
 	if opt&muxOptData != 0 {
 		buf = binary.BigEndian.AppendUint16(buf, uint16(len(data)))
 		buf = append(buf, data...)
 	}
-
-	m.wmu.Lock()
-	defer m.wmu.Unlock()
+	m.wbuf = buf
 	_, err := m.c.Write(buf)
 	return err
 }
@@ -225,6 +243,7 @@ func (m *vmessMuxConn) readLoop() {
 	defer m.close()
 
 	var lenBuf [2]byte
+	var metaBuf [muxMaxMeta]byte
 	for {
 		if _, err := io.ReadFull(m.c, lenBuf[:]); err != nil {
 			return
@@ -234,7 +253,7 @@ func (m *vmessMuxConn) readLoop() {
 			dbg("mux 帧头长度非法: %d", metaLen)
 			return
 		}
-		meta := make([]byte, metaLen)
+		meta := metaBuf[:metaLen]
 		if _, err := io.ReadFull(m.c, meta); err != nil {
 			return
 		}
@@ -242,42 +261,58 @@ func (m *vmessMuxConn) readLoop() {
 		status := meta[2]
 		opt := meta[3]
 		addr := ""
+		var addrAP netip.AddrPort
 		if status == muxStatusNew || (status == muxStatusKeep && metaLen > 4 && meta[4] == muxNetUDP) {
-			if a, ok := parseMuxAddr(meta[4:]); ok {
-				addr = a
+			if ap, host, port, ok := parseMuxAddrAP(meta[4:]); ok {
+				addrAP = ap
+				if !ap.IsValid() && host != "" {
+					addr = net.JoinHostPort(host, strconv.Itoa(int(port)))
+				}
 			}
 		}
 
+		s := m.get(id)
+		isUDP := s != nil && s.udp
 		var data []byte
+		var dataBuf *[]byte
 		if opt&muxOptData != 0 {
 			if _, err := io.ReadFull(m.c, lenBuf[:]); err != nil {
 				return
 			}
 			n := int(binary.BigEndian.Uint16(lenBuf[:]))
 			if n > 0 {
-				data = make([]byte, n)
+				if isUDP {
+					data, dataBuf = getUDPRecvBuf(n)
+				} else {
+					data = make([]byte, n)
+				}
 				if _, err := io.ReadFull(m.c, data); err != nil {
+					putUDPRecvBuf(dataBuf)
 					return
 				}
 			}
 		}
 
-		s := m.get(id)
 		switch status {
 		case muxStatusEnd:
+			putUDPRecvBuf(dataBuf)
 			if s != nil {
 				s.remoteClose()
 			}
 		case muxStatusKeepAlive:
+			putUDPRecvBuf(dataBuf)
 			// 心跳，忽略
 		default: // New / Keep：服务端正常只会发 Keep
 			if s == nil {
+				putUDPRecvBuf(dataBuf)
 				// 对端还在发一个我们已经关掉的会话：回一个 End，让它别再发
 				_ = m.writeFrame(id, muxStatusEnd, 0, 0, "", nil)
 				continue
 			}
 			if len(data) > 0 {
-				s.deliver(data, addr)
+				s.deliver(data, addr, addrAP, dataBuf)
+			} else {
+				putUDPRecvBuf(dataBuf)
 			}
 		}
 	}
@@ -303,33 +338,49 @@ func (m *vmessMuxConn) close() {
 	_ = m.c.Close()
 }
 
-// parseMuxAddr 解析 [1 字节 network][端口 2][类型 1][地址]，返回 host:port。
-func parseMuxAddr(b []byte) (string, bool) {
+// parseMuxAddrAP 解析 [1 字节 network][端口 2][类型 1][地址]。
+// IP 时直接返回 AddrPort，域名时返回 host/port（ap 为零值）。
+func parseMuxAddrAP(b []byte) (ap netip.AddrPort, host string, port uint16, ok bool) {
 	if len(b) < 4 {
-		return "", false
+		return netip.AddrPort{}, "", 0, false
 	}
-	port := binary.BigEndian.Uint16(b[1:3])
+	port = binary.BigEndian.Uint16(b[1:3])
 	typ := b[3]
 	rest := b[4:]
-	var host string
 	switch typ {
 	case 0x01:
 		if len(rest) < 4 {
-			return "", false
+			return netip.AddrPort{}, "", 0, false
 		}
-		host = net.IP(rest[:4]).String()
+		var a [4]byte
+		copy(a[:], rest[:4])
+		return netip.AddrPortFrom(netip.AddrFrom4(a), port), "", port, true
 	case 0x03:
 		if len(rest) < 16 {
-			return "", false
+			return netip.AddrPort{}, "", 0, false
 		}
-		host = net.IP(rest[:16]).String()
+		var a [16]byte
+		copy(a[:], rest[:16])
+		return netip.AddrPortFrom(netip.AddrFrom16(a).Unmap(), port), "", port, true
 	case 0x02:
 		if len(rest) < 1 || len(rest) < 1+int(rest[0]) {
-			return "", false
+			return netip.AddrPort{}, "", 0, false
 		}
 		host = string(rest[1 : 1+int(rest[0])])
+		return netip.AddrPort{}, host, port, true
 	default:
+		return netip.AddrPort{}, "", 0, false
+	}
+}
+
+// parseMuxAddr 解析 [1 字节 network][端口 2][类型 1][地址]，返回 host:port。
+func parseMuxAddr(b []byte) (string, bool) {
+	ap, host, port, ok := parseMuxAddrAP(b)
+	if !ok {
 		return "", false
+	}
+	if ap.IsValid() {
+		return ap.String(), true
 	}
 	return net.JoinHostPort(host, strconv.Itoa(int(port))), true
 }
@@ -358,13 +409,30 @@ type vmessMuxSession struct {
 type muxUDPPkt struct {
 	data []byte
 	addr string
+	ap   netip.AddrPort
+	buf  *[]byte
 }
 
-func (s *vmessMuxSession) deliver(data []byte, addr string) {
+func (p *muxUDPPkt) release() {
+	if p != nil && p.buf != nil {
+		putUDPRecvBuf(p.buf)
+		p.buf = nil
+	}
+}
+
+func (s *vmessMuxSession) deliver(data []byte, addr string, ap netip.AddrPort, bp *[]byte) {
 	if s.udp {
+		pkt := muxUDPPkt{data: data, addr: addr, ap: ap, buf: bp}
 		select {
-		case s.uch <- muxUDPPkt{data: data, addr: addr}:
 		case <-s.done:
+			pkt.release()
+			return
+		default:
+		}
+		select {
+		case s.uch <- pkt:
+		case <-s.done:
+			pkt.release()
 		}
 		return
 	}
@@ -378,6 +446,17 @@ func (s *vmessMuxSession) deliver(data []byte, addr string) {
 func (s *vmessMuxSession) remoteClose() {
 	s.once.Do(func() {
 		close(s.done)
+		if s.udp {
+			for {
+				select {
+				case pkt := <-s.uch:
+					pkt.release()
+				default:
+					goto drained
+				}
+			}
+		}
+	drained:
 		s.m.remove(s.id)
 	})
 }
@@ -486,13 +565,41 @@ func (s *vmessMuxSession) SetDeadline(t time.Time) error      { return s.SetRead
 // ---------- UDP 子连接（UDPSession） ----------
 
 type vmessMuxUDP struct {
-	s *vmessMuxSession
+	s         *vmessMuxSession
+	timer     *time.Timer
+	rmu       sync.Mutex
+	addrCache addrHeaderCache
 }
 
 func (u *vmessMuxUDP) WriteTo(p []byte, addr string) error {
 	if len(p) > 0xffff {
 		return fmt.Errorf("mux UDP 包 %d 字节超过帧上限 65535", len(p))
 	}
+	tail, err := u.addrCache.get(addr, func(b []byte, a string) ([]byte, error) {
+		b = append(b, muxNetUDP)
+		b = appendAddrPortVMess(b, a)
+		return b, nil
+	})
+	if err != nil {
+		return err
+	}
+	return u.writeTail(p, tail)
+}
+
+func (u *vmessMuxUDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if len(p) > 0xffff {
+		return fmt.Errorf("mux UDP 包 %d 字节超过帧上限 65535", len(p))
+	}
+	if !ap.IsValid() {
+		return fmt.Errorf("mux UDP: 目标地址无效 %v", ap)
+	}
+	var hbuf [20]byte
+	hbuf[0] = muxNetUDP
+	tail := appendVMessAddrPort(hbuf[:1], ap)
+	return u.writeTail(p, tail)
+}
+
+func (u *vmessMuxUDP) writeTail(p, tail []byte) error {
 	u.s.wmu.Lock()
 	status := byte(muxStatusKeep)
 	if u.s.first {
@@ -502,14 +609,16 @@ func (u *vmessMuxUDP) WriteTo(p []byte, addr string) error {
 	u.s.wmu.Unlock()
 
 	// UDP 每帧都带目标地址（服务端按帧里的地址发包）
-	if err := u.s.m.writeFrame(u.s.id, status, muxOptData, muxNetUDP, addr, p); err != nil {
+	if err := u.s.m.writeUDPFrame(u.s.id, status, tail, p); err != nil {
 		u.s.remoteClose()
 		return err
 	}
 	return nil
 }
 
-func (u *vmessMuxUDP) ReadFrom(p []byte) (int, string, error) {
+func (u *vmessMuxUDP) waitPacket() (muxUDPPkt, error) {
+	u.rmu.Lock()
+	defer u.rmu.Unlock()
 	s := u.s
 	s.rmu.Lock()
 	dl := s.deadline
@@ -517,18 +626,56 @@ func (u *vmessMuxUDP) ReadFrom(p []byte) (int, string, error) {
 
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timeout = t.C
+		if u.timer == nil {
+			u.timer = time.NewTimer(time.Until(dl))
+		} else {
+			if !u.timer.Stop() {
+				select {
+				case <-u.timer.C:
+				default:
+				}
+			}
+			u.timer.Reset(time.Until(dl))
+		}
+		timeout = u.timer.C
+	} else if u.timer != nil {
+		if !u.timer.Stop() {
+			select {
+			case <-u.timer.C:
+			default:
+			}
+		}
 	}
 	select {
 	case pkt := <-s.uch:
-		return copy(p, pkt.data), pkt.addr, nil
+		return pkt, nil
 	case <-timeout:
-		return 0, "", errDeadline
+		return muxUDPPkt{}, errDeadline
 	case <-s.done:
-		return 0, "", net.ErrClosed
+		return muxUDPPkt{}, net.ErrClosed
 	}
+}
+
+func (u *vmessMuxUDP) ReadFrom(p []byte) (int, string, error) {
+	pkt, err := u.waitPacket()
+	if err != nil {
+		return 0, "", err
+	}
+	defer pkt.release()
+	addr := pkt.addr
+	if addr == "" && pkt.ap.IsValid() {
+		addr = pkt.ap.String()
+	}
+	return copy(p, pkt.data), addr, nil
+}
+
+func (u *vmessMuxUDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	pkt, err := u.waitPacket()
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	defer pkt.release()
+	return copy(p, pkt.data), pkt.ap, nil
 }
 
 func (u *vmessMuxUDP) SetReadDeadline(t time.Time) error { return u.s.SetReadDeadline(t) }

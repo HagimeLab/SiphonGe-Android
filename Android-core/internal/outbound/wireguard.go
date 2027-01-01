@@ -386,12 +386,25 @@ func (u *udpConnSender) WriteTo(p []byte, addr string) error {
 	return err
 }
 
+func (u *udpConnSender) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	_, err := u.c.WriteToUDPAddrPort(p, netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port()))
+	return err
+}
+
 func (u *udpConnSender) ReadFrom(p []byte) (int, string, error) {
 	n, a, err := u.c.ReadFromUDP(p)
 	if err != nil {
 		return 0, "", err
 	}
 	return n, a.String(), nil
+}
+
+func (u *udpConnSender) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	n, a, err := u.c.ReadFromUDPAddrPort(p)
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	return n, netip.AddrPortFrom(a.Addr().Unmap(), a.Port()), nil
 }
 
 func (u *udpConnSender) SetReadDeadline(t time.Time) error { return u.c.SetReadDeadline(t) }
@@ -410,6 +423,7 @@ type wgBind struct {
 	pc     UDPSession
 	closed bool
 	eps    map[string]conn.Endpoint
+	epAP   map[netip.AddrPort]conn.Endpoint
 }
 
 func (b *wgBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
@@ -435,21 +449,42 @@ func (b *wgBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint) (in
 	if closed || pc == nil {
 		return 0, net.ErrClosed
 	}
+	fast, _ := pc.(interface {
+		ReadFromAddrPort([]byte) (int, netip.AddrPort, error)
+	})
 	n := 0
 	for n < len(packets) {
-		sz, addr, err := pc.ReadFrom(packets[n])
-		if err != nil {
-			if n > 0 {
-				return n, nil // 有包先交上去，下一轮再报错
+		var (
+			sz   int
+			ep   conn.Endpoint
+			addr string
+			err  error
+		)
+		if fast != nil {
+			var ap netip.AddrPort
+			sz, ap, err = fast.ReadFromAddrPort(packets[n])
+			if err != nil {
+				if n > 0 {
+					return n, nil
+				}
+				return 0, err
 			}
-			return 0, err
-		}
-		ep, err := b.ParseEndpoint(addr)
-		if err != nil {
-			if b.logf != nil {
-				b.logf("[WireGuard] 入站地址 %q 非法: %v", addr, err)
+			ep = b.endpointForAP(ap)
+		} else {
+			sz, addr, err = pc.ReadFrom(packets[n])
+			if err != nil {
+				if n > 0 {
+					return n, nil // 有包先交上去，下一轮再报错
+				}
+				return 0, err
 			}
-			continue
+			ep, err = b.ParseEndpoint(addr)
+			if err != nil {
+				if b.logf != nil {
+					b.logf("[WireGuard] 入站地址 %q 非法: %v", addr, err)
+				}
+				continue
+			}
 		}
 		// 入站：标准 wireguard 要求 reserved 三字节为 0，非零会让握手/解密失败。
 		if sz >= 4 {
@@ -469,6 +504,31 @@ func (b *wgBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if closed || pc == nil {
 		return net.ErrClosed
 	}
+	// 快路径：wireguard 自己的 endpoint 直接带 AddrPort，避免每包 DstToString。
+	var ap netip.AddrPort
+	if we, ok := ep.(*wgEndpoint); ok {
+		ap = we.ap
+	}
+	var fast interface {
+		WriteToAddrPort([]byte, netip.AddrPort) error
+	}
+	if ap.IsValid() {
+		fast, _ = pc.(interface {
+			WriteToAddrPort([]byte, netip.AddrPort) error
+		})
+	}
+	if fast != nil {
+		var firstErr error
+		for _, buf := range bufs {
+			if len(b.reserved) == 3 && len(buf) >= 4 {
+				copy(buf[1:4], b.reserved)
+			}
+			if err := fast.WriteToAddrPort(buf, ap); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		return firstErr
+	}
 	addr := ep.DstToString()
 	var firstErr error
 	for _, buf := range bufs {
@@ -482,11 +542,23 @@ func (b *wgBind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	return firstErr
 }
 
+func (b *wgBind) endpointForAP(ap netip.AddrPort) conn.Endpoint {
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.epAP == nil {
+		b.epAP = make(map[netip.AddrPort]conn.Endpoint, 4)
+	}
+	if ep, ok := b.epAP[ap]; ok {
+		return ep
+	}
+	ep := &wgEndpoint{ap: ap}
+	b.epAP[ap] = ep
+	return ep
+}
+
 func (b *wgBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	b.mu.Lock()
-	if b.eps == nil {
-		b.eps = make(map[string]conn.Endpoint, 4)
-	}
 	if ep, ok := b.eps[s]; ok {
 		b.mu.Unlock()
 		return ep, nil
@@ -496,10 +568,25 @@ func (b *wgBind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
-	ep := &wgEndpoint{ap: ap}
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
 	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.eps == nil {
+		b.eps = make(map[string]conn.Endpoint, 4)
+	}
+	if ep, ok := b.eps[s]; ok {
+		return ep, nil
+	}
+	if b.epAP == nil {
+		b.epAP = make(map[netip.AddrPort]conn.Endpoint, 4)
+	}
+	if ep, ok := b.epAP[ap]; ok {
+		b.eps[s] = ep
+		return ep, nil
+	}
+	ep := &wgEndpoint{ap: ap}
 	b.eps[s] = ep
-	b.mu.Unlock()
+	b.epAP[ap] = ep
 	return ep, nil
 }
 
@@ -554,6 +641,8 @@ type wgUDPSession struct {
 
 	mu     sync.Mutex
 	cache  map[string]netip.AddrPort // "host:port" → 解析结果，避免每包都查 DNS
+	lastAP netip.AddrPort
+	lastUA *net.UDPAddr
 	closed bool
 	once   sync.Once
 }
@@ -641,6 +730,28 @@ func (s *wgUDPSession) WriteTo(p []byte, addr string) error {
 	return nil
 }
 
+func (s *wgUDPSession) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() {
+		return fmt.Errorf("wireguard: 目标地址无效 %v", ap)
+	}
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return net.ErrClosed
+	}
+	ua := s.lastUA
+	if ua == nil || s.lastAP != ap {
+		ua = net.UDPAddrFromAddrPort(ap)
+		s.lastAP, s.lastUA = ap, ua
+	}
+	s.mu.Unlock()
+	if _, err := s.c.WriteTo(p, ua); err != nil {
+		return fmt.Errorf("wireguard UDP 发往 %s: %w", ap, err)
+	}
+	return nil
+}
+
 func (s *wgUDPSession) ReadFrom(p []byte) (int, string, error) {
 	n, from, err := s.c.ReadFrom(p)
 	if err != nil {
@@ -652,6 +763,19 @@ func (s *wgUDPSession) ReadFrom(p []byte) (int, string, error) {
 		}
 	}
 	return n, from.String(), nil
+}
+
+func (s *wgUDPSession) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	n, from, err := s.c.ReadFrom(p)
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	if ua, ok := from.(*net.UDPAddr); ok {
+		if a, ok := netip.AddrFromSlice(ua.IP); ok {
+			return n, netip.AddrPortFrom(a.Unmap(), uint16(ua.Port)), nil
+		}
+	}
+	return n, netip.AddrPort{}, nil
 }
 
 func (s *wgUDPSession) SetReadDeadline(t time.Time) error {

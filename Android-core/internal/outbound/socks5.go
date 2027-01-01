@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -74,10 +75,10 @@ func NewSOCKS5(p config.Proxy) (*SOCKS5, error) {
 	}, nil
 }
 
-func (s *SOCKS5) Tag() string  { return s.tag }
-func (s *SOCKS5) Kind() string { return "socks5" }
+func (s *SOCKS5) Tag() string        { return s.tag }
+func (s *SOCKS5) Kind() string       { return "socks5" }
 func (s *SOCKS5) ServerAddr() string { return s.addr }
-func (s *SOCKS5) Close() error { return nil }
+func (s *SOCKS5) Close() error       { return nil }
 
 func (s *SOCKS5) Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	if network != "tcp" && network != "tcp4" && network != "tcp6" {
@@ -170,6 +171,10 @@ func socksUserPassAuth(c net.Conn, user, pass string) error {
 
 // socksAddr 把 "host:port" 编码成 SOCKS5 的 ATYP + ADDR + PORT。
 func socksAddr(addr string) ([]byte, error) {
+	return appendSocksAddr(nil, addr)
+}
+
+func appendSocksAddr(out []byte, addr string) ([]byte, error) {
 	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("地址 %q 非法: %w", addr, err)
@@ -178,7 +183,6 @@ func socksAddr(addr string) ([]byte, error) {
 	if err != nil || port < 0 || port > 65535 {
 		return nil, fmt.Errorf("端口 %q 非法", portStr)
 	}
-	out := make([]byte, 0, 1+16+2)
 	if ip := net.ParseIP(host); ip != nil {
 		if ip4 := ip.To4(); ip4 != nil {
 			out = append(out, atypIPv4)
@@ -194,8 +198,7 @@ func socksAddr(addr string) ([]byte, error) {
 		out = append(out, atypDomain, byte(len(host)))
 		out = append(out, host...)
 	}
-	out = binary.BigEndian.AppendUint16(out, uint16(port))
-	return out, nil
+	return binary.BigEndian.AppendUint16(out, uint16(port)), nil
 }
 
 // socksRequest 发一条请求并读回 BND.ADDR:PORT。
@@ -291,7 +294,15 @@ type socksUDP struct {
 	relay *net.UDPAddr
 	tcp   net.Conn // 控制连接，必须保持打开
 	once  sync.Once
+
+	rbuf      []byte // 懒分配并复用的读缓冲
+	addrCache addrHeaderCache
 }
+
+var socksUDPOutPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 2048)
+	return &b
+}}
 
 func (s *SOCKS5) OpenUDP(ctx context.Context) (UDPSession, error) {
 	c, err := s.connect(ctx)
@@ -326,32 +337,51 @@ func (s *SOCKS5) OpenUDP(ctx context.Context) (UDPSession, error) {
 	return &socksUDP{c: local, relay: relay, tcp: c}, nil
 }
 
-func (u *socksUDP) WriteTo(p []byte, addr string) error {
-	body, err := socksAddr(addr)
-	if err != nil {
-		return err
-	}
+func (u *socksUDP) writeWithAddr(p, body []byte) error {
 	// RSV(2) + FRAG(1) + ATYP/ADDR/PORT + DATA
-	buf := make([]byte, 0, 3+len(body)+len(p))
+	bp := socksUDPOutPool.Get().(*[]byte)
+	buf := (*bp)[:0]
 	buf = append(buf, 0x00, 0x00, 0x00)
 	buf = append(buf, body...)
 	buf = append(buf, p...)
-	_, err = u.c.WriteToUDP(buf, u.relay)
+	_, err := u.c.WriteToUDP(buf, u.relay)
+	*bp = buf[:0]
+	socksUDPOutPool.Put(bp)
 	return err
 }
 
-func (u *socksUDP) ReadFrom(p []byte) (int, string, error) {
-	buf := make([]byte, 65535)
+func (u *socksUDP) WriteTo(p []byte, addr string) error {
+	body, err := u.addrCache.get(addr, appendSocksAddr)
+	if err != nil {
+		return err
+	}
+	return u.writeWithAddr(p, body)
+}
+
+func (u *socksUDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() {
+		return fmt.Errorf("socks5: 目标地址无效 %v", ap)
+	}
+	var hb [19]byte
+	body := appendSocksAddrPort(hb[:0], ap)
+	return u.writeWithAddr(p, body)
+}
+
+func (u *socksUDP) readPacket(p []byte) (n int, ap netip.AddrPort, host string, port uint16, err error) {
+	if u.rbuf == nil {
+		u.rbuf = make([]byte, 65535)
+	}
+	buf := u.rbuf
 	for {
-		n, from, err := u.c.ReadFromUDP(buf)
-		if err != nil {
-			return 0, "", err
+		rn, from, rerr := u.c.ReadFromUDP(buf)
+		if rerr != nil {
+			return 0, netip.AddrPort{}, "", 0, rerr
 		}
 		// 只接受中继发来的包（同 IP 即可，端口可能因 NAT 变化）
 		if !from.IP.Equal(u.relay.IP) {
 			continue
 		}
-		if n < 4 {
+		if rn < 4 {
 			continue
 		}
 		// FRAG 非 0 表示分片，本实现不支持
@@ -359,14 +389,30 @@ func (u *socksUDP) ReadFrom(p []byte) (int, string, error) {
 			continue
 		}
 		atyp := buf[3]
-		hl, addr, err := parseSocksUDPAddr(buf[4:n], atyp)
-		if err != nil {
+		hl, ap, host, port, ok := parseSocksUDPAddrAP(buf[4:rn], atyp)
+		if !ok {
 			continue
 		}
-		payload := buf[4+hl : n]
+		payload := buf[4+hl : rn]
 		copy(p, payload)
-		return len(payload), addr, nil
+		return len(payload), ap, host, port, nil
 	}
+}
+
+func (u *socksUDP) ReadFrom(p []byte) (int, string, error) {
+	n, ap, host, port, err := u.readPacket(p)
+	if err != nil {
+		return 0, "", err
+	}
+	if ap.IsValid() {
+		return n, ap.String(), nil
+	}
+	return n, net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+}
+
+func (u *socksUDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	n, ap, _, _, err := u.readPacket(p)
+	return n, ap, err
 }
 
 func (u *socksUDP) SetReadDeadline(t time.Time) error { return u.c.SetReadDeadline(t) }
@@ -380,29 +426,48 @@ func (u *socksUDP) Close() error {
 	return err
 }
 
-// parseSocksUDPAddr 从 UDP 报文里解出地址，返回"地址头长度"与 "host:port"。
-func parseSocksUDPAddr(b []byte, atyp byte) (int, string, error) {
+// parseSocksUDPAddrAP 从 UDP 报文的地址区解出地址（不含 ATYP）。
+func parseSocksUDPAddrAP(b []byte, atyp byte) (hl int, ap netip.AddrPort, host string, port uint16, ok bool) {
 	switch atyp {
 	case atypIPv4:
 		if len(b) < 6 {
-			return 0, "", errors.New("短包")
+			return 0, netip.AddrPort{}, "", 0, false
 		}
-		return 6, net.JoinHostPort(net.IP(b[:4]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(b[4:6])))), nil
+		var a [4]byte
+		copy(a[:], b[:4])
+		port = binary.BigEndian.Uint16(b[4:6])
+		return 6, netip.AddrPortFrom(netip.AddrFrom4(a), port), "", port, true
 	case atypIPv6:
 		if len(b) < 18 {
-			return 0, "", errors.New("短包")
+			return 0, netip.AddrPort{}, "", 0, false
 		}
-		return 18, net.JoinHostPort(net.IP(b[:16]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(b[16:18])))), nil
+		var a [16]byte
+		copy(a[:], b[:16])
+		port = binary.BigEndian.Uint16(b[16:18])
+		return 18, netip.AddrPortFrom(netip.AddrFrom16(a).Unmap(), port), "", port, true
 	case atypDomain:
 		if len(b) < 1 {
-			return 0, "", errors.New("短包")
+			return 0, netip.AddrPort{}, "", 0, false
 		}
 		l := int(b[0])
 		if len(b) < 1+l+2 {
-			return 0, "", errors.New("短包")
+			return 0, netip.AddrPort{}, "", 0, false
 		}
-		return 1 + l + 2, net.JoinHostPort(string(b[1:1+l]), strconv.Itoa(int(binary.BigEndian.Uint16(b[1+l:3+l])))), nil
+		port = binary.BigEndian.Uint16(b[1+l : 3+l])
+		return 1 + l + 2, netip.AddrPort{}, string(b[1 : 1+l]), port, true
 	default:
-		return 0, "", fmt.Errorf("地址类型未知 0x%02x", atyp)
+		return 0, netip.AddrPort{}, "", 0, false
 	}
+}
+
+// parseSocksUDPAddr 从 UDP 报文里解出地址，返回"地址头长度"与 "host:port"。
+func parseSocksUDPAddr(b []byte, atyp byte) (int, string, error) {
+	hl, ap, host, port, ok := parseSocksUDPAddrAP(b, atyp)
+	if !ok {
+		return 0, "", errors.New("短包或地址类型未知")
+	}
+	if ap.IsValid() {
+		return hl, ap.String(), nil
+	}
+	return hl, net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 }

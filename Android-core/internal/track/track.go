@@ -9,8 +9,8 @@ package track
 
 import (
 	"errors"
-	"fmt"
 	"net"
+	"net/netip"
 	"sort"
 	"sync"
 	"sync/atomic"
@@ -136,18 +136,41 @@ func Default() *Tracker { return def }
 
 // Add 登记一条连接。closer 可以为 nil（那种连接不支持主动关闭）。
 func (t *Tracker) Add(m Meta, closer func() error) *Conn {
+	now := time.Now()
 	c := &Conn{
-		id:     fmt.Sprintf("%08x", t.seq.Add(1)),
+		id:     formatConnID(t.seq.Add(1)),
 		meta:   m,
-		start:  time.Now(),
+		start:  now,
 		closer: closer,
 		trk:    t,
-		lastAt: time.Now(),
+		lastAt: now,
 	}
 	t.mu.Lock()
 	t.conns[c.id] = c
 	t.mu.Unlock()
 	return c
+}
+
+// formatConnID 按 %%08x 的格式生成连接 id，避免每条连接走 fmt.Sprintf。
+func formatConnID(n uint64) string {
+	const hex = "0123456789abcdef"
+	var buf [16]byte
+	i := len(buf)
+	if n == 0 {
+		i--
+		buf[i] = '0'
+	} else {
+		for n > 0 {
+			i--
+			buf[i] = hex[n&0xf]
+			n >>= 4
+		}
+	}
+	for len(buf)-i < 8 {
+		i--
+		buf[i] = '0'
+	}
+	return string(buf[i:])
 }
 
 func (t *Tracker) Get(id string) (*Conn, bool) {
@@ -237,7 +260,9 @@ func (t *Tracker) Snapshot() []Info {
 			Upload: up, Download: down, UpSpeed: us, DownSpeed: ds,
 		})
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
+	if len(out) > 1 {
+		sort.Slice(out, func(i, j int) bool { return out[i].Start.Before(out[j].Start) })
+	}
 	return out
 }
 
@@ -369,6 +394,24 @@ func (w *countSession) WriteTo(p []byte, addr string) error {
 	return nil
 }
 
+// WriteToAddrPort 透传 TUN 的 netip.AddrPort 快路径。底层不支持时退回字符串接口，
+// 保证所有出站/测试替身行为不变；计数语义与 WriteTo 完全一致。
+func (w *countSession) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	var err error
+	if fw, ok := w.s.(interface {
+		WriteToAddrPort([]byte, netip.AddrPort) error
+	}); ok {
+		err = fw.WriteToAddrPort(p, ap)
+	} else {
+		err = w.s.WriteTo(p, ap.String())
+	}
+	if err != nil {
+		return err
+	}
+	w.tc.AddUp(int64(len(p)))
+	return nil
+}
+
 func (w *countSession) ReadFrom(p []byte) (int, string, error) {
 	n, addr, err := w.s.ReadFrom(p)
 	if n > 0 {
@@ -377,7 +420,32 @@ func (w *countSession) ReadFrom(p []byte) (int, string, error) {
 	return n, addr, err
 }
 
+// ReadFromAddrPort 透传下行的 netip.AddrPort 快路径。底层不支持时退回字符串接口并
+// 解析成 AddrPort（域名地址解析失败时返回零值，调用方与旧路径一样回落到 lastDst）。
+func (w *countSession) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	var (
+		n   int
+		ap  netip.AddrPort
+		err error
+	)
+	if fr, ok := w.s.(interface {
+		ReadFromAddrPort([]byte) (int, netip.AddrPort, error)
+	}); ok {
+		n, ap, err = fr.ReadFromAddrPort(p)
+	} else {
+		var from string
+		n, from, err = w.s.ReadFrom(p)
+		if err == nil && from != "" {
+			if parsed, perr := netip.ParseAddrPort(from); perr == nil {
+				ap = netip.AddrPortFrom(parsed.Addr().Unmap(), parsed.Port())
+			}
+		}
+	}
+	if n > 0 {
+		w.tc.AddDown(int64(n))
+	}
+	return n, ap, err
+}
+
 func (w *countSession) SetReadDeadline(t time.Time) error { return w.s.SetReadDeadline(t) }
 func (w *countSession) Close() error                      { return w.s.Close() }
-
-

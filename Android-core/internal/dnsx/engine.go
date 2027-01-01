@@ -131,7 +131,7 @@ type Engine struct {
 
 	// failMu 保护失败负缓存与失败日志限频：查不到时短时间内不要反复等满上游超时。
 	failMu      sync.Mutex
-	failUntil   map[string]time.Time
+	failUntil   map[cacheKey]time.Time
 	lastFailLog map[string]time.Time
 
 	q, cacheHit, hostHits, upOK, fbUsed, fails int64
@@ -161,7 +161,7 @@ func New(cfg Config, deps Deps) *Engine {
 		deps.RuleDial = nil
 	}
 	e := &Engine{cfg: cfg, deps: deps, cache: newCache(cfg.CacheMax), geoSet: make(map[string]geoCache),
-		failUntil: make(map[string]time.Time), lastFailLog: make(map[string]time.Time)}
+		failUntil: make(map[cacheKey]time.Time), lastFailLog: make(map[string]time.Time)}
 	e.prim = e.buildUps(cfg.Nameservers)
 	e.fb = e.buildUps(cfg.Fallback)
 	e.boot = e.buildUps(cfg.DefaultNameservers)
@@ -317,6 +317,18 @@ func (e *Engine) HostsAnswer(q []byte) []byte {
 	if !ok {
 		return nil
 	}
+	return e.hostsAnswerParsed(q, qq)
+}
+
+// HostsAnswerQuestion 复用调用方已经解析好的 question，避免重复解析查询报文。
+func (e *Engine) HostsAnswerQuestion(q []byte, qq Question) []byte {
+	return e.hostsAnswerParsed(q, qq)
+}
+
+func (e *Engine) hostsAnswerParsed(q []byte, qq Question) []byte {
+	if len(e.hosts) == 0 {
+		return nil
+	}
 	ips, ok := e.hosts[qq.Name]
 	if !ok {
 		return nil
@@ -331,74 +343,75 @@ func (e *Engine) Resolve(ctx context.Context, q []byte, dst netip.AddrPort) ([]b
 	if len(q) < 12 {
 		return nil, SourceFail
 	}
-	key := CacheKey(q)
+	qq, qok := ParseQuestion(q)
 	// hosts 优先于缓存与 fake-ip：用户显式写的静态映射必须压过一切。
 	// （TUN 侧 answerDNS 也调了 HostsAnswer，这里再查一次是为了让 /dns/query 面板
 	//   看到和真实解析一样的结果，两处都不产生上游流量。）
-	if resp := e.HostsAnswer(q); resp != nil {
-		return resp, SourceHosts
-	}
-	if key == "" {
-		resp, src := e.resolveReal(ctx, q, dst)
-		if resp == nil {
-			return nil, SourceFail
+	if qok {
+		if resp := e.hostsAnswerParsed(q, qq); resp != nil {
+			return resp, SourceHosts
 		}
-		return resp, src
-	}
+		key := cacheKey{name: qq.Name, qtype: qq.QType, qclass: qq.QClass}
 
-	cached, wait, leader := e.cache.begin(key)
-	if cached != nil {
-		atomic.AddInt64(&e.cacheHit, 1)
-		return WithTxID(cached, q), SourceCache
-	}
-	if !leader {
-		select {
-		case <-wait:
-		case <-ctx.Done():
-			return nil, SourceFail
+		cached, wait, leader := e.cache.begin(key)
+		if cached != nil {
+			atomic.AddInt64(&e.cacheHit, 1)
+			return WithTxID(cached, q), SourceCache
 		}
-		// 被唤醒后必须重新查表：广播用 close 通知（一个 channel 只有一个值，
-		// N 个等待者只有 1 个拿得到），结果统一落在缓存里。
-		// leader 失败（resp=nil，没落表）时这里会有人接棒重跑，
-		// 不会出现"leader 白干、其他全部 SERVFAIL"。
-		for round := 0; round < 2; round++ {
-			cached, wait, leader = e.cache.begin(key)
-			if cached != nil {
-				atomic.AddInt64(&e.cacheHit, 1)
-				return WithTxID(cached, q), SourceCache
-			}
-			if leader {
-				break
-			}
+		if !leader {
 			select {
 			case <-wait:
 			case <-ctx.Done():
 				return nil, SourceFail
 			}
+			// 被唤醒后必须重新查表：广播用 close 通知（一个 channel 只有一个值，
+			// N 个等待者只有 1 个拿得到），结果统一落在缓存里。
+			// leader 失败（resp=nil，没落表）时这里会有人接棒重跑，
+			// 不会出现"leader 白干、其他全部 SERVFAIL"。
+			for round := 0; round < 2; round++ {
+				cached, wait, leader = e.cache.begin(key)
+				if cached != nil {
+					atomic.AddInt64(&e.cacheHit, 1)
+					return WithTxID(cached, q), SourceCache
+				}
+				if leader {
+					break
+				}
+				select {
+				case <-wait:
+				case <-ctx.Done():
+					return nil, SourceFail
+				}
+			}
+			if !leader {
+				return nil, SourceFail
+			}
+			// 失败负缓存：刚刚彻底失败的域名，短时间内直接给出失败，避免每个重试都等满超时。
+			if e.inFailCooldown(key) {
+				e.cache.finish(key, nil, 0)
+				atomic.AddInt64(&e.fails, 1)
+				return nil, SourceFail
+			}
 		}
-		if !leader {
-			return nil, SourceFail
-		}
-		// 失败负缓存：刚刚彻底失败的域名，短时间内直接给出失败，避免每个重试都等满超时。
-		if e.inFailCooldown(key) {
-			e.cache.finish(key, nil, 0)
+
+		resp, src := e.resolveReal(ctx, q, dst, qq, true)
+		e.cache.finish(key, resp, e.ttl(resp))
+		if resp == nil {
+			e.markFailCooldown(key, 2*time.Second)
 			atomic.AddInt64(&e.fails, 1)
 			return nil, SourceFail
 		}
+		e.clearFailCooldown(key)
+		return resp, src
 	}
-
-	resp, src := e.resolveReal(ctx, q, dst)
-	e.cache.finish(key, resp, e.ttl(resp))
+	resp, src := e.resolveReal(ctx, q, dst, qq, false)
 	if resp == nil {
-		e.markFailCooldown(key, 2*time.Second)
-		atomic.AddInt64(&e.fails, 1)
 		return nil, SourceFail
 	}
-	e.clearFailCooldown(key)
 	return resp, src
 }
 
-func (e *Engine) inFailCooldown(key string) bool {
+func (e *Engine) inFailCooldown(key cacheKey) bool {
 	e.failMu.Lock()
 	defer e.failMu.Unlock()
 	until, ok := e.failUntil[key]
@@ -412,7 +425,7 @@ func (e *Engine) inFailCooldown(key string) bool {
 	return true
 }
 
-func (e *Engine) markFailCooldown(key string, d time.Duration) {
+func (e *Engine) markFailCooldown(key cacheKey, d time.Duration) {
 	e.failMu.Lock()
 	// 简单限容，避免异常域名把 map 撑大
 	if len(e.failUntil) > 4096 {
@@ -427,7 +440,7 @@ func (e *Engine) markFailCooldown(key string, d time.Duration) {
 	e.failMu.Unlock()
 }
 
-func (e *Engine) clearFailCooldown(key string) {
+func (e *Engine) clearFailCooldown(key cacheKey) {
 	e.failMu.Lock()
 	delete(e.failUntil, key)
 	e.failMu.Unlock()
@@ -475,30 +488,30 @@ func (e *Engine) ttl(resp []byte) time.Duration {
 }
 
 // resolveReal 是真正的解析路径：policy → 主上游竞速 → 失败/被污染时用 fallback。
-func (e *Engine) resolveReal(ctx context.Context, q []byte, dst netip.AddrPort) ([]byte, Source) {
+func (e *Engine) resolveReal(ctx context.Context, q []byte, dst netip.AddrPort, qq Question, qok bool) ([]byte, Source) {
 	ctx, cancel := context.WithTimeout(ctx, e.budget())
 	defer cancel()
 
 	ups := e.prim
-	if r := e.matchPolicy(q); r != nil {
+	if r := e.matchPolicyQuestion(qq, qok); r != nil {
 		ups = r.ups
 	}
 
 	resp, src := e.race(ctx, q, dst, ups)
 	if resp != nil && len(e.fb) > 0 {
-		if e.polluted(q, resp) {
+		if e.pollutedQuestion(qq, qok, resp) {
 			fb, _ := e.race(ctx, q, dst, e.fb)
 			if fb != nil {
 				atomic.AddInt64(&e.fbUsed, 1)
 				// 这一行是排查"fallback 到底有没有在干活"的唯一凭据：
 				// 命中污染时用户看到的是 fallback 的答案，主上游的答案被丢弃，
 				// 只有日志能证明这条链路真的走过 DoT/DoH。
-				e.logf("[DNS] %s 判为污染（%v），改用 fallback", questionName(q), responseIPs(resp))
+				e.logf("[DNS] %s 判为污染（%v），改用 fallback", qq.Name, responseIPs(resp))
 				return fb, SourceFallback
 			}
 			// fallback 不可用时保留主上游答案（比 SERVFAIL 强），但必须留痕，
 			// 否则用户会以为 fallback-filter 生效了。
-			e.logf("[DNS] %s 判为污染但 fallback 不可用，暂用主上游答案", questionName(q))
+			e.logf("[DNS] %s 判为污染但 fallback 不可用，暂用主上游答案", qq.Name)
 		}
 		if src == SourceUpstream {
 			atomic.AddInt64(&e.upOK, 1)
@@ -521,11 +534,11 @@ func (e *Engine) resolveReal(ctx context.Context, q []byte, dst netip.AddrPort) 
 	}
 	if e.cfg.DirectFallback {
 		if d := e.direct(ctx, q, dst); d != nil {
-			e.logf("[DNS] %s 上游全部失败，走直连兜底", questionName(q))
+			e.logf("[DNS] %s 上游全部失败，走直连兜底", qq.Name)
 			return d, SourceDirect
 		}
 	}
-	e.logFailThrottled(questionName(q), len(e.fb) > 0 || e.cfg.DirectFallback)
+	e.logFailThrottled(qq.Name, len(e.fb) > 0 || e.cfg.DirectFallback)
 	return nil, SourceFail
 }
 
@@ -540,11 +553,10 @@ func questionName(q []byte) string {
 // responseIPs 取应答里的 IP 列表（日志用）。
 func responseIPs(resp []byte) []string {
 	var out []string
-	for _, a := range Answers(resp) {
-		if a.IP.IsValid() {
-			out = append(out, a.IP.String())
-		}
-	}
+	forEachAnswerIP(resp, func(ip netip.Addr) bool {
+		out = append(out, ip.Unmap().String())
+		return false
+	})
 	return out
 }
 
@@ -566,7 +578,11 @@ func (e *Engine) matchPolicy(q []byte) *policyRule {
 		return nil
 	}
 	qq, ok := ParseQuestion(q)
-	if !ok {
+	return e.matchPolicyQuestion(qq, ok)
+}
+
+func (e *Engine) matchPolicyQuestion(qq Question, qok bool) *policyRule {
+	if len(e.policy) == 0 || !qok {
 		return nil
 	}
 	// cfg.Policy 已按 pattern 长度排序，所以这里按序命中即为最具体的那条。
@@ -641,12 +657,16 @@ func (e *Engine) race(ctx context.Context, q []byte, dst netip.AddrPort, ups []*
 //     国内 DNS 对境外域名经常给出"能连上但内容是错的"的国内 IP，这正是要绕过的东西；
 //   - 没有 IP（NXDOMAIN / 空应答）不判污染：那是真实答案，换 fallback 只会更慢。
 func (e *Engine) polluted(q []byte, resp []byte) bool {
+	qq, ok := ParseQuestion(q)
+	return e.pollutedQuestion(qq, ok, resp)
+}
+
+func (e *Engine) pollutedQuestion(qq Question, qok bool, resp []byte) bool {
 	ff := e.cfg.FallbackFilter
 	if !ff.GeoIP && len(ff.IPCIDR) == 0 && len(ff.Domain) == 0 {
 		return false
 	}
-	qq, ok := ParseQuestion(q)
-	if !ok {
+	if !qok {
 		return false
 	}
 	for _, pat := range ff.Domain {
@@ -654,34 +674,29 @@ func (e *Engine) polluted(q []byte, resp []byte) bool {
 			return true
 		}
 	}
-	var ips []netip.Addr
-	for _, a := range Answers(resp) {
-		if a.IP.IsValid() {
-			ips = append(ips, a.IP)
-		}
-	}
-	if len(ips) == 0 {
-		return false
-	}
-	for _, p := range ff.IPCIDR {
-		for _, ip := range ips {
-			if p.Contains(ip.Unmap()) {
-				return true
-			}
-		}
-	}
+	code := ""
 	if ff.GeoIP {
-		code := ff.GeoIPCode
+		code = ff.GeoIPCode
 		if code == "" {
 			code = "CN"
 		}
-		for _, ip := range ips {
-			if e.inCountry(code, ip) {
+	}
+	polluted := false
+	forEachAnswerIP(resp, func(ip netip.Addr) bool {
+		ip = ip.Unmap()
+		for _, p := range ff.IPCIDR {
+			if p.Contains(ip) {
+				polluted = true
 				return true
 			}
 		}
-	}
-	return false
+		if ff.GeoIP && e.inCountry(code, ip) {
+			polluted = true
+			return true
+		}
+		return false
+	})
+	return polluted
 }
 
 // geoCache 是按国家缓存的前缀表，带数据代次：geoip.dat 热重载后 gen 变化即重建。

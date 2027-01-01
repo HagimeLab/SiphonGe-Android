@@ -1,7 +1,6 @@
 package dnsx
 
 import (
-	"sort"
 	"sync"
 	"time"
 )
@@ -12,6 +11,12 @@ import (
 // 只合并不缓存，热点域名的每一次查询都要等一轮上游。实测量级（TUN 首轮）：
 // 1400 查询/秒、8000+ 会话、1.9GB 内存，就是"既不缓存也不合并"的直接后果。
 
+// cacheKey 用结构体做键，避免每条查询拼接 name|type|class 字符串。
+type cacheKey struct {
+	name          string
+	qtype, qclass uint16
+}
+
 type cacheEntry struct {
 	resp []byte
 	exp  time.Time
@@ -19,8 +24,8 @@ type cacheEntry struct {
 
 type dnsCache struct {
 	mu       sync.Mutex
-	m        map[string]cacheEntry
-	inflight map[string]chan []byte
+	m        map[cacheKey]cacheEntry
+	inflight map[cacheKey]chan []byte
 	max      int
 }
 
@@ -29,14 +34,14 @@ func newCache(max int) *dnsCache {
 		max = 4096
 	}
 	return &dnsCache{
-		m:        make(map[string]cacheEntry, 256),
-		inflight: make(map[string]chan []byte, 32),
+		m:        make(map[cacheKey]cacheEntry, 256),
+		inflight: make(map[cacheKey]chan []byte, 32),
 		max:      max,
 	}
 }
 
 // begin 返回（命中 / 等待 chan / 是否 leader）。
-func (c *dnsCache) begin(key string) (cached []byte, wait chan []byte, leader bool) {
+func (c *dnsCache) begin(key cacheKey) (cached []byte, wait chan []byte, leader bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if e, ok := c.m[key]; ok {
@@ -57,7 +62,7 @@ func (c *dnsCache) begin(key string) (cached []byte, wait chan []byte, leader bo
 // 结果本身从缓存里取——一个 channel 只有一个值，N 个等待者只有 1 个能拿到，
 // 用 send 会被测试直接抓出来。resp 为 nil 表示失败：等待者会有人接棒重跑，
 // 同时这里必须把 inflight 摘掉，否则这个 key 永远卡在"有人在做"上。
-func (c *dnsCache) finish(key string, resp []byte, ttl time.Duration) {
+func (c *dnsCache) finish(key cacheKey, resp []byte, ttl time.Duration) {
 	c.mu.Lock()
 	ch, ok := c.inflight[key]
 	if ok {
@@ -87,21 +92,17 @@ func (c *dnsCache) evictLocked() {
 	if len(c.m) < c.max {
 		return
 	}
-	type kv struct {
-		k   string
-		exp time.Time
-	}
-	list := make([]kv, 0, len(c.m))
-	for k, e := range c.m {
-		list = append(list, kv{k, e.exp})
-	}
-	sort.Slice(list, func(i, j int) bool { return list[i].exp.Before(list[j].exp) })
-	n := len(list) / 8
+	// 仍满则按 map 遍历顺序丢 1/8：不分配切片、不排序；DNS 缓存本就允许近似淘汰。
+	n := len(c.m) / 8
 	if n < 1 {
 		n = 1
 	}
-	for _, it := range list[:n] {
-		delete(c.m, it.k)
+	for k := range c.m {
+		delete(c.m, k)
+		n--
+		if n == 0 {
+			return
+		}
 	}
 }
 
@@ -117,6 +118,6 @@ func (c *dnsCache) Flush() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	n := len(c.m)
-	c.m = make(map[string]cacheEntry, 256)
+	c.m = make(map[cacheKey]cacheEntry, 256)
 	return n
 }

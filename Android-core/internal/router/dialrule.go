@@ -26,7 +26,8 @@ func (r *Router) DialByRules(ctx context.Context, network, addr string) (net.Con
 	port, _ := strconv.Atoi(portStr)
 	c := &rule.Ctx{Network: network, Host: host, DstPort: uint16(port), Inbound: "DNS"}
 	if ip, err := netip.ParseAddr(host); err == nil {
-		fillDst(c, ip)
+		var dstBuf [16]byte
+		fillDst(c, &dstBuf, ip)
 		c.Host = ""
 	}
 	ls, _ := r.Decide(c)

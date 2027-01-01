@@ -180,8 +180,8 @@ func NewVMess(p config.Proxy) (*VMess, error) {
 	return v, nil
 }
 
-func (v *VMess) Tag() string  { return v.tag }
-func (v *VMess) Kind() string { return "vmess" }
+func (v *VMess) Tag() string        { return v.tag }
+func (v *VMess) Kind() string       { return "vmess" }
 func (v *VMess) ServerAddr() string { return v.server }
 func (v *VMess) Close() error {
 	if v.mux != nil {
@@ -740,47 +740,65 @@ func (c *vmessConn) Close() error { return c.Conn.Close() }
 
 // readFrame 读**恰好一帧**（包模式用）。流模式的 Read 会把一帧拆给多次调用，
 // UDP 必须按帧边界交付，否则一个包会被拆成两半发不出去。
+// 新实现直接借池化缓冲，读循环用完归还；readFrame 保留为拷贝语义的兼容包装。
 func (c *vmessConn) readFrame() ([]byte, error) {
+	plain, bp, err := c.readFrameBuf()
+	if err != nil {
+		return nil, err
+	}
+	if bp == nil {
+		return plain, nil
+	}
+	defer putUDPRecvBuf(bp)
+	out := make([]byte, len(plain))
+	copy(out, plain)
+	return out, nil
+}
+
+func (c *vmessConn) readFrameBuf() ([]byte, *[]byte, error) {
 	c.rmu.Lock()
 	defer c.rmu.Unlock()
 
 	if !c.hdrDone {
 		if err := c.readResponseHeader(c.respV); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		c.hdrDone = true
 	}
 	var hdr [2]byte
 	if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	n := int(binary.BigEndian.Uint16(hdr[:]))
 	if c.sec == 5 {
 		if n == 0 {
-			return nil, nil
+			return nil, nil, nil
 		}
-		chunk := make([]byte, n)
+		chunk, bp := getUDPRecvBuf(n)
 		if _, err := io.ReadFull(c.Conn, chunk); err != nil {
-			return nil, err
+			putUDPRecvBuf(bp)
+			return nil, nil, err
 		}
-		return chunk, nil
+		return chunk, bp, nil
 	}
 	if n <= 16 {
-		return nil, io.EOF // 空块 = 服务端收尾
+		return nil, nil, io.EOF // 空块 = 服务端收尾
 	}
 	aead, err := c.readAEAD()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	ct := make([]byte, n)
+	ct, bp := getUDPRecvBuf(n)
 	if _, err := io.ReadFull(c.Conn, ct); err != nil {
-		return nil, err
+		putUDPRecvBuf(bp)
+		return nil, nil, err
 	}
 	nonce := c.chunkNonce(c.respIV[:], c.readCnt)
 	c.readCnt++
 	plain, err := aead.Open(ct[:0], nonce, ct, nil)
 	if err != nil {
-		return nil, fmt.Errorf("%s: 响应帧解密失败: %w", c.tag, err)
+		putUDPRecvBuf(bp)
+		return nil, nil, fmt.Errorf("%s: 响应帧解密失败: %w", c.tag, err)
 	}
-	return plain, nil
+	return plain, bp, nil
 }

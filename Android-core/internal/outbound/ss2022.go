@@ -427,6 +427,9 @@ type ss2022UDP struct {
 	rMu   sync.Mutex
 	rSid  uint64
 	rAEAD cipher.AEAD
+
+	// 目标地址头缓存（string → 编码好的地址头）。
+	addrCache addrHeaderCache
 }
 
 func newSS2022UDP(m *ss2022, pkt ssServerPacket) (*ss2022UDP, error) {
@@ -459,14 +462,10 @@ func newSS2022UDP(m *ss2022, pkt ssServerPacket) (*ss2022UDP, error) {
 	return u, nil
 }
 
-func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
-	hdr, err := addrHeader(addr)
-	if err != nil {
-		return err
-	}
+func (u *ss2022UDP) writeWithHeader(p, hdr []byte, dnsPort bool) error {
 	pad := 0
 	// DNS 走 UDP 时填充到随机长度，避免按包长做流量特征。
-	if strings.HasSuffix(addr, ":53") && len(p) < ss2022MaxPadding {
+	if dnsPort && len(p) < ss2022MaxPadding {
 		if n, err := rand.Int(rand.Reader, big.NewInt(int64(ss2022MaxPadding-len(p))+1)); err == nil {
 			pad = int(n.Int64())
 		}
@@ -478,22 +477,33 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 	sid := u.sessID
 	u.sessMu.Unlock()
 
-	plain := make([]byte, 0, 16+1+8+2+pad+len(hdr)+len(p))
+	pb := ssUDPPlainPool.Get().(*[]byte)
+	plain := (*pb)[:0]
 	if u.m.udpX {
-		// 24 字节 nonce 前缀直接写进目标缓冲，Seal 往后接，省掉中间的 sealed 切片。
-		out := make([]byte, ss2022UDPNonce24, ss2022UDPNonce24+cap(plain)+u.udpAEAD.Overhead())
-		if _, err := io.ReadFull(rand.Reader, out); err != nil {
-			return err
-		}
 		plain = binary.BigEndian.AppendUint64(plain, sid)
 		plain = binary.BigEndian.AppendUint64(plain, pid)
 		plain = append(plain, 0) // HeaderTypeClient
 		plain = binary.BigEndian.AppendUint64(plain, ss2022Now())
 		plain = binary.BigEndian.AppendUint16(plain, uint16(pad))
-		plain = append(plain, make([]byte, pad)...)
+		if pad > 0 {
+			plain = append(plain, zeroHead[:pad]...)
+		}
 		plain = append(plain, hdr...)
 		plain = append(plain, p...)
+		*pb = plain
+
+		ob := ssUDPOutPool.Get().(*[]byte)
+		out := (*ob)[:0]
+		out = append(out, zeroHead[:ss2022UDPNonce24]...)
+		if _, err := io.ReadFull(rand.Reader, out[:ss2022UDPNonce24]); err != nil {
+			ssUDPPlainPool.Put(pb)
+			ssUDPOutPool.Put(ob)
+			return err
+		}
 		out = u.udpAEAD.Seal(out, out[:ss2022UDPNonce24], plain, nil)
+		ssUDPPlainPool.Put(pb)
+		*ob = out
+		defer ssUDPOutPool.Put(ob)
 		return u.pkt.send(out)
 	}
 
@@ -511,14 +521,38 @@ func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
 	plain = append(plain, 0) // HeaderTypeClient
 	plain = binary.BigEndian.AppendUint64(plain, ss2022Now())
 	plain = binary.BigEndian.AppendUint16(plain, uint16(pad))
-	plain = append(plain, make([]byte, pad)...)
+	if pad > 0 {
+		plain = append(plain, zeroHead[:pad]...)
+	}
 	plain = append(plain, hdr...)
 	plain = append(plain, p...)
-	// 已加密的 16 字节头放进目标缓冲，密文直接接在它后面。
-	out := make([]byte, ss2022UDPHead16, ss2022UDPHead16+cap(plain)+u.wAEAD.Overhead())
-	copy(out, head[:])
+	*pb = plain
+
+	ob := ssUDPOutPool.Get().(*[]byte)
+	out := (*ob)[:0]
+	out = append(out, head[:]...)
 	out = u.wAEAD.Seal(out, nonce[:], plain, nil)
+	ssUDPPlainPool.Put(pb)
+	*ob = out
+	defer ssUDPOutPool.Put(ob)
 	return u.pkt.send(out)
+}
+
+func (u *ss2022UDP) WriteTo(p []byte, addr string) error {
+	hdr, err := u.addrCache.get(addr, appendAddrHeader)
+	if err != nil {
+		return err
+	}
+	return u.writeWithHeader(p, hdr, strings.HasSuffix(addr, ":53"))
+}
+
+func (u *ss2022UDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() {
+		return fmt.Errorf("ss2022: 目标地址无效 %v", ap)
+	}
+	var hbuf [19]byte
+	hdr := appendSocksAddrPort(hbuf[:0], ap)
+	return u.writeWithHeader(p, hdr, ap.Port() == 53)
 }
 
 func (u *ss2022UDP) ReadFrom(p []byte) (int, string, error) {
@@ -526,77 +560,113 @@ func (u *ss2022UDP) ReadFrom(p []byte) (int, string, error) {
 	if err != nil {
 		return 0, "", err
 	}
-	payload, addr, err := u.open(u.rbuf[:n])
+	payload, ap, host, port, err := u.openPacket(u.rbuf[:n])
 	if err != nil {
 		return 0, "", err
 	}
-	return copy(p, payload), addr, nil
+	if ap.IsValid() {
+		return copy(p, payload), ap.String(), nil
+	}
+	return copy(p, payload), net.JoinHostPort(host, strconv.Itoa(int(port))), nil
+}
+
+func (u *ss2022UDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	n, err := u.pkt.recv(u.rbuf)
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	payload, ap, _, _, err := u.openPacket(u.rbuf[:n])
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	return copy(p, payload), ap, nil
+}
+
+// openPacket 原地解密并解析回包，返回载荷与来源地址（IP 时 ap 有效）。
+func (u *ss2022UDP) openPacket(datagram []byte) (payload []byte, ap netip.AddrPort, host string, port uint16, err error) {
+	var plain []byte
+	var off int
+	if u.m.udpX {
+		if len(datagram) < ss2022UDPNonce24+32 {
+			return nil, netip.AddrPort{}, "", 0, errors.New("ss2022: UDP 包过短")
+		}
+		ct := datagram[ss2022UDPNonce24:]
+		plain, err = u.udpAEAD.Open(ct[:0], datagram[:ss2022UDPNonce24], ct, nil)
+		if err != nil {
+			return nil, netip.AddrPort{}, "", 0, fmt.Errorf("ss2022: UDP 解密失败: %w", err)
+		}
+		off = 16
+	} else {
+		if len(datagram) < ss2022UDPHead16+17 {
+			return nil, netip.AddrPort{}, "", 0, errors.New("ss2022: UDP 包过短")
+		}
+		var head [ss2022UDPHead16]byte
+		u.wBlock.Decrypt(head[:], datagram[:ss2022UDPHead16])
+		sid := binary.BigEndian.Uint64(head[0:8])
+
+		u.rMu.Lock()
+		if u.rAEAD == nil || u.rSid != sid {
+			var keySalt [8]byte
+			binary.BigEndian.PutUint64(keySalt[:], sid)
+			aead, aerr := u.m.newAEAD(u.m.sessionKey(u.m.lastPSK(), keySalt[:]))
+			if aerr != nil {
+				u.rMu.Unlock()
+				return nil, netip.AddrPort{}, "", 0, aerr
+			}
+			u.rSid, u.rAEAD = sid, aead
+		}
+		aead := u.rAEAD
+		u.rMu.Unlock()
+
+		ct := datagram[ss2022UDPHead16:]
+		plain, err = aead.Open(ct[:0], head[4:16], ct, nil)
+		if err != nil {
+			return nil, netip.AddrPort{}, "", 0, fmt.Errorf("ss2022: UDP 解密失败: %w", err)
+		}
+		off = 0
+	}
+	payload, ap, host, port, err = ss2022ParseUDP(plain, off, u.sessID)
+	return payload, ap, host, port, err
 }
 
 func (u *ss2022UDP) open(datagram []byte) ([]byte, string, error) {
-	if u.m.udpX {
-		if len(datagram) < ss2022UDPNonce24+32 {
-			return nil, "", errors.New("ss2022: UDP 包过短")
-		}
-		plain, err := u.udpAEAD.Open(nil, datagram[:ss2022UDPNonce24], datagram[ss2022UDPNonce24:], nil)
-		if err != nil {
-			return nil, "", fmt.Errorf("ss2022: UDP 解密失败: %w", err)
-		}
-		return ss2022ParseUDP(plain, 16, u.sessID)
-	}
-
-	if len(datagram) < ss2022UDPHead16+17 {
-		return nil, "", errors.New("ss2022: UDP 包过短")
-	}
-	var head [ss2022UDPHead16]byte
-	u.wBlock.Decrypt(head[:], datagram[:ss2022UDPHead16])
-	sid := binary.BigEndian.Uint64(head[0:8])
-
-	u.rMu.Lock()
-	if u.rAEAD == nil || u.rSid != sid {
-		var keySalt [8]byte
-		binary.BigEndian.PutUint64(keySalt[:], sid)
-		aead, err := u.m.newAEAD(u.m.sessionKey(u.m.lastPSK(), keySalt[:]))
-		if err != nil {
-			u.rMu.Unlock()
-			return nil, "", err
-		}
-		u.rSid, u.rAEAD = sid, aead
-	}
-	aead := u.rAEAD
-	u.rMu.Unlock()
-
-	plain, err := aead.Open(nil, head[4:16], datagram[ss2022UDPHead16:], nil)
+	payload, ap, host, port, err := u.openPacket(datagram)
 	if err != nil {
-		return nil, "", fmt.Errorf("ss2022: UDP 解密失败: %w", err)
+		return nil, "", err
 	}
-	return ss2022ParseUDP(plain, 0, u.sessID)
+	if ap.IsValid() {
+		return payload, ap.String(), nil
+	}
+	return payload, net.JoinHostPort(host, strconv.Itoa(int(port))), nil
 }
 
 // ss2022ParseUDP 解析服务端回包的明文部分。chacha 的明文自带服务端 sessionId +
 // packetId（off=16），AES 的这两项在已剥掉的 16 字节头里（off=0）。
 // wantSid 是本端 sessionId，回包必须原样回显，否则说明是别的会话（或异常）的包。
-func ss2022ParseUDP(plain []byte, off int, wantSid uint64) ([]byte, string, error) {
+func ss2022ParseUDP(plain []byte, off int, wantSid uint64) (payload []byte, ap netip.AddrPort, host string, port uint16, err error) {
 	need := off + 1 + 8 + 8 + 2 // (sid/pid) + type + ts + clientSessionId + padLen
 	if len(plain) < need {
-		return nil, "", errors.New("ss2022: UDP 明文过短")
+		return nil, netip.AddrPort{}, "", 0, errors.New("ss2022: UDP 明文过短")
 	}
 	if plain[off] != 1 {
-		return nil, "", fmt.Errorf("ss2022: UDP 头类型异常 %d", plain[off])
+		return nil, netip.AddrPort{}, "", 0, fmt.Errorf("ss2022: UDP 头类型异常 %d", plain[off])
 	}
 	if err := ss2022CheckTime(binary.BigEndian.Uint64(plain[off+1 : off+9])); err != nil {
-		return nil, "", err
+		return nil, netip.AddrPort{}, "", 0, err
 	}
 	if got := binary.BigEndian.Uint64(plain[off+9 : off+17]); got != wantSid {
-		return nil, "", fmt.Errorf("ss2022: UDP 回包 clientSessionId 不匹配 (got %x, want %x)", got, wantSid)
+		return nil, netip.AddrPort{}, "", 0, fmt.Errorf("ss2022: UDP 回包 clientSessionId 不匹配 (got %x, want %x)", got, wantSid)
 	}
 	pad := int(binary.BigEndian.Uint16(plain[off+17 : off+19]))
-	off = need + pad
-	addr, n, err := parseAddrHeader(plain[off:])
-	if err != nil {
-		return nil, "", err
+	start := need + pad
+	if start > len(plain) {
+		return nil, netip.AddrPort{}, "", 0, errors.New("ss2022: UDP 地址头截断")
 	}
-	return plain[off+n:], addr, nil
+	ap, host, port, n, ok := parseSocksAddrBytes(plain[start:])
+	if !ok {
+		return nil, netip.AddrPort{}, "", 0, errors.New("ss2022: 地址头非法")
+	}
+	return plain[start+n:], ap, host, port, nil
 }
 
 func (u *ss2022UDP) SetReadDeadline(t time.Time) error { return u.pkt.setReadDeadline(t) }

@@ -77,12 +77,28 @@ func normalizeHost(host string) string {
 		// 只有"恰好一个冒号"才当端口处理，裸 IPv6（多个冒号）不能切
 		h = h[:i]
 	}
-	h = strings.TrimSuffix(strings.ToLower(h), ".")
+	if !isLowerASCII(h) {
+		h = strings.ToLower(h)
+	}
+	h = strings.TrimSuffix(h, ".")
 	if h == "" {
 		return ""
 	}
-	if net.ParseIP(h) != nil {
-		return ""
+	// 只有看起来像 IP 字面量时才走 ParseIP：热路径上绝大多数是普通域名，
+	// 每次调 net.ParseIP 做完整解析是纯浪费。
+	if strings.IndexByte(h, ':') >= 0 || (h[0] >= '0' && h[0] <= '9') {
+		if net.ParseIP(h) != nil {
+			return ""
+		}
 	}
 	return h
+}
+
+func isLowerASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			return false
+		}
+	}
+	return true
 }

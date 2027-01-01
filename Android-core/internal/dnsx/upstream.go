@@ -150,6 +150,7 @@ func ParseSpec(raw string) (Spec, error) {
 type upstream struct {
 	spec  Spec
 	addrs []netip.Addr
+	udpUA *net.UDPAddr
 	mu    sync.Mutex
 	rr    int
 	pool  chan net.Conn
@@ -214,6 +215,27 @@ func dialUpstream(ctx context.Context, d *Deps, network, addr string) (net.Conn,
 	return nd.DialContext(ctx, network, addr)
 }
 
+var dnsUDPBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 4096)
+	return &b
+}}
+
+var dnsFramePool = sync.Pool{New: func() any {
+	b := make([]byte, 2+4096)
+	return &b
+}}
+
+func (u *upstream) udpAddr() *net.UDPAddr {
+	u.mu.Lock()
+	ua := u.udpUA
+	if ua == nil {
+		ua = net.UDPAddrFromAddrPort(netip.AddrPortFrom(u.addrs[0], uint16(u.spec.Port)))
+		u.udpUA = ua
+	}
+	u.mu.Unlock()
+	return ua
+}
+
 func (u *upstream) exchangeUDP(ctx context.Context, q []byte, d *Deps) []byte {
 	c, err := netx.ListenUDP()
 	if err != nil {
@@ -230,37 +252,42 @@ func (u *upstream) exchangeUDP(ctx context.Context, q []byte, d *Deps) []byte {
 	// 就把 deadline 拨到现在，让读立刻返回。
 	stop := cancelOnDone(ctx, c)
 	defer stop()
-	ua := &net.UDPAddr{IP: net.IP(u.addrs[0].AsSlice()), Port: u.spec.Port}
+	ua := u.udpAddr()
 	if _, err := c.WriteToUDP(q, ua); err != nil {
 		if ctx.Err() == nil {
 			u.logFailThrottled("[DNS] udp 发往 %s 失败: %v", ua.String(), err)
 		}
 		return nil
 	}
-	buf := make([]byte, 4096)
+	bp := dnsUDPBufPool.Get().(*[]byte)
+	buf := *bp
 	n, _, err := c.ReadFromUDP(buf)
-	if err != nil || n < 12 {
-		// 竞速场景：另一条上游先答出来后会 cancel 本查询，cancelOnDone 顺势把 deadline
-		// 拨到现在，使 ReadFromUDP 返回 i/o timeout。这是「正常落败」不是上游故障，
-		// 静默丢弃，绝不能当成超时打日志（旧实现因此每个查询都刷一条假超时）。
-		if ctx.Err() != nil {
-			return nil
-		}
-		// 不少校园网/公共 Wi-Fi 会丢弃发往外部 53 端口的 UDP，但 TCP 53 仍放行。
-		// UDP 超时后在同一上游上短促重试一次 TCP（DoT/DoH 不走这里），成功则正常返回，
-		// 不输出失败日志；只有 UDP 与 TCP 都不可用才记一条限频错误。
-		if err != nil {
-			fbCtx, cancel := context.WithTimeout(ctx, udpTCPFallbackTimeout)
-			resp := u.exchangeStream(fbCtx, q, false, d)
-			cancel()
-			if resp != nil {
-				return resp
-			}
-		}
-		u.logFailThrottled("[DNS] udp 等待 %s 应答失败(n=%d): %v", ua.String(), n, err)
+	if err == nil && n >= 12 {
+		out := make([]byte, n)
+		copy(out, buf[:n])
+		dnsUDPBufPool.Put(bp)
+		return out
+	}
+	dnsUDPBufPool.Put(bp)
+	// 竞速场景：另一条上游先答出来后会 cancel 本查询，cancelOnDone 顺势把 deadline
+	// 拨到现在，使 ReadFromUDP 返回 i/o timeout。这是「正常落败」不是上游故障，
+	// 静默丢弃，绝不能当成超时打日志（旧实现因此每个查询都刷一条假超时）。
+	if ctx.Err() != nil {
 		return nil
 	}
-	return append([]byte(nil), buf[:n]...)
+	// 不少校园网/公共 Wi-Fi 会丢弃发往外部 53 端口的 UDP，但 TCP 53 仍放行。
+	// UDP 超时后在同一上游上短促重试一次 TCP（DoT/DoH 不走这里），成功则正常返回，
+	// 不输出失败日志；只有 UDP 与 TCP 都不可用才记一条限频错误。
+	if err != nil {
+		fbCtx, cancel := context.WithTimeout(ctx, udpTCPFallbackTimeout)
+		resp := u.exchangeStream(fbCtx, q, false, d)
+		cancel()
+		if resp != nil {
+			return resp
+		}
+	}
+	u.logFailThrottled("[DNS] udp 等待 %s 应答失败(n=%d): %v", ua.String(), n, err)
+	return nil
 }
 
 // logFailThrottled 同一上游 30 秒内最多打印一条失败日志。
@@ -303,10 +330,13 @@ func (u *upstream) exchangeStream(ctx context.Context, q []byte, withTLS bool, d
 	_ = conn.SetDeadline(deadline)
 	stop := cancelOnDone(ctx, conn)
 	defer stop()
-	frame := make([]byte, 2+len(q))
+	fp := dnsFramePool.Get().(*[]byte)
+	frame := (*fp)[:2+len(q)]
 	binary.BigEndian.PutUint16(frame[:2], uint16(len(q)))
 	copy(frame[2:], q)
-	if _, err := conn.Write(frame); err != nil {
+	_, err := conn.Write(frame)
+	dnsFramePool.Put(fp)
+	if err != nil {
 		return nil
 	}
 	var hdr [2]byte
@@ -455,15 +485,26 @@ func (u *upstream) exchangeTunnel(ctx context.Context, q []byte, dst netip.AddrP
 	if err := sess.SetReadDeadline(deadline); err != nil {
 		return nil
 	}
-	if err := sess.WriteTo(q, target.String()); err != nil {
+	if w, ok := sess.(interface {
+		WriteToAddrPort([]byte, netip.AddrPort) error
+	}); ok {
+		if err := w.WriteToAddrPort(q, target); err != nil {
+			return nil
+		}
+	} else if err := sess.WriteTo(q, target.String()); err != nil {
 		return nil
 	}
-	buf := make([]byte, 4096)
+	bp := dnsUDPBufPool.Get().(*[]byte)
+	buf := *bp
 	n, _, err := sess.ReadFrom(buf)
 	if err != nil || n < 12 {
+		dnsUDPBufPool.Put(bp)
 		return nil
 	}
-	return append([]byte(nil), buf[:n]...)
+	out := make([]byte, n)
+	copy(out, buf[:n])
+	dnsUDPBufPool.Put(bp)
+	return out
 }
 
 // Session 是"目标地址随包携带"的 UDP 通道，与 tun.UDPSession / outbound.UDPSession 同形。

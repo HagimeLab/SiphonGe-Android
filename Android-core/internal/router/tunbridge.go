@@ -109,15 +109,27 @@ func targetOf(dst netip.AddrPort, host string, byHost bool) string {
 	return dst.String()
 }
 
+// routeCtx 复用选路上下文与其 IP 字节缓冲，避免每条连接在堆上分配 Ctx 与 IP 切片。
+type routeCtx struct {
+	c      rule.Ctx
+	srcBuf [16]byte
+	dstBuf [16]byte
+}
+
+var routeCtxPool = sync.Pool{New: func() any { return new(routeCtx) }}
+
 // fillDst 把目的地址填进匹配上下文（4 字节 / 16 字节，规则引擎按长度区分 IPv4/IPv6）。
-func fillDst(c *rule.Ctx, a netip.Addr) {
+func fillDst(c *rule.Ctx, buf *[16]byte, a netip.Addr) {
 	ip := a.Unmap()
 	if ip.Is4() {
-		c.DstIP = ip.AsSlice()
+		b := ip.As4()
+		copy(buf[:4], b[:])
+		c.DstIP = buf[:4]
 		return
 	}
-	a16 := ip.As16()
-	c.DstIP = a16[:]
+	b := ip.As16()
+	copy(buf[:], b[:])
+	c.DstIP = buf[:]
 }
 
 // route 选路，并返回给面板看的决策。域名场景走两段：
@@ -127,17 +139,28 @@ func fillDst(c *rule.Ctx, a netip.Addr) {
 //	第二段：命中位置之前存在 GEOIP/IP-CIDR 这类规则，必须拿真 IP 才能判对，
 //	        解析一次（5 分钟缓存）后重新匹配。
 func (b *TUNBridge) route(src, dst netip.AddrPort, host, network string) (*outbound.Lease, *track.Decision) {
-	c := &rule.Ctx{Network: network, DstPort: dst.Port(), Host: host, Inbound: "TUN"}
+	rc := routeCtxPool.Get().(*routeCtx)
+	defer func() {
+		rc.c = rule.Ctx{}
+		rc.srcBuf = [16]byte{}
+		rc.dstBuf = [16]byte{}
+		routeCtxPool.Put(rc)
+	}()
+	c := &rc.c
+	*c = rule.Ctx{Network: network, DstPort: dst.Port(), Host: host, Inbound: "TUN"}
 	if src.IsValid() {
 		// TUN 侧拿到的是 app 真实的源端点，正好能反查出是哪个进程发的包，
 		// 让 PROCESS-NAME / PROCESS-PATH 在全局接管路径上生效。
 		c.SrcPort = src.Port()
-		if src.Addr().Is4() {
-			a := src.Addr().As4()
-			c.SrcIP = a[:]
+		ip := src.Addr().Unmap()
+		if ip.Is4() {
+			b := ip.As4()
+			copy(rc.srcBuf[:4], b[:])
+			c.SrcIP = rc.srcBuf[:4]
 		} else {
-			a := src.Addr().As16()
-			c.SrcIP = a[:]
+			b := ip.As16()
+			copy(rc.srcBuf[:], b[:])
+			c.SrcIP = rc.srcBuf[:]
 		}
 		// 平台若注入了完整四元组反查（Android getConnectionOwnerUid），优先用它；
 		// 否则退回按源端点的 LookupTCP/LookupUDP。查不到不影响后续分流。
@@ -146,7 +169,7 @@ func (b *TUNBridge) route(src, dst netip.AddrPort, host, network string) (*outbo
 		}
 	}
 	if host == "" {
-		fillDst(c, dst.Addr())
+		fillDst(c, &rc.dstBuf, dst.Addr())
 		return b.R.Decide(c)
 	}
 
@@ -157,7 +180,7 @@ func (b *TUNBridge) route(src, dst netip.AddrPort, host, network string) (*outbo
 	first.Release()
 
 	if real := b.resolve(host); real.IsValid() {
-		fillDst(c, real)
+		fillDst(c, &rc.dstBuf, real)
 	}
 	return b.R.Decide(c)
 }

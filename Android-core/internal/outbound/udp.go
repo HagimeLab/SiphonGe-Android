@@ -74,6 +74,14 @@ func (d *directUDP) WriteTo(p []byte, addr string) error {
 	return err
 }
 
+// WriteToAddrPort 是 TUN NAT 上行的可选快路径：目标本来就是 IP:port 时
+// 直接走 UDPConn.WriteToUDPAddrPort，不再每包加锁查 map 或做字符串转换。
+func (d *directUDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	ap = netip.AddrPortFrom(ap.Addr().Unmap(), ap.Port())
+	_, err := d.c.WriteToUDPAddrPort(p, ap)
+	return err
+}
+
 func (d *directUDP) resolve(addr string) (*net.UDPAddr, error) {
 	d.mu.Lock()
 	if a, ok := d.cache[addr]; ok {
@@ -138,3 +146,35 @@ func (d *directUDP) Close() error                      { return d.c.Close() }
 // ---- 小工具 ----
 
 var errDeadline = os.ErrDeadlineExceeded
+
+// udpRecvBufPool 给 VLESS/VMess/Trojan 等协议的 UDP 接收帧做缓冲池。
+// 以前每个下行包都 make([]byte, n) 后把所有权交给消费端；统一改成"生产者借、
+// 消费端 copy 完归还"，避免每包一个短命切片。缓冲容量按需增长并保留在池里。
+var udpRecvBufPool = sync.Pool{New: func() any {
+	b := make([]byte, 0, 2048)
+	return &b
+}}
+
+func getUDPRecvBuf(n int) ([]byte, *[]byte) {
+	bp := udpRecvBufPool.Get().(*[]byte)
+	b := *bp
+	if cap(b) < n {
+		b = make([]byte, n)
+	} else {
+		b = b[:n]
+	}
+	*bp = b
+	return b, bp
+}
+
+func putUDPRecvBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	b := *bp
+	if cap(b) == 0 {
+		return
+	}
+	*bp = b[:0]
+	udpRecvBufPool.Put(bp)
+}

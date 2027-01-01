@@ -64,19 +64,72 @@ type Mixed struct {
 	total  atomic.Int64
 	up     atomic.Int64
 	down   atomic.Int64
+
+	// httpTr 供明文 HTTP 转发复用：每个请求都 new 一个 http.Transport 会白白
+	// 分配一批内部 map/goroutine 状态；客户端连接通过请求 context 传给 DialContext。
+	httpTr *http.Transport
 }
+
+type httpConnCtxKey struct{}
 
 // defaultMaxConns 是混合入站的并发连接上限，与 TUN 的 MaxTCP 默认值对齐。
 const defaultMaxConns = 2048
 
 func NewMixed(ln net.Listener, route RouteFunc) *Mixed {
-	return &Mixed{
+	m := &Mixed{
 		ln:      ln,
 		route:   route,
 		timeout: 10 * time.Second,
 		sem:     make(chan struct{}, defaultMaxConns),
 		idle:    10 * time.Minute,
 	}
+	m.httpTr = &http.Transport{
+		DisableKeepAlives: true,
+		DialContext:       m.dialHTTP,
+	}
+	return m
+}
+
+// dialHTTP 为明文 HTTP 转发拨号：从请求 context 取出客户端连接，用它完成选路与追踪。
+func (m *Mixed) dialHTTP(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, _ := ctx.Value(httpConnCtxKey{}).(net.Conn)
+	if c == nil {
+		return nil, fmt.Errorf("http: 缺少客户端连接上下文")
+	}
+	// 请求 ctx 本身没有 deadline（客户端连接不设总超时），拨号这一段自己兜住：
+	// 直连/各出站的 TCP 握手本来就有 10s，但链式代理（dialer-proxy）只认 ctx。
+	dctx, cancel := context.WithTimeout(ctx, m.timeout)
+	defer cancel()
+	host, portStr, _ := net.SplitHostPort(addr)
+	port, _ := strconv.Atoi(portStr)
+	rc := &rule.Ctx{Network: "tcp", DstPort: uint16(port), Inbound: "HTTP"}
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			rc.DstIP = v4
+		} else {
+			rc.DstIP = ip.To16()
+		}
+	} else {
+		rc.Host = host
+	}
+	m.fillSource(rc, c.RemoteAddr())
+	ob, d := m.route(rc)
+	if ob == nil {
+		return nil, fmt.Errorf("没有可用出站")
+	}
+	conn, err := ob.OB.Dial(dctx, network, addr)
+	if err != nil || conn == nil {
+		if err == nil {
+			err = fmt.Errorf("出站返回空连接")
+		}
+		ob.Release()
+		return nil, err
+	}
+	// 明文 HTTP 一条请求一个连接（DisableKeepAlives），所以每个请求一条追踪条目。
+	tc := track.Default().Add(metaFromCtx(rc, "HTTP", d), func() error { return conn.Close() })
+	// 远端侧：写 = 上行，读 = 下行。
+	// 连接到关闭才归还租约：普通 HTTP 请求会在 RoundTrip 结束后关连接。
+	return &leasedConn{Conn: track.WrapRemote(conn, tc), ls: ob, tc: tc}, nil
 }
 
 func (m *Mixed) Addr() string {
@@ -427,46 +480,7 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 	// 也不能完全不设——慢速发请求体的客户端会把协程一直占住。
 	_ = c.SetDeadline(time.Time{})
 
-	tr := &http.Transport{
-		DisableKeepAlives: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			// 请求 ctx 本身没有 deadline（客户端连接不设总超时），拨号这一段自己兜住：
-			// 直连/各出站的 TCP 握手本来就有 10s，但链式代理（dialer-proxy）只认 ctx。
-			dctx, cancel := context.WithTimeout(ctx, m.timeout)
-			defer cancel()
-			host, portStr, _ := net.SplitHostPort(addr)
-			port, _ := strconv.Atoi(portStr)
-			rc := &rule.Ctx{Network: "tcp", DstPort: uint16(port), Inbound: "HTTP"}
-			if ip := net.ParseIP(host); ip != nil {
-				if v4 := ip.To4(); v4 != nil {
-					rc.DstIP = v4
-				} else {
-					rc.DstIP = ip.To16()
-				}
-			} else {
-				rc.Host = host
-			}
-			m.fillSource(rc, c.RemoteAddr())
-			ob, d := m.route(rc)
-			if ob == nil {
-				return nil, fmt.Errorf("没有可用出站")
-			}
-			conn, err := ob.OB.Dial(dctx, network, addr)
-			if err != nil || conn == nil {
-				if err == nil {
-					err = fmt.Errorf("出站返回空连接")
-				}
-				ob.Release()
-				return nil, err
-			}
-			// 明文 HTTP 一条请求一个连接（DisableKeepAlives），所以每个请求一条追踪条目。
-			tc := track.Default().Add(metaFromCtx(rc, "HTTP", d), func() error { return conn.Close() })
-			// 远端侧：写 = 上行，读 = 下行。
-			// 连接到关闭才归还租约：普通 HTTP 请求会在 RoundTrip 结束后关连接。
-			return &leasedConn{Conn: track.WrapRemote(conn, tc), ls: ob, tc: tc}, nil
-		},
-	}
-	defer tr.CloseIdleConnections()
+	req = req.WithContext(context.WithValue(req.Context(), httpConnCtxKey{}, c))
 
 	// 明文 HTTP 也要计入上下行：请求体走上行、响应体走下行。
 	// 两个方向各自按"单次 io 间隔"续 deadline（httpIdle），大文件传输不受总时长限制。
@@ -476,7 +490,7 @@ func (m *Mixed) serveHTTP(c net.Conn, br *bufio.Reader) (int64, int64, error) {
 		req.Body = body
 	}
 
-	resp, err := tr.RoundTrip(req)
+	resp, err := m.httpTr.RoundTrip(req)
 	if err != nil {
 		_, _ = io.WriteString(c, "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
 		return 0, 0, err
@@ -596,13 +610,13 @@ func (m *Mixed) fillSource(ctx *rule.Ctx, addr net.Addr) {
 	}
 }
 
+var hopByHopHeaders = [...]string{
+	"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
+	"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
 func removeHopByHop(h http.Header) {
-	for _, k := range []string{
-		"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
-		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade",
-	} {
+	for _, k := range hopByHopHeaders {
 		h.Del(k)
 	}
 }
-
-

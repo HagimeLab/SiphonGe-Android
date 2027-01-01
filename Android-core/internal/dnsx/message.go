@@ -41,7 +41,8 @@ func ParseQuestion(q []byte) (Question, bool) {
 	if len(q) < 17 || binary.BigEndian.Uint16(q[4:6]) == 0 {
 		return Question{}, false
 	}
-	var sb strings.Builder
+	var stackBuf [256]byte
+	name := stackBuf[:0]
 	i := 12
 	for i < len(q) {
 		l := int(q[i])
@@ -52,8 +53,13 @@ func ParseQuestion(q []byte) (Question, bool) {
 		if l > 63 || i+l > len(q) {
 			return Question{}, false
 		}
-		sb.Write(q[i : i+l])
-		sb.WriteByte('.')
+		for _, c := range q[i : i+l] {
+			if c >= 'A' && c <= 'Z' {
+				c += 'a' - 'A'
+			}
+			name = append(name, c)
+		}
+		name = append(name, '.')
 		i += l
 	}
 	if i+4 > len(q) {
@@ -61,9 +67,11 @@ func ParseQuestion(q []byte) (Question, bool) {
 	}
 	// 末尾的 "." 一定要去掉：域名要直接拿去匹配 DOMAIN-SUFFIX 规则与 hosts，
 	// 带点的 "github.com." 一条都匹配不上。
-	name := strings.TrimSuffix(strings.ToLower(sb.String()), ".")
+	if n := len(name); n > 0 && name[n-1] == '.' {
+		name = name[:n-1]
+	}
 	return Question{
-		Name:   name,
+		Name:   string(name),
 		QType:  binary.BigEndian.Uint16(q[i : i+2]),
 		QClass: binary.BigEndian.Uint16(q[i+2 : i+4]),
 		End:    i + 4,
@@ -92,6 +100,22 @@ func WithTxID(resp, q []byte) []byte {
 	copy(out, resp)
 	out[0], out[1] = q[0], q[1]
 	return out
+}
+
+// WithTxIDInto 与 WithTxID 相同，但优先复用 dst 的容量，避免调用方每次分配。
+// 返回的切片可能指向 dst，调用方在写回网络前不要长期持有。
+func WithTxIDInto(dst, resp, q []byte) []byte {
+	if len(resp) < 2 || len(q) < 2 {
+		return resp
+	}
+	if cap(dst) < len(resp) {
+		dst = make([]byte, len(resp))
+	} else {
+		dst = dst[:len(resp)]
+	}
+	copy(dst, resp)
+	dst[0], dst[1] = q[0], q[1]
+	return dst
 }
 
 // ServFail 用查询报文造一个 SERVFAIL 应答，让应用立刻重试而不是干等超时。
@@ -155,49 +179,55 @@ func EmptyAnswer(q []byte, qend int) []byte {
 func BuildAnswer(q []byte, qq Question, ips []netip.Addr, ttl uint32) []byte {
 	want4 := qq.QType == TypeA
 	want6 := qq.QType == TypeAAAA
-	var use []netip.Addr
+	count, extra := 0, 0
 	for _, ip := range ips {
 		ip = ip.Unmap()
-		if want4 && ip.Is4() {
-			use = append(use, ip)
-		}
-		if want6 && ip.Is6() {
-			use = append(use, ip)
+		if (want4 && ip.Is4()) || (want6 && ip.Is6()) {
+			count++
+			extra += 16 // 名字指针 2 + type 2 + class 2 + ttl 4 + rdlen 2 + rdata 4
+			if ip.Is6() {
+				extra += 12
+			}
 		}
 	}
-	if len(use) == 0 {
+	if count == 0 {
 		return EmptyAnswer(q, qq.End)
-	}
-	var extra int
-	for _, ip := range use {
-		extra += 16 // 名字指针 2 + type 2 + class 2 + ttl 4 + rdlen 2 + rdata 4
-		if ip.Is6() {
-			extra += 12
-		}
 	}
 	resp := make([]byte, qq.End+extra)
 	copy(resp, q[:qq.End])
 	resp[2] = 0x80 | (q[2] & 0x01)
 	resp[3] = 0x80
 	binary.BigEndian.PutUint16(resp[4:6], 1)
-	binary.BigEndian.PutUint16(resp[6:8], uint16(len(use)))
+	binary.BigEndian.PutUint16(resp[6:8], uint16(count))
 	binary.BigEndian.PutUint16(resp[8:10], 0)
 	binary.BigEndian.PutUint16(resp[10:12], 0)
 	off := qq.End
-	for _, ip := range use {
-		a := resp[off:]
-		a[0], a[1] = 0xc0, 0x0c
+	for _, ip := range ips {
+		ip = ip.Unmap()
 		if ip.Is4() {
+			if !want4 {
+				continue
+			}
+			a := resp[off:]
+			a[0], a[1] = 0xc0, 0x0c
 			binary.BigEndian.PutUint16(a[2:4], TypeA)
-		} else {
+			binary.BigEndian.PutUint16(a[4:6], 1)
+			binary.BigEndian.PutUint32(a[6:10], ttl)
+			binary.BigEndian.PutUint16(a[10:12], 4)
+			v := ip.As4()
+			copy(a[12:16], v[:])
+			off += 16
+		} else if want6 {
+			a := resp[off:]
+			a[0], a[1] = 0xc0, 0x0c
 			binary.BigEndian.PutUint16(a[2:4], TypeAAAA)
+			binary.BigEndian.PutUint16(a[4:6], 1)
+			binary.BigEndian.PutUint32(a[6:10], ttl)
+			binary.BigEndian.PutUint16(a[10:12], 16)
+			v := ip.As16()
+			copy(a[12:28], v[:])
+			off += 28
 		}
-		binary.BigEndian.PutUint16(a[4:6], 1)
-		binary.BigEndian.PutUint32(a[6:10], ttl)
-		raw := ip.AsSlice()
-		binary.BigEndian.PutUint16(a[10:12], uint16(len(raw)))
-		copy(a[12:], raw)
-		off += 12 + len(raw)
 	}
 	return resp
 }
@@ -235,7 +265,7 @@ func Answers(resp []byte) []Answer {
 	}
 	off := 12
 	for i := 0; i < qd; i++ {
-		_, next, ok := readName(resp, off)
+		next, ok := skipName(resp, off)
 		if !ok || next+4 > len(resp) {
 			return nil
 		}
@@ -281,18 +311,133 @@ func Answers(resp []byte) []Answer {
 
 // MinTTL 返回 answer 段里最小的 TTL（没有记录返回 0）。
 // 0 的语义是"没得参考"，调用方用默认上限。
+// 直接扫 DNS 报文，不构造 Answer 切片与字符串。
 func MinTTL(resp []byte) uint32 {
-	ans := Answers(resp)
-	if len(ans) == 0 {
+	if len(resp) < 12 {
 		return 0
 	}
-	min := ans[0].TTL
-	for _, a := range ans[1:] {
-		if a.TTL < min {
-			min = a.TTL
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	if an == 0 {
+		return 0
+	}
+	off := 12
+	for i := 0; i < qd; i++ {
+		next, ok := skipName(resp, off)
+		if !ok || next+4 > len(resp) {
+			return 0
 		}
+		off = next + 4
+	}
+	var min uint32
+	have := false
+	for i := 0; i < an; i++ {
+		next, ok := skipName(resp, off)
+		if !ok || next+10 > len(resp) {
+			break
+		}
+		ttl := binary.BigEndian.Uint32(resp[next+4 : next+8])
+		rdlen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		rdata := next + 10
+		if rdata+rdlen > len(resp) {
+			break
+		}
+		if !have || ttl < min {
+			min = ttl
+			have = true
+		}
+		off = rdata + rdlen
+	}
+	if !have {
+		return 0
 	}
 	return min
+}
+
+// forEachAnswerIP 逐个遍历 answer 段里的 A/AAAA 地址，零分配。
+// fn 返回 true 时提前结束；返回 true 表示至少有一个地址且 fn 命中。
+func forEachAnswerIP(resp []byte, fn func(netip.Addr) bool) {
+	if len(resp) < 12 {
+		return
+	}
+	qd := int(binary.BigEndian.Uint16(resp[4:6]))
+	an := int(binary.BigEndian.Uint16(resp[6:8]))
+	if an == 0 {
+		return
+	}
+	off := 12
+	for i := 0; i < qd; i++ {
+		next, ok := skipName(resp, off)
+		if !ok || next+4 > len(resp) {
+			return
+		}
+		off = next + 4
+	}
+	for i := 0; i < an; i++ {
+		next, ok := skipName(resp, off)
+		if !ok || next+10 > len(resp) {
+			return
+		}
+		typ := binary.BigEndian.Uint16(resp[next : next+2])
+		rdlen := int(binary.BigEndian.Uint16(resp[next+8 : next+10]))
+		rdata := next + 10
+		if rdata+rdlen > len(resp) {
+			return
+		}
+		switch typ {
+		case TypeA:
+			if rdlen == 4 {
+				if ip, ok := netip.AddrFromSlice(resp[rdata : rdata+4]); ok && fn(ip) {
+					return
+				}
+			}
+		case TypeAAAA:
+			if rdlen == 16 {
+				if ip, ok := netip.AddrFromSlice(resp[rdata : rdata+16]); ok && fn(ip) {
+					return
+				}
+			}
+		}
+		off = rdata + rdlen
+	}
+}
+
+// skipName 跳过域名而不构造字符串，返回名字之后的偏移。
+func skipName(b []byte, off int) (int, bool) {
+	next := -1
+	hops := 0
+	for {
+		if off < 0 || off >= len(b) {
+			return 0, false
+		}
+		l := int(b[off])
+		if l == 0 {
+			off++
+			if next < 0 {
+				next = off
+			}
+			return next, true
+		}
+		if l&0xc0 == 0xc0 {
+			if off+1 >= len(b) {
+				return 0, false
+			}
+			ptr := int(binary.BigEndian.Uint16(b[off:off+2]) & 0x3fff)
+			if next < 0 {
+				next = off + 2
+			}
+			hops++
+			if hops > 8 {
+				return 0, false
+			}
+			off = ptr
+			continue
+		}
+		if l > 63 || off+1+l > len(b) {
+			return 0, false
+		}
+		off += 1 + l
+	}
 }
 
 // readName 读一个域名（支持压缩指针），返回名字与"名字之后"的偏移。

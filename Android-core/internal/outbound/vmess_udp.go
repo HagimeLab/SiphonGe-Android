@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 )
@@ -54,22 +55,36 @@ type vmessUDPSession struct {
 	mu    sync.Mutex
 	flows map[string]*vmessUDPFlow
 
-	ch   chan hy2UDPPacket
-	quit chan struct{}
-	once sync.Once
+	ch    chan hy2UDPPacket
+	quit  chan struct{}
+	once  sync.Once
+	timer *time.Timer
 
 	dmu      sync.Mutex
 	deadline time.Time
+	rmu      sync.Mutex
+
+	lastAP   netip.AddrPort
+	lastAddr string
+	lastFlow *vmessUDPFlow
 }
 
 type vmessUDPFlow struct {
-	c   *vmessConn
-	wmu sync.Mutex
+	c    *vmessConn
+	addr string
+	ap   netip.AddrPort
+	wmu  sync.Mutex
 }
 
 func (s *vmessUDPSession) flow(addr string) (*vmessUDPFlow, error) {
 	s.mu.Lock()
 	if f, ok := s.flows[addr]; ok {
+		s.lastAddr, s.lastFlow = addr, f
+		if ap, ok := addrPortFromString(addr); ok {
+			s.lastAP = ap
+		} else {
+			s.lastAP = netip.AddrPort{}
+		}
 		s.mu.Unlock()
 		return f, nil
 	}
@@ -79,15 +94,28 @@ func (s *vmessUDPSession) flow(addr string) (*vmessUDPFlow, error) {
 	if err != nil {
 		return nil, err
 	}
-	f := &vmessUDPFlow{c: c}
+	ap, _ := addrPortFromString(addr)
+	f := &vmessUDPFlow{c: c, addr: addr, ap: ap}
 
 	s.mu.Lock()
 	if old, ok := s.flows[addr]; ok {
+		s.lastAddr, s.lastFlow = addr, old
+		if ap, ok := addrPortFromString(addr); ok {
+			s.lastAP = ap
+		} else {
+			s.lastAP = netip.AddrPort{}
+		}
 		s.mu.Unlock()
 		_ = c.Close()
 		return old, nil
 	}
 	s.flows[addr] = f
+	s.lastAddr, s.lastFlow = addr, f
+	if ap, ok := addrPortFromString(addr); ok {
+		s.lastAP = ap
+	} else {
+		s.lastAP = netip.AddrPort{}
+	}
 	s.mu.Unlock()
 
 	go s.readFlow(addr, f)
@@ -95,15 +123,40 @@ func (s *vmessUDPSession) flow(addr string) (*vmessUDPFlow, error) {
 	return f, nil
 }
 
+func (s *vmessUDPSession) flowAddrPort(ap netip.AddrPort) (*vmessUDPFlow, error) {
+	s.mu.Lock()
+	if f := s.lastFlow; f != nil && s.lastAP == ap {
+		s.mu.Unlock()
+		return f, nil
+	}
+	s.mu.Unlock()
+	return s.flow(ap.String())
+}
+
 func (s *vmessUDPSession) WriteTo(p []byte, addr string) error {
 	f, err := s.flow(addr)
 	if err != nil {
 		return err
 	}
+	return s.writeFlow(f, p)
+}
+
+func (s *vmessUDPSession) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() {
+		return fmt.Errorf("vmess: 目标地址无效 %v", ap)
+	}
+	f, err := s.flowAddrPort(ap)
+	if err != nil {
+		return err
+	}
+	return s.writeFlow(f, p)
+}
+
+func (s *vmessUDPSession) writeFlow(f *vmessUDPFlow, p []byte) error {
 	f.wmu.Lock()
 	defer f.wmu.Unlock()
 	if _, err := f.c.Write(p); err != nil {
-		s.dropFlow(addr)
+		s.dropFlow(f.addr)
 		return err
 	}
 	return nil
@@ -113,6 +166,9 @@ func (s *vmessUDPSession) dropFlow(addr string) {
 	s.mu.Lock()
 	f := s.flows[addr]
 	delete(s.flows, addr)
+	if s.lastAddr == addr {
+		s.lastFlow, s.lastAddr, s.lastAP = nil, "", netip.AddrPort{}
+	}
 	s.mu.Unlock()
 	if f != nil {
 		_ = f.c.Close()
@@ -121,39 +177,87 @@ func (s *vmessUDPSession) dropFlow(addr string) {
 
 func (s *vmessUDPSession) readFlow(addr string, f *vmessUDPFlow) {
 	for {
-		frame, err := f.c.readFrame()
+		frame, bp, err := f.c.readFrameBuf()
 		if err != nil {
 			return
 		}
 		if len(frame) == 0 {
+			if bp != nil {
+				putUDPRecvBuf(bp)
+			}
 			continue
 		}
+		pkt := hy2UDPPacket{data: frame, addr: addr, ap: f.ap, buf: bp}
 		select {
-		case s.ch <- hy2UDPPacket{data: frame, addr: addr}:
+		case s.ch <- pkt:
+		case <-s.quit:
+			pkt.release()
+			return
 		default:
+			pkt.release()
 		}
 	}
 }
 
-func (s *vmessUDPSession) ReadFrom(p []byte) (int, string, error) {
+func (s *vmessUDPSession) waitPacket() (hy2UDPPacket, error) {
+	s.rmu.Lock()
+	defer s.rmu.Unlock()
 	s.dmu.Lock()
 	dl := s.deadline
 	s.dmu.Unlock()
 
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timeout = t.C
+		if s.timer == nil {
+			s.timer = time.NewTimer(time.Until(dl))
+		} else {
+			if !s.timer.Stop() {
+				select {
+				case <-s.timer.C:
+				default:
+				}
+			}
+			s.timer.Reset(time.Until(dl))
+		}
+		timeout = s.timer.C
+	} else if s.timer != nil {
+		if !s.timer.Stop() {
+			select {
+			case <-s.timer.C:
+			default:
+			}
+		}
 	}
 	select {
 	case pkt := <-s.ch:
-		return copy(p, pkt.data), pkt.addr, nil
+		return pkt, nil
 	case <-timeout:
-		return 0, "", errDeadline
+		return hy2UDPPacket{}, errDeadline
 	case <-s.quit:
-		return 0, "", net.ErrClosed
+		return hy2UDPPacket{}, net.ErrClosed
 	}
+}
+
+func (s *vmessUDPSession) ReadFrom(p []byte) (int, string, error) {
+	pkt, err := s.waitPacket()
+	if err != nil {
+		return 0, "", err
+	}
+	defer pkt.release()
+	addr := pkt.addr
+	if addr == "" && pkt.ap.IsValid() {
+		addr = pkt.ap.String()
+	}
+	return copy(p, pkt.data), addr, nil
+}
+
+func (s *vmessUDPSession) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	pkt, err := s.waitPacket()
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	defer pkt.release()
+	return copy(p, pkt.data), pkt.ap, nil
 }
 
 func (s *vmessUDPSession) SetReadDeadline(t time.Time) error {
@@ -171,7 +275,16 @@ func (s *vmessUDPSession) Close() error {
 			_ = f.c.Close()
 			delete(s.flows, k)
 		}
+		s.lastFlow, s.lastAddr, s.lastAP = nil, "", netip.AddrPort{}
 		s.mu.Unlock()
+		for {
+			select {
+			case pkt := <-s.ch:
+				pkt.release()
+			default:
+				return
+			}
+		}
 	})
 	return nil
 }

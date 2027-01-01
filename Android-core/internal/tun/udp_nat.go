@@ -247,6 +247,12 @@ type natTarget struct {
 	// 而那时 byHost 为 false、addr 仍是 IP:端口），因此后续每包直接复用，
 	// 不需要再调 targetOf 拼字符串。
 	addr string
+	// dst 是入站时的原始目的地址：byHost=false 时出站实现可用
+	// WriteToAddrPort 快路径直接拿它，省掉字符串拼接与解析。
+	dst netip.AddrPort
+	// sniffTries 限制"没嗅出域名"的目标反复进入 QUIC 重组器的次数，
+	// 避免长连接每包都做一次解密尝试。
+	sniffTries uint8
 }
 
 type natItem struct {
@@ -402,6 +408,7 @@ type natSess struct {
 	cancel context.CancelFunc
 
 	stopOnce sync.Once
+	stopped  atomic.Bool
 	last     atomic.Int64 // 最近一次"有效活动"的时间戳：上行写成功或下行读成功
 	up       atomic.Int64 // 本会话上行的载荷字节（结算时一次性并入 Tun.up）
 	down     atomic.Int64 // 本会话下行的载荷字节（结算时一次性并入 Tun.down）
@@ -414,6 +421,7 @@ type natSess struct {
 
 func (s *natSess) stop() {
 	s.stopOnce.Do(func() {
+		s.stopped.Store(true)
 		close(s.done)
 		if s.cancel != nil {
 			s.cancel()
@@ -444,12 +452,7 @@ func (s *natSess) idleFor(idle time.Duration, gotReply bool) time.Duration {
 }
 
 func (s *natSess) alive() bool {
-	select {
-	case <-s.done:
-		return false
-	default:
-		return true
-	}
+	return !s.stopped.Load()
 }
 
 // targetOf 取（必要时创建）某个目标的形态。
@@ -493,6 +496,7 @@ func (s *natSess) targetOf(dst netip.AddrPort, first bool, payload []byte) *natT
 	}
 	s.sniffQUIC(dst, nt, payload, fakeHost)
 	nt.addr = t.targetOf(dst, nt.host, nt.byHost)
+	nt.dst = dst
 
 	// 先占目标维度额度再入表：额度失败就不建目标，下次再来还会重新判。
 	if !t.perDstAcquire(dst.Addr()) {
@@ -523,11 +527,15 @@ func (s *natSess) sniffQUIC(dst netip.AddrPort, nt *natTarget, payload []byte, f
 	if len(payload) == 0 || payload[0]&0x80 == 0 {
 		return
 	}
+	if nt.sniffTries >= 16 {
+		return
+	}
 	t := s.n.t
 	sn := t.sniffer()
 	if !sn.wantSniff(fakeHost, s.src, dst, false) {
 		return
 	}
+	nt.sniffTries++
 	r, ok := t.quicSniffer().Sniff(sniff.QUICConnKey{Src: s.src, Dst: dst}, payload)
 	if !ok || r.Host == "" || sn.Skipped(r.Host) {
 		return
@@ -625,12 +633,13 @@ func (s *natSess) run() {
 	s.mu.Lock()
 	s.lastDst = firstDst
 	s.mu.Unlock()
+	cachedDst := firstDst
+	cachedTarget := nt
 
 	addr := nt.addr
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
 	sess, release, err := t.h.OpenUDP(ctx, s.src, firstDst, nt.host, nt.byHost)
+	cancel()
 	if err != nil {
 		s.n.putItem(first)
 		t.logf("[TUN] udp %s 打开失败: %v", addr, err)
@@ -654,7 +663,7 @@ func (s *natSess) run() {
 
 	// 第一次发送在队列里已经拿到，先补上（省一次等待）
 	firstLen := int64(len(firstPayload))
-	if err := sess.WriteTo(firstPayload, addr); err != nil {
+	if err := s.writePacket(sess, nt, firstPayload); err != nil {
 		s.n.putItem(first)
 		return
 	}
@@ -663,6 +672,8 @@ func (s *natSess) run() {
 	atomic.AddInt64(&t.up, firstLen)
 	s.touch()
 
+	// lastDst 只在目标变化时加锁写；同一条会话通常固定一个目标。
+	lastDst := firstDst
 	timer.Reset(idle)
 	for {
 		select {
@@ -676,15 +687,27 @@ func (s *natSess) run() {
 			}
 			dst := it.dst
 			payload := it.payload
-			s.mu.Lock()
-			s.lastDst = dst
-			s.mu.Unlock()
-			tt := s.targetOf(dst, false, payload)
+			if dst != lastDst {
+				s.mu.Lock()
+				s.lastDst = dst
+				s.mu.Unlock()
+				lastDst = dst
+			}
+			tt := cachedTarget
+			if tt == nil || dst != cachedDst {
+				tt = s.targetOf(dst, false, payload)
+				if tt != nil {
+					cachedDst, cachedTarget = dst, tt
+				}
+			} else if tt.host == "" {
+				// 复用缓存目标时仍需继续喂 QUIC 重组器（拆包 ClientHello）。
+				s.sniffQUIC(dst, tt, payload, "")
+			}
 			if tt == nil {
 				s.n.putItem(it)
 				continue
 			}
-			err := sess.WriteTo(payload, tt.addr)
+			err := s.writePacket(sess, tt, payload)
 			writeLen := int64(len(payload))
 			s.n.putItem(it)
 			if err != nil {
@@ -704,6 +727,17 @@ func (s *natSess) run() {
 	}
 }
 
+// writePacket 把上行载荷交给会话。IP 目标且出站支持时走 AddrPort 快路径，
+// 不再每包把目的地址格式化成字符串再让出站解析回来。
+func (s *natSess) writePacket(sess UDPSession, tt *natTarget, p []byte) error {
+	if !tt.byHost && tt.dst.IsValid() {
+		if w, ok := sess.(udpAddrPortWriter); ok {
+			return w.WriteToAddrPort(p, tt.dst)
+		}
+	}
+	return sess.WriteTo(p, tt.addr)
+}
+
 // readLoop 把远端回来的包写成 IP 报文塞回设备。
 //
 // 这里不做"五元组匹配"：只要这条会话还活着，任何远端发来的包都交给应用——
@@ -718,13 +752,25 @@ type udpAddrPortReader interface {
 	ReadFromAddrPort(p []byte) (int, netip.AddrPort, error)
 }
 
+// udpAddrPortWriter 是 UDPSession 的可选上行快路径。
+type udpAddrPortWriter interface {
+	WriteToAddrPort(p []byte, ap netip.AddrPort) error
+}
+
 func (s *natSess) readLoop(sess UDPSession) {
 	t := s.n.t
-	buf := t.getBuf()
-	defer t.putBuf(buf)
+	mtu := t.cfg.MTU
+	if mtu <= 0 {
+		mtu = 1500
+	}
+	// 每个会话只需要容纳一个 TUN 包长度的载荷：TUN 收包上限就是 MTU，
+	// 超过 MTU 的回包本来也会在下面被丢弃。原先每会话 64KB 缓冲在
+	// MaxUDP=2048 时最坏会占上百 MB，这里降到约 1.5KB。
+	raw := make([]byte, mtu+mtu+48)
+	buf := raw[:mtu]
 	// 回包构造的复用区：一个会话只分一次，避免每个下行 UDP 包都 make 一块新数组。
 	// 大小按 MTU+IPv6 头(40)+UDP 头(8) 给足，超过 MTU 的包下面照旧计数丢弃。
-	scratch := make([]byte, t.cfg.MTU+48)
+	scratch := raw[mtu:]
 	// dev.Write 是接口调用，字面量 [][]byte{pkt} 会逃逸成每包一次分配；
 	// 复用长度 1 的切片头，下行热路径不再产生这块分配。
 	writeVec := make([][]byte, 1)
@@ -734,6 +780,8 @@ func (s *natSess) readLoop(sess UDPSession) {
 		idle = 5 * time.Minute
 	}
 	gotReply := false
+	deadlineSet := false
+	deadlineGotReply := false
 
 	for {
 		limit := s.idleFor(idle, gotReply)
@@ -743,7 +791,14 @@ func (s *natSess) readLoop(sess UDPSession) {
 			}
 			return
 		}
-		_ = sess.SetReadDeadline(time.Now().Add(limit))
+		// 只在首次进入或"无回包上限 → 正常 idle"切换时设置读超时。
+		// 持续收包时不再每包 SetReadDeadline（系统调用/计时器开销），
+		// 旧 deadline 到期后会走下面的 timeout 分支按最新活动重算一次。
+		if !deadlineSet || gotReply != deadlineGotReply {
+			_ = sess.SetReadDeadline(time.Now().Add(limit))
+			deadlineSet = true
+			deadlineGotReply = gotReply
+		}
 		var (
 			n      int
 			from   string
@@ -759,6 +814,7 @@ func (s *natSess) readLoop(sess UDPSession) {
 			// 超时只说明"这段时间没包"，不代表会话该关：上行可能一直在发包。
 			// 重算一次还有剩余就继续等，真到期才收。
 			if ne, ok := err.(net.Error); ok && ne.Timeout() && s.idleFor(idle, gotReply) > 0 {
+				deadlineSet = false
 				continue
 			}
 			if s.alive() {

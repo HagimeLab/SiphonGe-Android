@@ -28,17 +28,17 @@ func WithIdle(c net.Conn, idle time.Duration) net.Conn {
 }
 
 func (c *idleConn) touch() {
-	now := time.Now().UnixNano()
+	now := time.Now()
 	last := c.last.Load()
 	// 每隔 idle/4 才真正下一次 deadline，省掉热路径上的系统调用。
 	// 跳过期间旧 deadline 仍然有效，最坏只是超时晚了 idle/4。
-	if last != 0 && now-last < int64(c.idle)/4 {
+	if last != 0 && now.UnixNano()-last < int64(c.idle)/4 {
 		return
 	}
-	if !c.last.CompareAndSwap(last, now) {
+	if !c.last.CompareAndSwap(last, now.UnixNano()) {
 		return
 	}
-	_ = c.Conn.SetDeadline(time.Now().Add(c.idle))
+	_ = c.Conn.SetDeadline(now.Add(c.idle))
 }
 
 func (c *idleConn) Read(p []byte) (int, error) {

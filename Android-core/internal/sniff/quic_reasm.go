@@ -3,7 +3,6 @@ package sniff
 import (
 	"bytes"
 	"net/netip"
-	"sort"
 	"sync"
 	"time"
 )
@@ -109,7 +108,8 @@ func (r *QUICReassembler) Sniff(key QUICConnKey, b []byte) (Result, bool) {
 	now := r.now()
 	r.sweep(now)
 
-	chunks := make([]cryptoChunk, 0, 4)
+	var chunksBuf [quicReasmMaxFrames]cryptoChunk
+	chunks := chunksBuf[:0]
 	var id quicReasmID // 首个带 CRYPTO 的 Initial 的密钥上下文
 	haveID := false
 
@@ -295,12 +295,23 @@ func (s *quicReasmState) insert(c cryptoChunk) bool {
 // 的部分"始终只有一个元素，重复片段不会在表里堆键。
 func (s *quicReasmState) merge(c cryptoChunk) {
 	s.ranges = append(s.ranges, cryptoChunk{off: c.off, data: append([]byte(nil), c.data...)})
-	sort.Slice(s.ranges, func(i, j int) bool { return s.ranges[i].off < s.ranges[j].off })
+	n := len(s.ranges)
+	// 段数很少，插入排序比 sort.Slice 少一层反射开销。
+	for i := 1; i < n; i++ {
+		cur := s.ranges[i]
+		j := i - 1
+		for j >= 0 && s.ranges[j].off > cur.off {
+			s.ranges[j+1] = s.ranges[j]
+			j--
+		}
+		s.ranges[j+1] = cur
+	}
 
-	out := make([]cryptoChunk, 0, len(s.ranges))
-	for _, cur := range s.ranges {
-		if n := len(out); n > 0 {
-			last := &out[n-1]
+	out := s.ranges[:0]
+	for i := 0; i < n; i++ {
+		cur := s.ranges[i]
+		if len(out) > 0 {
+			last := &out[len(out)-1]
 			lastEnd := last.off + uint64(len(last.data))
 			if cur.off <= lastEnd {
 				// 重叠部分已在 insert 里验证一致；只补 last 还没有的后缀。
@@ -326,14 +337,8 @@ func (s *quicReasmState) assemble() ([]byte, bool) {
 	if len(s.ranges) == 0 || s.ranges[0].off != 0 {
 		return nil, false
 	}
-	stream := append([]byte(nil), s.ranges[0].data...)
-	for i := 1; i < len(s.ranges); i++ {
-		r := s.ranges[i]
-		if r.off != uint64(len(stream)) {
-			break
-		}
-		stream = append(stream, r.data...)
-	}
+	// merge 会把相接的区间合并，所以从 0 开始连续的部分必定都在 ranges[0]。
+	stream := s.ranges[0].data
 	if len(stream) < 4 || stream[0] != handshakeClientHello {
 		return nil, false
 	}

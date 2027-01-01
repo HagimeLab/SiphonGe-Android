@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"sync"
 	"time"
@@ -43,12 +44,16 @@ type trojanUDP struct {
 	stream net.Conn
 	raw    net.Conn
 
-	ch   chan hy2UDPPacket
-	quit chan struct{}
-	once sync.Once
+	ch    chan hy2UDPPacket
+	quit  chan struct{}
+	once  sync.Once
+	timer *time.Timer // 复用的读超时计时器（ReadFrom 单消费者）
 
 	dmu      sync.Mutex
 	deadline time.Time
+	rmu      sync.Mutex // 串行化 ReadFrom 内的计时器复用
+
+	addrCache addrHeaderCache
 }
 
 func (u *trojanUDP) ensure(addr string) (net.Conn, error) {
@@ -73,12 +78,34 @@ func (u *trojanUDP) ensure(addr string) (net.Conn, error) {
 }
 
 func (u *trojanUDP) WriteTo(p []byte, addr string) error {
-	stream, err := u.ensure(addr)
+	hdr, err := u.addrCache.get(addr, func(b []byte, a string) ([]byte, error) {
+		return appendAddrPort(b, a), nil
+	})
 	if err != nil {
 		return err
 	}
+	return u.writeWithHeader(p, addr, hdr)
+}
+
+func (u *trojanUDP) WriteToAddrPort(p []byte, ap netip.AddrPort) error {
+	if !ap.IsValid() {
+		return fmt.Errorf("%s: 目标地址无效 %v", u.t.tag, ap)
+	}
+	var hbuf [19]byte
+	hdr := appendSocksAddrPort(hbuf[:0], ap)
+	return u.writeWithHeader(p, "", hdr)
+}
+
+func (u *trojanUDP) writeWithHeader(p []byte, addr string, hdr []byte) error {
 	if len(p) == 0 {
-		return nil
+		// 旧行为只在空载荷时也不触发连接；但 ensure 先于长度判断，
+		// 这里保持空载荷仍可触发懒建连的语义不变。
+		_, err := u.ensure(addr)
+		return err
+	}
+	stream, err := u.ensure(addr)
+	if err != nil {
+		return err
 	}
 	// 每个分片都是 [地址头][uint16 长度][CRLF][载荷]：缓冲池化复用，
 	// 地址头直接 append 进去（不再单独分配一次）。
@@ -94,7 +121,7 @@ func (u *trojanUDP) WriteTo(p []byte, addr string) error {
 			n = trojanMaxPacket
 		}
 		buf = buf[:0]
-		buf = appendAddrPort(buf, addr)
+		buf = append(buf, hdr...)
 		buf = binary.BigEndian.AppendUint16(buf, uint16(n))
 		buf = append(buf, '\r', '\n')
 		buf = append(buf, p[:n]...)
@@ -124,7 +151,7 @@ func (u *trojanUDP) drop() {
 
 func (u *trojanUDP) readLoop(stream net.Conn) {
 	for {
-		host, port, err := readTrojanAddr(stream)
+		ap, host, port, err := readTrojanAddrAP(stream)
 		if err != nil {
 			return
 		}
@@ -139,76 +166,140 @@ func (u *trojanUDP) readLoop(stream net.Conn) {
 		if _, err := io.ReadFull(stream, head[:]); err != nil { // CRLF
 			return
 		}
-		buf := make([]byte, n)
+		buf, bp := getUDPRecvBuf(n)
 		if _, err := io.ReadFull(stream, buf); err != nil {
+			putUDPRecvBuf(bp)
 			return
 		}
+		addr := ""
+		if !ap.IsValid() {
+			addr = net.JoinHostPort(host, strconv.Itoa(int(port)))
+		}
+		pkt := hy2UDPPacket{data: buf, addr: addr, ap: ap, buf: bp}
 		select {
-		case u.ch <- hy2UDPPacket{data: buf, addr: net.JoinHostPort(host, strconv.Itoa(port))}:
+		case u.ch <- pkt:
 		default: // 消费端跟不上就丢
+			pkt.release()
 		}
 	}
 }
 
-// readTrojanAddr 按 SOCKS5 风格读一个地址：1=IPv4 3=域名 4=IPv6 + 2 字节端口。
-func readTrojanAddr(r io.Reader) (string, int, error) {
+// readTrojanAddrAP 按 SOCKS5 风格读地址；IP 时直接给 AddrPort，不再先转字符串。
+func readTrojanAddrAP(r io.Reader) (netip.AddrPort, string, uint16, error) {
 	var typ [1]byte
 	if _, err := io.ReadFull(r, typ[:]); err != nil {
-		return "", 0, err
+		return netip.AddrPort{}, "", 0, err
 	}
+	var ap netip.AddrPort
 	var host string
 	switch typ[0] {
 	case 0x01:
 		var b [4]byte
 		if _, err := io.ReadFull(r, b[:]); err != nil {
-			return "", 0, err
+			return netip.AddrPort{}, "", 0, err
 		}
-		host = net.IP(b[:]).String()
+		ap = netip.AddrPortFrom(netip.AddrFrom4(b), 0)
 	case 0x04:
 		var b [16]byte
 		if _, err := io.ReadFull(r, b[:]); err != nil {
-			return "", 0, err
+			return netip.AddrPort{}, "", 0, err
 		}
-		host = net.IP(b[:]).String()
+		ap = netip.AddrPortFrom(netip.AddrFrom16(b).Unmap(), 0)
 	case 0x03:
 		var l [1]byte
 		if _, err := io.ReadFull(r, l[:]); err != nil {
-			return "", 0, err
+			return netip.AddrPort{}, "", 0, err
 		}
-		b := make([]byte, l[0])
-		if _, err := io.ReadFull(r, b); err != nil {
-			return "", 0, err
+		var b [255]byte
+		if _, err := io.ReadFull(r, b[:l[0]]); err != nil {
+			return netip.AddrPort{}, "", 0, err
 		}
-		host = string(b)
+		host = string(b[:l[0]])
 	default:
-		return "", 0, fmt.Errorf("trojan udp: 未知地址类型 0x%02x", typ[0])
+		return netip.AddrPort{}, "", 0, fmt.Errorf("trojan udp: 未知地址类型 0x%02x", typ[0])
 	}
 	var p [2]byte
 	if _, err := io.ReadFull(r, p[:]); err != nil {
-		return "", 0, err
+		return netip.AddrPort{}, "", 0, err
 	}
-	return host, int(binary.BigEndian.Uint16(p[:])), nil
+	port := binary.BigEndian.Uint16(p[:])
+	if ap.IsValid() {
+		ap = netip.AddrPortFrom(ap.Addr(), port)
+	}
+	return ap, host, port, nil
 }
 
-func (u *trojanUDP) ReadFrom(p []byte) (int, string, error) {
+// readTrojanAddr 按 SOCKS5 风格读一个地址：1=IPv4 3=域名 4=IPv6 + 2 字节端口。
+func readTrojanAddr(r io.Reader) (string, int, error) {
+	ap, host, port, err := readTrojanAddrAP(r)
+	if err != nil {
+		return "", 0, err
+	}
+	if ap.IsValid() {
+		return ap.Addr().String(), int(port), nil
+	}
+	return host, int(port), nil
+}
+
+func (u *trojanUDP) waitPacket() (hy2UDPPacket, error) {
+	u.rmu.Lock()
+	defer u.rmu.Unlock()
 	u.dmu.Lock()
 	dl := u.deadline
 	u.dmu.Unlock()
 
 	var timeout <-chan time.Time
 	if !dl.IsZero() {
-		t := time.NewTimer(time.Until(dl))
-		defer t.Stop()
-		timeout = t.C
+		if u.timer == nil {
+			u.timer = time.NewTimer(time.Until(dl))
+		} else {
+			if !u.timer.Stop() {
+				select {
+				case <-u.timer.C:
+				default:
+				}
+			}
+			u.timer.Reset(time.Until(dl))
+		}
+		timeout = u.timer.C
+	} else if u.timer != nil {
+		if !u.timer.Stop() {
+			select {
+			case <-u.timer.C:
+			default:
+			}
+		}
 	}
 	select {
 	case pkt := <-u.ch:
-		return copy(p, pkt.data), pkt.addr, nil
+		return pkt, nil
 	case <-timeout:
-		return 0, "", errDeadline
+		return hy2UDPPacket{}, errDeadline
 	case <-u.quit:
-		return 0, "", net.ErrClosed
+		return hy2UDPPacket{}, net.ErrClosed
 	}
+}
+
+func (u *trojanUDP) ReadFrom(p []byte) (int, string, error) {
+	pkt, err := u.waitPacket()
+	if err != nil {
+		return 0, "", err
+	}
+	defer pkt.release()
+	addr := pkt.addr
+	if addr == "" && pkt.ap.IsValid() {
+		addr = pkt.ap.String()
+	}
+	return copy(p, pkt.data), addr, nil
+}
+
+func (u *trojanUDP) ReadFromAddrPort(p []byte) (int, netip.AddrPort, error) {
+	pkt, err := u.waitPacket()
+	if err != nil {
+		return 0, netip.AddrPort{}, err
+	}
+	defer pkt.release()
+	return copy(p, pkt.data), pkt.ap, nil
 }
 
 func (u *trojanUDP) SetReadDeadline(t time.Time) error {
@@ -219,7 +310,18 @@ func (u *trojanUDP) SetReadDeadline(t time.Time) error {
 }
 
 func (u *trojanUDP) Close() error {
-	u.once.Do(func() { close(u.quit) })
+	u.once.Do(func() {
+		close(u.quit)
+		u.drop()
+		for {
+			select {
+			case pkt := <-u.ch:
+				pkt.release()
+			default:
+				return
+			}
+		}
+	})
 	u.drop()
 	return nil
 }

@@ -537,7 +537,7 @@ func (e *Engine) Match(c *Ctx) Result {
 	}
 
 	if c.Host != "" {
-		h := strings.ToLower(c.Host)
+		h := lowerHost(c.Host)
 		if idx, ok := e.domainExact[h]; ok {
 			consider(idx)
 		}
@@ -682,12 +682,15 @@ func evalEntry(en *Entry, c *Ctx) bool {
 		return strings.EqualFold(c.Host, en.Payload)
 
 	case KDomainSuffix:
-		h := strings.ToLower(c.Host)
-		p := strings.ToLower(strings.TrimPrefix(en.Payload, "."))
-		return h == p || strings.HasSuffix(h, "."+p)
+		h := lowerHost(c.Host)
+		p := en.lower
+		if h == p {
+			return true
+		}
+		return len(h) > len(p) && h[len(h)-len(p)-1] == '.' && h[len(h)-len(p):] == p
 
 	case KDomainKeyword:
-		return strings.Contains(strings.ToLower(c.Host), strings.ToLower(en.Payload))
+		return strings.Contains(lowerHost(c.Host), strings.ToLower(en.Payload))
 
 	case KDomainRegex:
 		return en.re != nil && en.re.MatchString(c.Host)
@@ -791,12 +794,37 @@ func evalEntry(en *Entry, c *Ctx) bool {
 	return false
 }
 
+// lowerHost 快速小写化：绝大多数域名已经是小写，直接返回原串避免每条连接分配；
+// 只有出现大写字母/非 ASCII 时才交给 strings.ToLower。
+func lowerHost(s string) string {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'A' && c <= 'Z') || c >= 0x80 {
+			return strings.ToLower(s)
+		}
+	}
+	return s
+}
+
 // normInbound 归一化入站协议名，供 IN-TYPE 规则使用。
 //
 // 各家配置的写法不统一（SOCKS5 / socks / Socks5 / Mixed），这里统一成小写并补常见别名；
 // 认不出的值原样返回（小写），交给精确比较，不会误命中。
 func normInbound(s string) string {
-	k := strings.ToLower(strings.TrimSpace(s))
+	// 热路径常见的入站名直接映射，避免每条连接都分配小写字符串。
+	switch s {
+	case "TUN", "tun", "Tunnel", "TUNNEL", "tunnel":
+		return "tun"
+	case "SOCKS", "socks", "SOCKS5", "socks5", "SOCKS5H", "socks5h":
+		return "socks5"
+	case "HTTPS", "https", "HTTP", "http":
+		return "http"
+	case "DNS", "dns":
+		return "dns"
+	case "Mixed", "MIXED", "mixed":
+		return "mixed"
+	}
+	k := lowerHost(strings.TrimSpace(s))
 	switch k {
 	case "socks", "socks5", "socks5h":
 		return "socks5"
